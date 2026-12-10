@@ -1,0 +1,167 @@
+import type {
+  FeatureEvalAssignment,
+  FeatureEvalContextMode,
+  FeatureEvalRating,
+  FeatureEvalTargetKind,
+  SessionLifecycleMetrics,
+  SessionLifecycleToggles,
+  ThreadLifecycleSnapshot,
+} from "../shared/contracts";
+import { harnessApi } from "./transport";
+
+export interface LifecycleStateResponse {
+  toggles: SessionLifecycleToggles;
+  metrics: SessionLifecycleMetrics;
+  botId?: string;
+  botEnabled?: boolean;
+  snapshot?: ThreadLifecycleSnapshot;
+}
+
+export async function fetchLifecycleState(
+  threadId?: string,
+  options?: { background?: boolean; botId?: string },
+): Promise<LifecycleStateResponse> {
+  const params = new URLSearchParams();
+  if (threadId) params.set("threadId", threadId);
+  if (options?.botId) params.set("botId", options.botId);
+  const qs = params.size > 0 ? `?${params.toString()}` : "";
+  return harnessApi<LifecycleStateResponse>(`/api/ext/session-lifecycle/state${qs}`, {
+    background: options?.background,
+  });
+}
+
+export async function updateLifecycleToggles(
+  patch: Partial<SessionLifecycleToggles>,
+): Promise<{ toggles: SessionLifecycleToggles }> {
+  return harnessApi<{ toggles: SessionLifecycleToggles }>("/api/ext/session-lifecycle/toggle", {
+    method: "POST",
+    body: JSON.stringify(patch),
+  });
+}
+
+export async function setBotLifecycleEnabled(
+  botId: string,
+  enabled: boolean,
+  threadId?: string,
+): Promise<{ toggles: SessionLifecycleToggles; botId: string; botEnabled: boolean }> {
+  const params = new URLSearchParams({ botId });
+  if (threadId) params.set("threadId", threadId);
+  return harnessApi<{ toggles: SessionLifecycleToggles; botId: string; botEnabled: boolean }>(
+    `/api/ext/session-lifecycle/toggle?${params.toString()}`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        botId,
+        enabled,
+        ...(threadId ? { threadId } : {}),
+      }),
+    },
+  );
+}
+
+export async function skipClarifyPhase(
+  botId: string,
+  threadId: string,
+): Promise<{ snapshot: ThreadLifecycleSnapshot }> {
+  return harnessApi<{ snapshot: ThreadLifecycleSnapshot }>(
+    `/api/ext/session-lifecycle/skip-clarify?threadId=${encodeURIComponent(threadId)}`,
+    {
+      method: "POST",
+      body: JSON.stringify({ botId, threadId }),
+    },
+  );
+}
+
+export async function stopIsolatedTask(
+  botId: string,
+  threadId: string,
+): Promise<{ snapshot: ThreadLifecycleSnapshot }> {
+  return harnessApi<{ snapshot: ThreadLifecycleSnapshot }>(
+    `/api/ext/session-lifecycle/stop-isolated?threadId=${encodeURIComponent(threadId)}`,
+    {
+      method: "POST",
+      body: JSON.stringify({ botId, threadId }),
+    },
+  );
+}
+
+export async function abandonIsolatedTask(
+  botId: string,
+  threadId: string,
+): Promise<{ snapshot: ThreadLifecycleSnapshot }> {
+  return harnessApi<{ snapshot: ThreadLifecycleSnapshot }>(
+    `/api/ext/session-lifecycle/abandon-isolated?threadId=${encodeURIComponent(threadId)}`,
+    {
+      method: "POST",
+      body: JSON.stringify({ botId, threadId }),
+    },
+  );
+}
+
+export async function acceptIsolatedTask(
+  botId: string,
+  threadId: string,
+): Promise<{ snapshot: ThreadLifecycleSnapshot }> {
+  return harnessApi<{ snapshot: ThreadLifecycleSnapshot }>(
+    `/api/ext/session-lifecycle/accept-isolated?threadId=${encodeURIComponent(threadId)}`,
+    {
+      method: "POST",
+      body: JSON.stringify({ botId, threadId }),
+    },
+  );
+}
+
+export async function reverifyIsolatedTask(
+  botId: string,
+  threadId: string,
+): Promise<{ snapshot: ThreadLifecycleSnapshot }> {
+  return harnessApi<{ snapshot: ThreadLifecycleSnapshot }>(
+    `/api/ext/session-lifecycle/verify-isolated?threadId=${encodeURIComponent(threadId)}`,
+    {
+      method: "POST",
+      body: JSON.stringify({ botId, threadId }),
+    },
+  );
+}
+
+export async function undoAutoFresh(
+  botId: string,
+  threadId: string,
+): Promise<{ ok: boolean; snapshot: ThreadLifecycleSnapshot }> {
+  return harnessApi<{ ok: boolean; snapshot: ThreadLifecycleSnapshot }>(
+    `/api/ext/session-lifecycle/undo-fresh?threadId=${encodeURIComponent(threadId)}`,
+    {
+      method: "POST",
+      body: JSON.stringify({ botId, threadId }),
+    },
+  );
+}
+
+export async function fetchFeatureEvalAssignments(refresh = false): Promise<FeatureEvalAssignment[]> {
+  const data = await harnessApi<{ assignments?: FeatureEvalAssignment[] }>(
+    `/api/ext/feature-eval/assignments${refresh ? "?refresh=1" : ""}`,
+    { background: !refresh },
+  );
+  return Array.isArray(data.assignments) ? data.assignments : [];
+}
+
+export async function submitFeatureEvalFeedback(input: {
+  featureKey: string;
+  releaseVersion: string;
+  targetKind: FeatureEvalTargetKind;
+  botId: string;
+  threadId: string;
+  contextMode: FeatureEvalContextMode;
+  rating: FeatureEvalRating;
+  quickTags: string[];
+  userComment: string;
+  previewOnly?: boolean;
+}): Promise<{ ok?: boolean; id?: string; createdAt?: number; preview?: Record<string, unknown> }> {
+  return harnessApi<{ ok?: boolean; id?: string; createdAt?: number; preview?: Record<string, unknown> }>(
+    `/api/ext/feature-eval/feedback?threadId=${encodeURIComponent(input.threadId)}`,
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    },
+  );
+}

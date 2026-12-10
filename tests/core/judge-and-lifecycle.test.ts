@@ -1,0 +1,2419 @@
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { collectSessionLifecycleContext, FeatureEvalClient } from "../../packages/core/eval-client.ts";
+import { createHarnessHost, createPaceGateHost } from "../../packages/core/host-adapter.ts";
+import { createSessionLifecycle } from "../../packages/core/index.ts";
+import { BREAKER_503_COOLDOWN_MS, BREAKER_ERR_COOLDOWN_MS, buildSanitizedJudgeState, SessionLifecycleJudgeClient } from "../../packages/core/judge-client.ts";
+import { SessionLifecycleEngine } from "../../packages/core/lifecycle-engine.ts";
+import { VOLATILE_CLARIFYING_PROTOCOL, type BriefExchange } from "../../packages/core/readonly-policy.ts";
+import { SessionLifecycleStore } from "../../packages/core/state-store.ts";
+import type { TurnExecutionPolicy } from "../../packages/shared/contracts.ts";
+
+const createdDirs: string[] = [];
+
+function makeTempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "pacegate-lifecycle-test-"));
+  createdDirs.push(dir);
+  return dir;
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+afterEach(() => {
+  while (createdDirs.length > 0) {
+    const dir = createdDirs.pop()!;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("SessionLifecycleJudgeClient", () => {
+  it("handles Layer 0 slash commands and short acks in 0ms without hitting Gateway", async () => {
+    const fetchSpy = vi.fn<typeof fetch>();
+    const judge = new SessionLifecycleJudgeClient({
+      gatewayBaseUrl: () => "https://edge.example.com/v1",
+      gatewayToken: () => "tok-123",
+      fetchImpl: fetchSpy,
+    });
+
+    const plan = await judge.decidePreTurn({
+      botId: "b1",
+      threadId: "t1",
+      message: "/plan Build an analytics dashboard",
+      phase: "direct",
+      clarifyingRounds: 0,
+      turnsSinceFreshOrCompact: 0,
+      contextUsagePct: 5,
+      hasWorkspaceDiff: false,
+      hasIsolatedExecutionActive: false,
+      recentExchanges: [],
+    });
+    expect(plan.layer).toBe("layer0");
+    expect(plan.intentClarity).toBe("ambiguous_needs_plan");
+
+    const compact = await judge.decidePreTurn({
+      botId: "b1",
+      threadId: "t1",
+      message: "/compact",
+      phase: "clarifying",
+      clarifyingRounds: 1,
+      turnsSinceFreshOrCompact: 2,
+      contextUsagePct: 20,
+      hasWorkspaceDiff: false,
+      hasIsolatedExecutionActive: false,
+      recentExchanges: [],
+    });
+    expect(compact.layer).toBe("layer0");
+    expect(compact.intentClarity).toBe("clear_small");
+
+    const ack = await judge.decidePreTurn({
+      botId: "b1",
+      threadId: "t1",
+      message: "ok",
+      phase: "direct",
+      clarifyingRounds: 0,
+      turnsSinceFreshOrCompact: 1,
+      contextUsagePct: 10,
+      hasWorkspaceDiff: false,
+      hasIsolatedExecutionActive: false,
+      recentExchanges: [],
+    });
+    expect(ack.layer).toBe("layer0");
+    expect(ack.intentClarity).toBe("clear_small");
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("calls Layer 1a Edge decider when available and breaks cleanly on 503/429/errors to Layer 1b/Layer 2", async () => {
+    let clock = 1_000_000;
+    const fetchSpy = vi.fn<typeof fetch>(async (url) => {
+      const u = String(url);
+      if (u.endsWith("/harness/capabilities")) {
+        return jsonResponse({ available: true, provider: "edge", model: "edge-decider" });
+      }
+      return jsonResponse({
+        answers: {
+          intentClarity: { choice: "ambiguous_needs_plan", probabilities: { ambiguous_needs_plan: 0.89 } },
+          topicShift: { noul: 0.1 },
+          planConfirmed: { noul: 0 },
+        },
+      });
+    });
+
+    const localDecide = vi.fn(async () => ({
+      ok: true,
+      provider: "ollama",
+      model: "qwen3:1.7b",
+      answers: {
+        intentClarity: { choice: "clear_actionable", pTop: 0.92 },
+        topicShift: { p: 0.05 },
+        planConfirmed: { p: 0.1 },
+      },
+    }));
+
+    const judge = new SessionLifecycleJudgeClient({
+      gatewayBaseUrl: () => "https://edge.example.com/v1",
+      gatewayToken: () => "tok-123",
+      localDecide,
+      fetchImpl: fetchSpy,
+      now: () => clock,
+    });
+
+    expect(await judge.refreshCapabilities()).toBe(true);
+    const res1 = await judge.decidePreTurn({
+      botId: "b1",
+      threadId: "t1",
+      message: "Help me redesign our auth flow",
+      phase: "direct",
+      clarifyingRounds: 0,
+      turnsSinceFreshOrCompact: 0,
+      contextUsagePct: 2,
+      hasWorkspaceDiff: false,
+      hasIsolatedExecutionActive: false,
+      recentExchanges: [],
+    });
+    expect(res1.layer).toBe("layer1a_edge");
+    expect(res1.intentClarity).toBe("ambiguous_needs_plan");
+    expect(res1.clarityP).toBeCloseTo(0.89, 2);
+
+    // Trigger 503 -> 15-minute circuit breaker -> falls back to Layer 1b without calling Gateway again.
+    fetchSpy.mockImplementationOnce(async () => jsonResponse({ error: "DECIDER_API_KEY not configured" }, 503));
+    const res2 = await judge.decidePreTurn({
+      botId: "b1",
+      threadId: "t1",
+      message: "Refactor payment webhook handler",
+      phase: "direct",
+      clarifyingRounds: 0,
+      turnsSinceFreshOrCompact: 0,
+      contextUsagePct: 2,
+      hasWorkspaceDiff: false,
+      hasIsolatedExecutionActive: false,
+      recentExchanges: [],
+    });
+    expect(judge.isCircuitOpen()).toBe(true);
+    expect(res2.layer).toBe("layer1b_local");
+    expect(res2.circuitBroken).toBe(true);
+
+    const callsBeforeBreakerHit = fetchSpy.mock.calls.length;
+    await judge.decidePreTurn({
+      botId: "b1",
+      threadId: "t1",
+      message: "Check deployment script",
+      phase: "direct",
+      clarifyingRounds: 0,
+      turnsSinceFreshOrCompact: 0,
+      contextUsagePct: 2,
+      hasWorkspaceDiff: false,
+      hasIsolatedExecutionActive: false,
+      recentExchanges: [],
+    });
+    expect(fetchSpy.mock.calls.length).toBe(callsBeforeBreakerHit);
+
+    // Advance past 503 cooldown and verify 429 cooldown.
+    clock += BREAKER_503_COOLDOWN_MS + 100;
+    judge.resetCircuitForTests();
+    fetchSpy.mockImplementationOnce(async () => jsonResponse({ error: "rate limit" }, 429));
+    await judge.decidePreTurn({
+      botId: "b1",
+      threadId: "t1",
+      message: "Update metrics query",
+      phase: "direct",
+      clarifyingRounds: 0,
+      turnsSinceFreshOrCompact: 0,
+      contextUsagePct: 2,
+      hasWorkspaceDiff: false,
+      hasIsolatedExecutionActive: false,
+      recentExchanges: [],
+    });
+    expect(judge.isCircuitOpen()).toBe(true);
+    clock += BREAKER_ERR_COOLDOWN_MS + 100;
+    expect(judge.isCircuitOpen()).toBe(false);
+  });
+
+  it("avoids spawning heavy-process Layer 2 judge on short direct messages", async () => {
+    const generateText = vi.fn(async () => '{"intentClarity":"ambiguous_needs_plan","clarityP":0.9}');
+    const judge = new SessionLifecycleJudgeClient({
+      gatewayBaseUrl: () => null,
+      gatewayToken: () => null,
+      ownEngineJudge: () => ({ lightweight: false, generateText }),
+    });
+
+    const shortDirect = await judge.decidePreTurn({
+      botId: "b1",
+      threadId: "t1",
+      message: "Fix line 42 typo",
+      phase: "direct",
+      clarifyingRounds: 0,
+      turnsSinceFreshOrCompact: 0,
+      contextUsagePct: 1,
+      hasWorkspaceDiff: false,
+      hasIsolatedExecutionActive: false,
+      recentExchanges: [],
+    });
+    expect(generateText).not.toHaveBeenCalled();
+    expect(shortDirect.layer).toBe("layer0");
+    expect(shortDirect.provider).toBe("fallback");
+
+    const clarifyingFollowUp = await judge.decidePreTurn({
+      botId: "b1",
+      threadId: "t1",
+      message: "Go with option A",
+      phase: "clarifying",
+      clarifyingRounds: 1,
+      turnsSinceFreshOrCompact: 1,
+      contextUsagePct: 5,
+      hasWorkspaceDiff: false,
+      hasIsolatedExecutionActive: false,
+      recentExchanges: [],
+    });
+    expect(generateText).toHaveBeenCalledTimes(1);
+    expect(clarifyingFollowUp.layer).toBe("layer2_harness");
+  });
+});
+
+describe("SessionLifecycleEngine (4 stages)", () => {
+  function setupHarness(options?: {
+    contextPct?: number | null;
+    preJudgeAnswer?: (input: { message: string; phase: string }) => {
+      intentClarity: "clear_small" | "clear_actionable" | "ambiguous_needs_plan";
+      clarityP: number;
+      topicShiftP: number;
+      planConfirmedP?: number;
+      needsIsolatedExecP?: number;
+      phaseCompletedP?: number;
+    };
+    workerSendSuccess?: boolean;
+  }) {
+    const dir = makeTempDir();
+    const store = new SessionLifecycleStore(dir);
+    let exchanges: BriefExchange[] = [];
+    let workerCounter = 0;
+    const spawnedWorkers: Array<{ botId: string; mainThreadId: string; brief: string; workerThreadId: string }> = [];
+    const sentToWorkers: Array<{ workerThreadId: string; text: string }> = [];
+    const deletedWorkers: string[] = [];
+    const mainNotices: Array<{ threadId: string; text: string }> = [];
+    const freshDividers: string[] = [];
+    const compacted: Array<{ threadId: string; contextTokens?: number }> = [];
+    const replayed: string[] = [];
+
+    const judge = new SessionLifecycleJudgeClient({
+      gatewayBaseUrl: () => null,
+      gatewayToken: () => null,
+      localDecide: async ({ state }) => {
+        const msg = String(state.currentMessage ?? "");
+        const phase = String(state.phase ?? "direct");
+        if (options?.preJudgeAnswer) {
+          const a = options.preJudgeAnswer({ message: msg, phase });
+          return {
+            ok: true,
+            provider: "test-local",
+            answers: {
+              intentClarity: { choice: a.intentClarity, pTop: a.clarityP },
+              topicShift: { p: a.topicShiftP },
+              planConfirmed: { p: a.planConfirmedP ?? 0 },
+              needsIsolatedExec: { p: a.needsIsolatedExecP ?? 0 },
+              phaseCompleted: { p: a.phaseCompletedP ?? 0 },
+            },
+          };
+        }
+        return {
+          ok: true,
+          provider: "test-local",
+          answers: {
+            intentClarity: { choice: "clear_actionable", pTop: 0.9 },
+            topicShift: { p: 0 },
+            planConfirmed: { p: 0 },
+          },
+        };
+      },
+      ownEngineJudge: () => ({
+        lightweight: true,
+        generateText: async () => '{"phaseCompletedP": 0.88}',
+      }),
+    });
+
+    const engine = new SessionLifecycleEngine({
+      store,
+      judge,
+      getRecentExchanges: () => exchanges,
+      getContextUsagePct: () => ({ pct: options?.contextPct ?? 5, tokens: 40_000, instanceId: "official-gateway" }),
+      hasWorkspaceDiff: () => false,
+      startFresh: (_botId, threadId) => {
+        const id = `fresh-${freshDividers.length + 1}`;
+        freshDividers.push(`${threadId}:${id}`);
+        return { id };
+      },
+      spawnEphemeralWorker: async (input) => {
+        workerCounter += 1;
+        const workerThreadId = `worker-${workerCounter}`;
+        spawnedWorkers.push({ ...input, workerThreadId });
+        return { workerThreadId };
+      },
+      sendToWorker: async (input) => {
+        sentToWorkers.push({ workerThreadId: input.workerThreadId, text: input.text });
+        return options?.workerSendSuccess ?? true;
+      },
+      deleteWorkerTask: (_botId, workerThreadId) => {
+        deletedWorkers.push(workerThreadId);
+      },
+      appendMainNotice: (_botId, threadId, text) => {
+        mainNotices.push({ threadId, text });
+      },
+      scheduleWarmCompact: (target, contextTokens) => {
+        compacted.push({ threadId: target.threadId, contextTokens });
+      },
+      interruptWorker: async () => {},
+      replayWithPriorContext: async (input) => {
+        replayed.push(input.text);
+      },
+      broadcastState: () => {},
+    });
+
+    return {
+      store,
+      engine,
+      setExchanges: (next: BriefExchange[]) => {
+        exchanges = next;
+      },
+      spawnedWorkers,
+      sentToWorkers,
+      deletedWorkers,
+      mainNotices,
+      freshDividers,
+      compacted,
+      replayed,
+    };
+  }
+
+  it("Stage 1 + skipClarify + direct execution for short 1-turn confirmed plans", async () => {
+    const h = setupHarness({
+      contextPct: 4,
+      preJudgeAnswer: ({ phase }) =>
+        phase === "clarifying"
+          ? { intentClarity: "clear_actionable", clarityP: 0.9, topicShiftP: 0, planConfirmedP: 0.92 }
+          : { intentClarity: "ambiguous_needs_plan", clarityP: 0.85, topicShiftP: 0 },
+    });
+
+    const enter = await h.engine.beforeUserTurn({ botId: "b1", threadId: "main-1", text: "Help redesign auth" });
+    expect(enter.kind).toBe("proceed");
+    expect(enter.planReadOnly).toBe(true);
+    expect(enter.volatileInstruction).toContain("Read-only planning mode");
+    expect(h.store.getThread("main-1").phase).toBe("clarifying");
+
+    // 1B gate is NOT met (clarifyingRounds = 1, turns = 0, ctx = 4%) -> runs directly in main thread.
+    const confirmed = await h.engine.beforeUserTurn({ botId: "b1", threadId: "main-1", text: "Looks good, proceed" });
+    expect(confirmed.kind).toBe("proceed");
+    expect(confirmed.planReadOnly).toBe(false);
+    expect(confirmed.decision?.action).toBe("exit_clarifying_direct");
+    expect(h.spawnedWorkers).toHaveLength(0);
+
+    // Explicit skip button records clarifySkippedCount and returns to direct.
+    await h.engine.beforeUserTurn({ botId: "b1", threadId: "main-2", text: "/plan Something big" });
+    expect(h.store.getThread("main-2").phase).toBe("clarifying");
+    const afterSkip = h.engine.skipClarify("main-2");
+    expect(afterSkip.phase).toBe("direct");
+    expect(h.store.getMetrics().clarifySkippedCount).toBe(1);
+  });
+
+  it("Stage 2 (1B + 2 + 1A): spawns worker after 2 clarifying rounds, retains on failure for main-chat resume, and deletes after success + Stage 3 warm compact", async () => {
+    const h = setupHarness({
+      contextPct: 40,
+      preJudgeAnswer: ({ message, phase }) => {
+        if (phase === "clarifying" && message.includes("confirm")) {
+          return { intentClarity: "clear_actionable", clarityP: 0.9, topicShiftP: 0, planConfirmedP: 0.95 };
+        }
+        return { intentClarity: "ambiguous_needs_plan", clarityP: 0.86, topicShiftP: 0, planConfirmedP: 0.1 };
+      },
+    });
+    h.setExchanges([
+      { role: "user", text: "Refactor payments with sk_test_secret1234567890" },
+      { role: "assistant", text: "Plan:\n1. Split webhook handler\n2. Add tests" },
+    ]);
+
+    await h.engine.beforeUserTurn({ botId: "b1", threadId: "main-1", text: "/plan Refactor payments" });
+    await h.engine.beforeUserTurn({ botId: "b1", threadId: "main-1", text: "Use idempotency key" });
+    expect(h.store.getThread("main-1").clarifyingRounds).toBe(2);
+
+    const spawned = await h.engine.beforeUserTurn({ botId: "b1", threadId: "main-1", text: "confirm and run" });
+    expect(spawned.kind).toBe("handled_by_worker");
+    expect(spawned.workerThreadId).toBe("worker-1");
+    expect(h.spawnedWorkers[0].brief).toContain("[Isolated Execution Brief");
+    expect(h.spawnedWorkers[0].brief).not.toContain("sk_test_secret1234567890");
+
+    // 1A delayed destruction: worker failure keeps worker alive in awaiting_fix.
+    await h.engine.afterTurn({
+      botId: "b1",
+      threadId: "worker-1",
+      ok: false,
+      stopped: false,
+      replyText: "",
+      errorText: "Missing API URL in .env",
+    });
+    expect(h.deletedWorkers).toHaveLength(0);
+    expect(h.store.getThread("main-1").phase).toBe("awaiting_fix");
+    expect(h.store.getThread("main-1").isolatedTask?.status).toBe("awaiting_fix");
+
+    // User replies directly in main chat -> routed 0ms to retained worker.
+    const resumed = await h.engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "main-1",
+      text: "Set API URL to https://api.example.com",
+    });
+    expect(resumed.kind).toBe("handled_by_worker");
+    expect(resumed.decision?.action).toBe("resume_isolated");
+    expect(h.sentToWorkers).toHaveLength(1);
+    expect(h.sentToWorkers[0].workerThreadId).toBe("worker-1");
+
+    // Worker completes -> posts summary to main thread, deletes worker, and triggers warm compact (ctx 40% >= 35%).
+    await h.engine.afterTurn({
+      botId: "b1",
+      threadId: "worker-1",
+      ok: true,
+      stopped: false,
+      replyText: "All webhook tests pass.",
+    });
+    expect(h.deletedWorkers).toEqual(["worker-1"]);
+    expect(h.mainNotices).toEqual([{ threadId: "main-1", text: "All webhook tests pass." }]);
+    expect(h.store.getThread("main-1").phase).toBe("direct");
+    expect(h.store.getThread("main-1").isolatedTask?.status).toBe("completed");
+    expect(h.compacted).toEqual([{ threadId: "main-1", contextTokens: 40_000 }]);
+  });
+
+  it("Stage 4 (2A): auto startFresh on high topicShift, protects short follow-ups, and supports undo replay", async () => {
+    const h = setupHarness({
+      preJudgeAnswer: () => ({ intentClarity: "clear_actionable", clarityP: 0.9, topicShiftP: 0.92 }),
+    });
+    h.setExchanges([
+      { role: "user", text: "Check Redis cache eviction" },
+      { role: "assistant", text: "LRU eviction is currently configured." },
+    ]);
+    h.store.patchThread("main-1", { turnsSinceFreshOrCompact: 2 });
+
+    // Short anaphoric follow-up must NOT trigger auto_fresh even if judge says high topicShiftP.
+    const followUp = await h.engine.beforeUserTurn({ botId: "b1", threadId: "main-1", text: "继续" });
+    expect(followUp.decision?.action).not.toBe("auto_fresh");
+    expect(h.freshDividers).toHaveLength(0);
+
+    // Distinct new task triggers auto_fresh.
+    const shifted = await h.engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "main-1",
+      text: "Now help me draft a quarterly marketing email for Japan users",
+    });
+    expect(shifted.decision?.action).toBe("auto_fresh");
+    expect(shifted.autoFreshDividerId).toBe("fresh-1");
+    expect(h.freshDividers).toEqual(["main-1:fresh-1"]);
+
+    // User clicks "Resend with prior context".
+    const undone = await h.engine.undoAutoFresh("b1", "main-1");
+    expect(undone.ok).toBe(true);
+    expect(undone.snapshot.autoFresh?.undone).toBe(true);
+    expect(h.store.getMetrics().autoFreshUndoneCount).toBe(1);
+    expect(h.replayed[0]).toContain("[Prior context restored by user]");
+    expect(h.replayed[0]).toContain("Check Redis cache eviction");
+    expect(h.replayed[0]).toContain("draft a quarterly marketing email");
+  });
+
+  it("enters clarifying mode at clarityP 0.68 and passes through at clarityP 0.55", async () => {
+    let score = 0.55;
+    const h = setupHarness({
+      preJudgeAnswer: () => ({
+        intentClarity: "ambiguous_needs_plan",
+        clarityP: score,
+        topicShiftP: 0,
+      }),
+    });
+
+    const low = await h.engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-threshold",
+      text: "我想做一个多租户 SaaS 报表系统",
+    });
+    expect(low.planReadOnly).toBe(false);
+    expect(low.decision?.action).toBe("passthrough");
+
+    score = 0.68;
+    const mid = await h.engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-threshold",
+      text: "我想做一个多租户 SaaS 报表系统",
+    });
+    expect(mid.planReadOnly).toBe(true);
+    expect(mid.decision?.action).toBe("enter_clarifying");
+    expect(h.store.getThread("t-threshold").phase).toBe("clarifying");
+  });
+
+  it("exits clarifying mode cleanly when user shifts to an unrelated clear topic", async () => {
+    const h = setupHarness({
+      preJudgeAnswer: () => ({
+        intentClarity: "clear_actionable",
+        clarityP: 0.92,
+        topicShiftP: 0.95,
+        planConfirmedP: 0.05,
+      }),
+    });
+    h.store.patchThread("t-abandon", {
+      phase: "clarifying",
+      clarifyingRounds: 1,
+      turnsSinceFreshOrCompact: 1,
+    });
+    h.setExchanges([
+      { role: "user", text: "Help me design a multi-tenant SaaS reporting system" },
+      { role: "assistant", text: "Please confirm data sources and delivery target." },
+    ]);
+
+    const res = await h.engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-abandon",
+      text: "Check Redis cache eviction policy in server/cache.ts",
+    });
+    expect(res.kind).toBe("proceed");
+    expect(res.planReadOnly).toBe(false);
+    expect(res.autoFreshDividerId).toBe("fresh-1");
+    expect(res.decision?.action).toBe("auto_fresh");
+    expect(h.store.getThread("t-abandon").phase).toBe("direct");
+    expect(h.store.getThread("t-abandon").clarifyingRounds).toBe(0);
+  });
+
+  it("distinguishes 1-turn confirm (direct) vs 3-turn mixed flow (spawn_isolated), clears completed cards on next turn, and prevents late afterTurn resurrection after abandonIsolated", async () => {
+    const h = setupHarness({
+      contextPct: 4,
+      preJudgeAnswer: ({ message, phase }) => {
+        if (phase === "clarifying" && message.includes("确认")) {
+          return { intentClarity: "clear_actionable", clarityP: 0.93, topicShiftP: 0, planConfirmedP: 0.93 };
+        }
+        if (message.includes("纯 HTML")) {
+          return { intentClarity: "ambiguous_needs_plan", clarityP: 0.85, topicShiftP: 0 };
+        }
+        if (message.includes("任务管理小页面")) {
+          return { intentClarity: "ambiguous_needs_plan", clarityP: 0.5, topicShiftP: 0 };
+        }
+        return { intentClarity: "clear_small", clarityP: 0.9, topicShiftP: 0 };
+      },
+    });
+
+    // 1-turn quick clarify + afterTurn (clarifyingRounds=1, turnsSinceFreshOrCompact=1) -> executes directly on Turn 2.
+    await h.engine.beforeUserTurn({ botId: "b1", threadId: "t-short", text: "纯 HTML 方案先定下" });
+    await h.engine.afterTurn({ botId: "b1", threadId: "t-short", ok: true, stopped: false, replyText: "Proposed scheme." });
+    expect(h.store.getThread("t-short").turnsSinceFreshOrCompact).toBe(1);
+    const shortConfirm = await h.engine.beforeUserTurn({ botId: "b1", threadId: "t-short", text: "确认执行" });
+    expect(shortConfirm.kind).toBe("proceed");
+    expect(shortConfirm.decision?.action).toBe("exit_clarifying_direct");
+    expect(h.spawnedWorkers).toHaveLength(0);
+
+    // 3-turn mixed flow (Turn 1 direct -> Turn 2 clarify -> Turn 3 confirm) -> meets isolatedMinTurns=2 -> spawns worker!
+    const t1 = await h.engine.beforeUserTurn({ botId: "b1", threadId: "t-mixed", text: "做一个任务管理小页面" });
+    expect(t1.decision?.action).toBe("passthrough");
+    await h.engine.afterTurn({ botId: "b1", threadId: "t-mixed", ok: true, stopped: false, replyText: "Overview." });
+
+    const t2 = await h.engine.beforeUserTurn({ botId: "b1", threadId: "t-mixed", text: "做成纯 HTML/JS 单文件，先补充方案" });
+    expect(t2.decision?.action).toBe("enter_clarifying");
+    await h.engine.afterTurn({ botId: "b1", threadId: "t-mixed", ok: true, stopped: false, replyText: "Draft plan." });
+    expect(h.store.getThread("t-mixed").turnsSinceFreshOrCompact).toBe(2);
+
+    const t3 = await h.engine.beforeUserTurn({ botId: "b1", threadId: "t-mixed", text: "确认方案，开始执行并写好文件" });
+    expect(t3.kind).toBe("handled_by_worker");
+    expect(t3.decision?.action).toBe("spawn_isolated");
+    expect(h.spawnedWorkers).toHaveLength(1);
+    const workerId = h.spawnedWorkers[0].workerThreadId;
+
+    // Abandon while running: calling late afterTurn must NOT resurrect the abandoned card.
+    const abandoned = h.engine.abandonIsolated("b1", "t-mixed");
+    expect(abandoned.isolatedTask?.status).toBe("abandoned");
+    expect(h.deletedWorkers).toEqual([workerId]);
+    await h.engine.afterTurn({ botId: "b1", threadId: workerId, ok: false, stopped: true, replyText: "" });
+    expect(h.store.getThread("t-mixed").isolatedTask?.status).toBe("abandoned");
+    expect(h.store.getThread("t-mixed").phase).toBe("direct");
+
+    // Next user turn clears completed/abandoned isolatedTask automatically.
+    h.store.patchThread("t-done", {
+      phase: "direct",
+      isolatedTask: {
+        mainThreadId: "t-done",
+        workerThreadId: "w-old",
+        brief: "Old task",
+        status: "completed",
+        recentSteps: [],
+        updatedAt: 100,
+      },
+    });
+    await h.engine.beforeUserTurn({ botId: "b1", threadId: "t-done", text: "好的" });
+    expect(h.store.getThread("t-done").isolatedTask).toBeNull();
+  });
+
+  it("preserves stopped state when interrupted engine emits ok:true, stopped:false after stopIsolated, and completes on resume", async () => {
+    const h = setupHarness({
+      contextPct: 6,
+      preJudgeAnswer: ({ phase }) =>
+        phase === "clarifying"
+          ? { intentClarity: "clear_actionable", clarityP: 0.9, topicShiftP: 0, planConfirmedP: 0.92 }
+          : { intentClarity: "ambiguous_needs_plan", clarityP: 0.85, topicShiftP: 0 },
+    });
+    h.store.patchThread("t-stop", { phase: "clarifying", clarifyingRounds: 2, turnsSinceFreshOrCompact: 2 });
+
+    const spawned = await h.engine.beforeUserTurn({ botId: "b1", threadId: "t-stop", text: "确认执行" });
+    expect(spawned.kind).toBe("handled_by_worker");
+    const workerId = spawned.workerThreadId!;
+
+    const stoppedSnap = await h.engine.stopIsolated("b1", "t-stop");
+    expect(stoppedSnap.phase).toBe("awaiting_fix");
+    expect(stoppedSnap.isolatedTask?.status).toBe("stopped");
+
+    // Late turn.completed from interrupted engine with ok:true, stopped:false must NOT mark completed or delete worker.
+    await h.engine.afterTurn({
+      botId: "b1",
+      threadId: workerId,
+      ok: true,
+      stopped: false,
+      replyText: "I'll start checking the folder first.",
+    });
+    expect(h.store.getThread("t-stop").phase).toBe("awaiting_fix");
+    expect(h.store.getThread("t-stop").isolatedTask?.status).toBe("stopped");
+    expect(h.store.getThread("t-stop").isolatedTask?.blockerSummary).toBeUndefined();
+    expect(h.mainNotices).toHaveLength(0);
+    expect(h.deletedWorkers).toHaveLength(0);
+
+    // Replying in main chat resumes the retained stopped worker cleanly and completes it on finish.
+    const resumed = await h.engine.beforeUserTurn({ botId: "b1", threadId: "t-stop", text: "继续完成它" });
+    expect(resumed.kind).toBe("handled_by_worker");
+    expect(resumed.decision?.action).toBe("resume_isolated");
+    expect(h.sentToWorkers).toEqual([{ workerThreadId: workerId, text: "继续完成它" }]);
+
+    await h.engine.afterTurn({
+      botId: "b1",
+      threadId: workerId,
+      ok: true,
+      stopped: false,
+      replyText: "Dashboard completed.",
+    });
+    expect(h.store.getThread("t-stop").phase).toBe("direct");
+    expect(h.store.getThread("t-stop").isolatedTask?.status).toBe("completed");
+    expect(h.mainNotices).toEqual([{ threadId: "t-stop", text: "Dashboard completed." }]);
+    expect(h.deletedWorkers).toEqual([workerId]);
+  });
+});
+
+describe("FeatureEvalClient redaction and context modes", () => {
+  it("strips exchanges and executionBrief in metadata_only mode and redacts full_redacted context", async () => {
+    const dir = makeTempDir();
+    const store = new SessionLifecycleStore(dir);
+    store.patchThread("t-eval", {
+      phase: "executing_isolated",
+      turnsSinceFreshOrCompact: 3,
+      isolatedTask: {
+        mainThreadId: "t-eval",
+        workerThreadId: "w-9",
+        brief: "Use DECIDER_API_KEY=secret123456 to call api",
+        status: "running",
+        recentSteps: [],
+        updatedAt: 1_000,
+      },
+    });
+
+    const fullCtx = collectSessionLifecycleContext({
+      appVersion: "0.1.15",
+      releaseVersion: "0.1.0-eval.1",
+      driverKind: "claude",
+      model: "claude-sonnet-4-5",
+      place: "cloud",
+      targetKind: "isolated_task",
+      contextMode: "full_redacted",
+      snapshot: store.getThread("t-eval"),
+      recentExchanges: [{ role: "user", text: "My key is sk_test_abcdefgh123456" }],
+    });
+    expect(fullCtx.exchanges).toEqual([{ role: "user", text: "My key is [REDACTED_KEY]" }]);
+    expect(String(fullCtx.executionBrief)).toContain("DECIDER_API_KEY=[REDACTED]");
+
+    const metaCtx = collectSessionLifecycleContext({
+      appVersion: "0.1.15",
+      releaseVersion: "0.1.0-eval.1",
+      driverKind: "claude",
+      model: "claude-sonnet-4-5",
+      place: "cloud",
+      targetKind: "isolated_task",
+      contextMode: "metadata_only",
+      snapshot: store.getThread("t-eval"),
+      recentExchanges: [{ role: "user", text: "Secret prompt text" }],
+    });
+    expect(metaCtx.exchanges).toBeUndefined();
+    expect(metaCtx.executionBrief).toBeUndefined();
+
+    const submittedBodies: Array<Record<string, unknown>> = [];
+    const client = new FeatureEvalClient({
+      controlPlaneUrl: () => "https://api.example.com",
+      userToken: () => "pg_token_1234567890",
+      fetchImpl: async (_url, init) => {
+        if (init?.body) {
+          submittedBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+        }
+        return jsonResponse({
+          ok: true,
+          id: "fb-1",
+          createdAt: 123,
+          assignments: [
+            {
+              featureKey: "session-lifecycle",
+              enabled: true,
+              evalMode: true,
+              releaseVersion: "0.1.0-eval.1",
+              config: {},
+            },
+          ],
+        });
+      },
+    });
+
+    const assignments = await client.getAssignments();
+    expect(assignments).toHaveLength(1);
+    expect(assignments[0].evalMode).toBe(true);
+
+    const save = await client.submitFeedback({
+      featureKey: "session-lifecycle",
+      releaseVersion: "0.1.0-eval.1",
+      targetKind: "message",
+      rating: "suggestion",
+      quickTags: ["eval.tags.great"],
+      userComment: "Authorization: Bearer abcdef123456",
+      contextMode: "metadata_only",
+      capturedContext: { exchanges: [{ text: "leaked" }], meta: { driverKind: "codex" } },
+    });
+    expect(save.ok).toBe(true);
+    expect(submittedBodies[0].userComment).toBe("Authorization: Bearer [REDACTED]");
+    expect((submittedBodies[0].capturedContext as Record<string, unknown>).exchanges).toBeUndefined();
+  });
+
+  it("preserves Workers AI edge provider/model metadata in Layer 1a", async () => {
+    const judge = new SessionLifecycleJudgeClient({
+      gatewayBaseUrl: () => "https://edge.example.com/v1",
+      gatewayToken: () => "pg_desktop_token_1234",
+      fetchImpl: async (url) => {
+        const target = String(url);
+        if (target.endsWith("/harness/capabilities")) {
+          return jsonResponse({
+            available: true,
+            provider: "workersai",
+            model: "edge-decider",
+            policyVersion: "pacegate-default-v1",
+            seams: ["sessionLifecycle"],
+            limits: { maxStateBytes: 24_000, maxBodyBytes: 65_536 },
+            features: { taskDifficultySignal: true, hotPolicyKv: true, telemetry: true },
+          });
+        }
+        return jsonResponse({
+          provider: "workersai",
+          model: "edge-decider",
+          answers: {
+            intentClarity: {
+              choice: "ambiguous_needs_plan",
+              probabilities: { clear_small: 0.04, clear_actionable: 0.16, ambiguous_needs_plan: 0.8 },
+            },
+            topicShift: { noul: 0.1 },
+          },
+        });
+      },
+    });
+
+    await judge.refreshCapabilities(true);
+    const res = await judge.decidePreTurn({
+      botId: "b1",
+      threadId: "t1",
+      message: "我想做一个多租户 SaaS 报表系统，先帮我理清",
+      phase: "direct",
+      clarifyingRounds: 0,
+      turnsSinceFreshOrCompact: 0,
+      contextUsagePct: 5,
+      hasWorkspaceDiff: false,
+      hasIsolatedExecutionActive: false,
+      recentExchanges: [],
+    });
+    expect(res.layer).toBe("layer1a_edge");
+    expect(res.provider).toBe("workersai");
+    expect(res.model).toBe("edge-decider");
+    expect(res.intentClarity).toBe("ambiguous_needs_plan");
+  });
+
+  it("uses 3-way clarifyAction to stay only when continuing planning, exit stale/off-topic clarifying, and reset on manual fresh start", async () => {
+    let nextWireAnswer: Record<string, unknown> = {
+      intentClarity: { choice: "ambiguous_needs_plan", probabilities: { clear_small: 0.05, clear_actionable: 0.05, ambiguous_needs_plan: 0.9 } },
+      topicShift: { noul: 0.05 },
+      clarifyAction: { choice: "continue_clarifying", probabilities: { continue_clarifying: 0.92, confirm_and_execute: 0.03, exit_to_direct: 0.05 } },
+    };
+    const dir = makeTempDir();
+    const store = new SessionLifecycleStore(dir);
+    store.patchThread("t-olive", { phase: "clarifying", clarifyingRounds: 1, turnsSinceFreshOrCompact: 2 });
+    const judge = new SessionLifecycleJudgeClient({
+      gatewayBaseUrl: () => "https://edge.example.com/v1",
+      gatewayToken: () => "pg_desktop_token_1234",
+      fetchImpl: async (url) => {
+        if (String(url).endsWith("/harness/capabilities")) {
+          return jsonResponse({ available: true, provider: "workersai", model: "edge-decider", seams: ["sessionLifecycle"], limits: { maxStateBytes: 24_000, maxBodyBytes: 65_536 } });
+        }
+        return jsonResponse({ provider: "workersai", model: "edge-decider", answers: nextWireAnswer });
+      },
+    });
+    const engine = new SessionLifecycleEngine({
+      store,
+      judge,
+      getRecentExchanges: () => [
+        { role: "user", text: "帮我查 Mac 磁盘空间" },
+        { role: "assistant", text: "请回复重新检查" },
+      ],
+      getContextUsagePct: () => ({ pct: 5, tokens: 10_000, instanceId: "official-gateway" }),
+      hasWorkspaceDiff: () => false,
+      startFresh: () => ({ id: "fresh-x" }),
+      spawnEphemeralWorker: async () => null,
+      sendToWorker: async () => false,
+      deleteWorkerTask: () => {},
+      appendMainNotice: () => {},
+      scheduleWarmCompact: () => {},
+      interruptWorker: async () => {},
+      replayWithPriorContext: async () => {},
+      broadcastState: () => {},
+    });
+
+    // High-confidence continue_clarifying keeps clarifying active.
+    const stay = await engine.beforeUserTurn({ botId: "b1", threadId: "t-olive", text: "后端用 Go，数据库还没定" });
+    expect(stay.planReadOnly).toBe(true);
+    expect(stay.decision?.action).toBe("stay_clarifying");
+    expect(store.getThread("t-olive").phase).toBe("clarifying");
+
+    // Borderline/low continue_clarifying (0.34, simulating Olive "让他再检查一次" even with topicShift 0.03) exits cleanly.
+    nextWireAnswer = {
+      intentClarity: { choice: "clear_small", probabilities: { clear_small: 0.5, clear_actionable: 0.4, ambiguous_needs_plan: 0.1 } },
+      topicShift: { noul: 0.03 },
+      clarifyAction: { choice: "continue_clarifying", probabilities: { continue_clarifying: 0.34, confirm_and_execute: 0.35, exit_to_direct: 0.31 } },
+    };
+    const exitLow = await engine.beforeUserTurn({ botId: "b1", threadId: "t-olive", text: "让他再检查一次" });
+    expect(exitLow.planReadOnly).toBe(false);
+    expect(exitLow.decision?.action).toBe("exit_clarifying_direct");
+    expect(store.getThread("t-olive").phase).toBe("direct");
+    expect(store.getThread("t-olive").clarifyingRounds).toBe(0);
+
+    // Explicit exit_to_direct also exits immediately.
+    store.patchThread("t-olive", { phase: "clarifying", clarifyingRounds: 1 });
+    nextWireAnswer = {
+      intentClarity: { choice: "clear_actionable", probabilities: { clear_small: 0.05, clear_actionable: 0.9, ambiguous_needs_plan: 0.05 } },
+      topicShift: { noul: 0.1 },
+      clarifyAction: { choice: "exit_to_direct", probabilities: { continue_clarifying: 0.04, confirm_and_execute: 0.03, exit_to_direct: 0.93 } },
+    };
+    const exitExplicit = await engine.beforeUserTurn({ botId: "b1", threadId: "t-olive", text: "查一下系统时间" });
+    expect(exitExplicit.planReadOnly).toBe(false);
+    expect(exitExplicit.decision?.action).toBe("exit_clarifying_direct");
+    expect(store.getThread("t-olive").phase).toBe("direct");
+
+    // Manual Start fresh clears stuck clarifying phase and rounds.
+    store.patchThread("t-olive", { phase: "clarifying", clarifyingRounds: 2, turnsSinceFreshOrCompact: 5 });
+    const afterFresh = engine.onManualFreshStart("t-olive");
+    expect(afterFresh.phase).toBe("direct");
+    expect(afterFresh.clarifyingRounds).toBe(0);
+    expect(afterFresh.turnsSinceFreshOrCompact).toBe(0);
+  });
+
+  it("wires createPaceGateHost cleanly across spawn, deferred cleanup, and manual fresh reset", async () => {
+    const dir = makeTempDir();
+    const deletedIds: string[] = [];
+    const interruptedIds: string[] = [];
+    const notices: string[] = [];
+    let workerSeq = 0;
+
+    const host = createPaceGateHost({
+      dataDir: dir,
+      adapter: {
+        getAuthContext: () => ({
+          gatewayBaseUrl: null,
+          controlPlaneUrl: null,
+          userToken: null,
+          appVersion: "0.1.0",
+        }),
+        getThreadContext: () => ({
+          driverKind: "codex",
+          instanceId: "openai",
+          model: "gpt-4.1",
+          place: "local",
+          contextPct: 10,
+          offeredEffortLevels: ["low", "medium", "high"],
+        }),
+        getRecentExchanges: () => [],
+        hasWorkspaceDiff: () => false,
+        startFresh: () => ({ id: "fresh-host-1" }),
+        spawnIsolatedWorker: async ({ onWorkerCreated }) => {
+          workerSeq += 1;
+          const workerThreadId = `worker-host-${workerSeq}`;
+          onWorkerCreated?.(workerThreadId);
+          return { workerThreadId };
+        },
+        sendToWorker: async () => true,
+        deleteWorkerTask: (_botId, workerThreadId) => deletedIds.push(workerThreadId),
+        interruptWorker: async (_botId, workerThreadId) => {
+          interruptedIds.push(workerThreadId);
+        },
+        scheduleWarmCompact: () => {},
+        appendMainNotice: (_b, _t, text) => notices.push(text),
+        broadcastLifecycle: () => {},
+      },
+      botIdForMainThread: () => "bot-1",
+      runTurn: async () => ({ id: "m1", at: 1, role: "user", kind: "text" }),
+      readBody: async () => ({}),
+      json: () => {},
+      pass: Symbol("pass"),
+      mayChat: () => true,
+      isOwnerOrAdmin: () => true,
+    });
+
+    vi.spyOn(host.lifecycle.judge, "decidePreTurn").mockResolvedValue({
+      layer: "layer1a_edge",
+      provider: "workersai",
+      model: "edge-decider",
+      latencyMs: 50,
+      intentClarity: "clear_actionable",
+      clarityP: 0.94,
+      topicShiftP: 0.05,
+      planConfirmedP: 0.95,
+      needsIsolatedExecP: 0.9,
+      taskDifficulty: "complex",
+      taskDifficultyP: 0.85,
+      clarifyAction: "confirm_and_execute",
+      clarifyContinueP: 0.02,
+      circuitBroken: false,
+    });
+
+    host.lifecycle.store.patchThread("main-cloud", { phase: "clarifying", clarifyingRounds: 1, turnsSinceFreshOrCompact: 2 });
+    const spawned = await host.lifecycle.beforeUserTurn({ botId: "bot-1", threadId: "main-cloud", text: "确认执行" });
+    expect(spawned.kind).toBe("handled_by_worker");
+    const worker1 = spawned.workerThreadId!;
+    expect(host.lifecycle.isEphemeralWorker(worker1)).toBe(true);
+
+    await host.lifecycle.afterTurn({ botId: "bot-1", threadId: worker1, ok: true, stopped: false, replyText: "Wrote index.html" });
+    expect(deletedIds).toEqual([worker1]);
+    expect(notices).toEqual(["Wrote index.html"]);
+
+    const runningSpawn = await host.lifecycle.beforeUserTurn({ botId: "bot-1", threadId: "main-cloud", text: "确认执行" });
+    const worker2 = runningSpawn.workerThreadId!;
+    const afterManualFresh = host.lifecycle.onManualFreshStart("main-cloud");
+    expect(interruptedIds).toContain(worker2);
+    expect(deletedIds).toContain(worker2);
+    expect(afterManualFresh.phase).toBe("direct");
+    expect(afterManualFresh.isolatedTask).toBeNull();
+  });
+
+  it("spawns isolated worker on 3-way confirm_and_execute at 0.7442 and 0.60, and exits to direct on weak 0.42 tie", async () => {
+    let nextWireAnswer: Record<string, unknown> = {
+      intentClarity: { choice: "clear_actionable", probabilities: { clear_small: 0.25, clear_actionable: 0.57, ambiguous_needs_plan: 0.18 } },
+      topicShift: { noul: 0.0435 },
+      clarifyAction: {
+        choice: "confirm_and_execute",
+        probabilities: { continue_clarifying: 0.12, confirm_and_execute: 0.7442, exit_to_direct: 0.1358 },
+      },
+    };
+    const dir = makeTempDir();
+    const store = new SessionLifecycleStore(dir);
+    const spawned: string[] = [];
+    const judge = new SessionLifecycleJudgeClient({
+      gatewayBaseUrl: () => "https://edge.example.com/v1",
+      gatewayToken: () => "pg_desktop_token_1234",
+      fetchImpl: async (url) => {
+        if (String(url).endsWith("/harness/capabilities")) {
+          return jsonResponse({ available: true, provider: "workersai", model: "edge-decider", seams: ["sessionLifecycle"], limits: { maxStateBytes: 24_000, maxBodyBytes: 65_536 } });
+        }
+        return jsonResponse({ provider: "workersai", model: "edge-decider", answers: nextWireAnswer });
+      },
+    });
+    const engine = new SessionLifecycleEngine({
+      store,
+      judge,
+      getRecentExchanges: () => [
+        { role: "user", text: "做一个静态看板" },
+        { role: "assistant", text: "字段和模块结构已列出，确认后开始写入文件。" },
+      ],
+      getContextUsagePct: () => ({ pct: 6, tokens: 12_000, instanceId: "official-gateway" }),
+      hasWorkspaceDiff: () => false,
+      startFresh: () => ({ id: "fresh-tie" }),
+      spawnEphemeralWorker: async ({ mainThreadId }) => {
+        const workerThreadId = `w-${mainThreadId}-${spawned.length + 1}`;
+        spawned.push(workerThreadId);
+        return { workerThreadId };
+      },
+      sendToWorker: async () => true,
+      deleteWorkerTask: () => {},
+      appendMainNotice: () => {},
+      scheduleWarmCompact: () => {},
+      interruptWorker: async () => {},
+      replayWithPriorContext: async () => {},
+      broadcastState: () => {},
+    });
+
+    // 1. Live-observed 0.7442 confirm_and_execute meets confirmation gate and spawns isolated worker.
+    store.patchThread("t-7442", { phase: "clarifying", clarifyingRounds: 2, turnsSinceFreshOrCompact: 2 });
+    const res74 = await engine.beforeUserTurn({ botId: "b1", threadId: "t-7442", text: "确认方案，开始执行并写好所有文件" });
+    expect(res74.kind).toBe("handled_by_worker");
+    expect(res74.decision?.action).toBe("spawn_isolated");
+
+    // 2. 0.60 confirm_and_execute also meets confirmation gate.
+    nextWireAnswer = {
+      intentClarity: { choice: "clear_actionable", probabilities: { clear_small: 0.2, clear_actionable: 0.65, ambiguous_needs_plan: 0.15 } },
+      topicShift: { noul: 0.05 },
+      clarifyAction: {
+        choice: "confirm_and_execute",
+        probabilities: { continue_clarifying: 0.22, confirm_and_execute: 0.6, exit_to_direct: 0.18 },
+      },
+    };
+    store.patchThread("t-60", { phase: "clarifying", clarifyingRounds: 2, turnsSinceFreshOrCompact: 2 });
+    const res60 = await engine.beforeUserTurn({ botId: "b1", threadId: "t-60", text: "好的按上面做吧" });
+    expect(res60.kind).toBe("handled_by_worker");
+    expect(res60.decision?.action).toBe("spawn_isolated");
+
+    // 3. Weak 0.42 tie exits cleanly to direct without spawning an isolated worker.
+    nextWireAnswer = {
+      intentClarity: { choice: "clear_actionable", probabilities: { clear_small: 0.35, clear_actionable: 0.55, ambiguous_needs_plan: 0.1 } },
+      topicShift: { noul: 0.1 },
+      clarifyAction: {
+        choice: "confirm_and_execute",
+        probabilities: { continue_clarifying: 0.3, confirm_and_execute: 0.42, exit_to_direct: 0.28 },
+      },
+    };
+    store.patchThread("t-weak", { phase: "clarifying", clarifyingRounds: 2, turnsSinceFreshOrCompact: 2 });
+    const resWeak = await engine.beforeUserTurn({ botId: "b1", threadId: "t-weak", text: "看看" });
+    expect(resWeak.kind).toBe("proceed");
+    expect(resWeak.decision?.action).toBe("exit_clarifying_direct");
+    expect(spawned).toHaveLength(2);
+  });
+
+  it("preserves assistant tail questions in buildSanitizedJudgeState and stays in clarifying across Turn 2 split / Round-1 borderline answers before spawning isolated on Turn 3", async () => {
+    const longAssistantReply =
+      `好的，我们先整体拆解单文件任务管理工具的模块。${"需求说明与结构铺垫。".repeat(45)}当前仍处于只读规划阶段，请确认以下 3 点细节，你确认采用这个方案后再创建并实现 index.html。`;
+    const state = buildSanitizedJudgeState({
+      botId: "b1",
+      threadId: "t-clip",
+      message: "做成纯前端单文件 index.html，用 localStorage 存数据",
+      phase: "clarifying",
+      clarifyingRounds: 1,
+      turnsSinceFreshOrCompact: 1,
+      contextUsagePct: 4,
+      hasWorkspaceDiff: false,
+      hasIsolatedExecutionActive: false,
+      recentExchanges: [{ role: "assistant", text: longAssistantReply }],
+    });
+    const exchanges = state.recentExchanges as Array<{ role: string; text: string }>;
+    expect(exchanges[0]?.text).toContain("当前仍处于只读规划阶段");
+    expect(exchanges[0]?.text.length).toBeLessThanOrEqual(600);
+
+    let nextWireAnswer: Record<string, unknown> = {
+      intentClarity: { choice: "clear_actionable", probabilities: { clear_small: 0.1, clear_actionable: 0.8, ambiguous_needs_plan: 0.1 } },
+      topicShift: { noul: 0.04 },
+      clarifyAction: {
+        choice: "continue_clarifying",
+        probabilities: { continue_clarifying: 0.48, confirm_and_execute: 0.47, exit_to_direct: 0.05 },
+      },
+    };
+    const dir = makeTempDir();
+    const store = new SessionLifecycleStore(dir);
+    const judge = new SessionLifecycleJudgeClient({
+      gatewayBaseUrl: () => "https://edge.example.com/v1",
+      gatewayToken: () => "pg_desktop_token_1234",
+      fetchImpl: async (url) => {
+        if (String(url).endsWith("/harness/capabilities")) {
+          return jsonResponse({ available: true, provider: "workersai", model: "edge-decider", seams: ["sessionLifecycle"], limits: { maxStateBytes: 24_000, maxBodyBytes: 65_536 } });
+        }
+        return jsonResponse({ provider: "workersai", model: "edge-decider", answers: nextWireAnswer });
+      },
+    });
+    const spawned: string[] = [];
+    const engine = new SessionLifecycleEngine({
+      store,
+      judge,
+      getRecentExchanges: () => [
+        { role: "user", text: "我想做一个单文件网页版任务管理工具，先帮我理清方案" },
+        { role: "assistant", text: longAssistantReply },
+      ],
+      getContextUsagePct: () => ({ pct: 6, tokens: 12_000, instanceId: "official-gateway" }),
+      hasWorkspaceDiff: () => false,
+      startFresh: () => ({ id: "fresh-t2" }),
+      spawnEphemeralWorker: async ({ mainThreadId }) => {
+        const workerThreadId = `w-${mainThreadId}-${spawned.length + 1}`;
+        spawned.push(workerThreadId);
+        return { workerThreadId };
+      },
+      sendToWorker: async () => true,
+      deleteWorkerTask: () => {},
+      appendMainNotice: () => {},
+      scheduleWarmCompact: () => {},
+      interruptWorker: async () => {},
+      replayWithPriorContext: async () => {},
+      broadcastState: () => {},
+    });
+
+    // 1. Turn 2 split distribution (0.48 / 0.47 / 0.05) MUST stay in clarifying.
+    store.patchThread("t-turn2-split", { phase: "clarifying", clarifyingRounds: 1, turnsSinceFreshOrCompact: 1 });
+    const turn2Split = await engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-turn2-split",
+      text: "做成纯前端单文件 index.html，用 localStorage 存数据，支持按状态、优先级筛选，支持导出 CSV，不需要后端接口",
+    });
+    expect(turn2Split.planReadOnly).toBe(true);
+    expect(turn2Split.decision?.action).toBe("stay_clarifying");
+    expect(turn2Split.decision?.clarifyContinueP).toBe(0.48);
+    expect(turn2Split.decision?.clarifyExitP).toBe(0.05);
+    expect(store.getThread("t-turn2-split").phase).toBe("clarifying");
+    expect(store.getThread("t-turn2-split").clarifyingRounds).toBe(2);
+
+    // 2. Turn 2 Round-1 borderline confirm_and_execute (0.68, exit 0.03) stays in clarifying so Turn 3 can spawn isolated.
+    nextWireAnswer = {
+      intentClarity: { choice: "clear_actionable", probabilities: { clear_small: 0.08, clear_actionable: 0.84, ambiguous_needs_plan: 0.08 } },
+      topicShift: { noul: 0.03 },
+      clarifyAction: {
+        choice: "confirm_and_execute",
+        probabilities: { continue_clarifying: 0.29, confirm_and_execute: 0.68, exit_to_direct: 0.03 },
+      },
+    };
+    store.patchThread("t-round1-border", { phase: "clarifying", clarifyingRounds: 1, turnsSinceFreshOrCompact: 1 });
+    const round1Border = await engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-round1-border",
+      text: "做成纯前端单文件 index.html，用 localStorage 存数据，支持按状态、优先级筛选，支持导出 CSV，不需要后端接口",
+    });
+    expect(round1Border.planReadOnly).toBe(true);
+    expect(round1Border.decision?.action).toBe("stay_clarifying");
+    expect(store.getThread("t-round1-border").phase).toBe("clarifying");
+    expect(store.getThread("t-round1-border").clarifyingRounds).toBe(2);
+
+    // 3. Turn 3 Round-2 confirmation (0.66) spawns isolated worker.
+    nextWireAnswer = {
+      intentClarity: { choice: "clear_actionable", probabilities: { clear_small: 0.05, clear_actionable: 0.9, ambiguous_needs_plan: 0.05 } },
+      topicShift: { noul: 0.02 },
+      clarifyAction: {
+        choice: "confirm_and_execute",
+        probabilities: { continue_clarifying: 0.3, confirm_and_execute: 0.66, exit_to_direct: 0.04 },
+      },
+    };
+    const turn3Spawn = await engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-round1-border",
+      text: "确认方案，按上面的要求开始执行，直接创建并写好 index.html 文件",
+    });
+    expect(turn3Spawn.kind).toBe("handled_by_worker");
+    expect(turn3Spawn.decision?.action).toBe("spawn_isolated");
+    expect(spawned).toHaveLength(1);
+
+    // 4. Round-1 high-confidence explicit confirmation (0.85) still confirms immediately.
+    nextWireAnswer = {
+      intentClarity: { choice: "clear_actionable", probabilities: { clear_small: 0.05, clear_actionable: 0.9, ambiguous_needs_plan: 0.05 } },
+      topicShift: { noul: 0.02 },
+      clarifyAction: {
+        choice: "confirm_and_execute",
+        probabilities: { continue_clarifying: 0.1, confirm_and_execute: 0.85, exit_to_direct: 0.05 },
+      },
+    };
+    store.patchThread("t-round1-explicit", { phase: "clarifying", clarifyingRounds: 1, turnsSinceFreshOrCompact: 1 });
+    const round1Explicit = await engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-round1-explicit",
+      text: "确认方案，直接开始写代码",
+    });
+    expect(round1Explicit.kind).toBe("proceed");
+    expect(round1Explicit.planReadOnly).toBe(false);
+    expect(round1Explicit.decision?.action).toBe("exit_clarifying_direct");
+  });
+
+  it("re-judges cleanly in direct context after auto_fresh abandons clarifying so short queries do not re-enter clarifying, and passes through /fresh", async () => {
+    const seenStates: Array<{ phase?: unknown; recentExchanges?: unknown }> = [];
+    const dir = makeTempDir();
+    const store = new SessionLifecycleStore(dir);
+    let cleanRejudgeChoice: "clear_small" | "ambiguous_needs_plan" = "clear_small";
+    const judge = new SessionLifecycleJudgeClient({
+      gatewayBaseUrl: () => "https://edge.example.com/v1",
+      gatewayToken: () => "pg_desktop_token_1234",
+      fetchImpl: async (url, init) => {
+        if (String(url).endsWith("/harness/capabilities")) {
+          return jsonResponse({ available: true, provider: "workersai", model: "edge-decider", seams: ["sessionLifecycle"], limits: { maxStateBytes: 24_000, maxBodyBytes: 65_536 } });
+        }
+        const payload = JSON.parse(String(init?.body ?? "{}")) as { state?: { phase?: unknown; recentExchanges?: unknown } };
+        seenStates.push(payload.state ?? {});
+        if (payload.state?.phase === "clarifying") {
+          return jsonResponse({
+            provider: "workersai",
+            model: "edge-decider",
+            answers: {
+              intentClarity: { choice: "ambiguous_needs_plan", probabilities: { clear_small: 0.08, clear_actionable: 0.08, ambiguous_needs_plan: 0.84 } },
+              topicShift: { noul: 0.86 },
+              clarifyAction: { choice: "exit_to_direct", probabilities: { continue_clarifying: 0.05, confirm_and_execute: 0.05, exit_to_direct: 0.9 } },
+            },
+          });
+        }
+        return jsonResponse({
+          provider: "workersai",
+          model: "edge-decider",
+          answers: {
+            intentClarity: {
+              choice: cleanRejudgeChoice,
+              probabilities:
+                cleanRejudgeChoice === "clear_small"
+                  ? { clear_small: 0.92, clear_actionable: 0.06, ambiguous_needs_plan: 0.02 }
+                  : { clear_small: 0.05, clear_actionable: 0.1, ambiguous_needs_plan: 0.85 },
+            },
+            topicShift: { noul: 0.02 },
+          },
+        });
+      },
+    });
+
+    const engine = new SessionLifecycleEngine({
+      store,
+      judge,
+      getRecentExchanges: () => [
+        { role: "user", text: "我想做一个多租户 SaaS 报表系统，先帮我理清" },
+        { role: "assistant", text: "先确定租户隔离、报表搭建方式与数据来源。" },
+      ],
+      getContextUsagePct: () => ({ pct: 8, tokens: 15_000, instanceId: "official-gateway" }),
+      hasWorkspaceDiff: () => false,
+      startFresh: () => ({ id: "fresh-clean" }),
+      spawnEphemeralWorker: async () => null,
+      sendToWorker: async () => false,
+      deleteWorkerTask: () => {},
+      appendMainNotice: () => {},
+      scheduleWarmCompact: () => {},
+      interruptWorker: async () => {},
+      replayWithPriorContext: async () => {},
+      broadcastState: () => {},
+    });
+
+    // 1. Polluted clarifying judge triggers auto_fresh, but clean re-judge keeps simple query in direct mode.
+    store.patchThread("t-offtopic", { phase: "clarifying", clarifyingRounds: 1, turnsSinceFreshOrCompact: 1 });
+    const cleanExit = await engine.beforeUserTurn({ botId: "b1", threadId: "t-offtopic", text: "帮我查一下当前系统时间" });
+    expect(cleanExit.planReadOnly).toBe(false);
+    expect(cleanExit.decision?.action).toBe("auto_fresh");
+    expect(store.getThread("t-offtopic").phase).toBe("direct");
+    expect(store.getThread("t-offtopic").clarifyingRounds).toBe(0);
+    expect(seenStates).toHaveLength(2);
+    expect(seenStates[1]?.phase).toBe("direct");
+    expect(seenStates[1]?.recentExchanges).toEqual([]);
+
+    // 2. If the clean topic truly is broad/ambiguous on its own, auto_fresh enters clarifying cleanly.
+    cleanRejudgeChoice = "ambiguous_needs_plan";
+    store.patchThread("t-new-broad", { phase: "clarifying", clarifyingRounds: 1, turnsSinceFreshOrCompact: 1 });
+    const broadShift = await engine.beforeUserTurn({ botId: "b1", threadId: "t-new-broad", text: "我想从零设计一个分布式任务调度系统，先帮我理清" });
+    expect(broadShift.planReadOnly).toBe(true);
+    expect(broadShift.decision?.action).toBe("auto_fresh");
+    expect(store.getThread("t-new-broad").phase).toBe("clarifying");
+    expect(store.getThread("t-new-broad").clarifyingRounds).toBe(1);
+
+    // 3. Literal /fresh passes through Layer 0 directly without entering clarifying.
+    store.patchThread("t-slash-fresh", { phase: "clarifying", clarifyingRounds: 1 });
+    const slashFresh = await engine.beforeUserTurn({ botId: "b1", threadId: "t-slash-fresh", text: "/fresh" });
+    expect(slashFresh.planReadOnly).toBe(false);
+    expect(slashFresh.decision?.layer).toBe("layer0");
+    expect(slashFresh.decision?.action).toBe("exit_clarifying_direct");
+  });
+
+  it("spawns isolated worker from direct mode, after abandon, after side-topic exit, and on Round-1 confirm when current turn needsIsolatedExec >= 0.65", async () => {
+    let nextWireAnswer: Record<string, unknown> = {
+      intentClarity: { choice: "clear_actionable", probabilities: { clear_small: 0.05, clear_actionable: 0.88, ambiguous_needs_plan: 0.07 } },
+      topicShift: { noul: 0.04 },
+      needsIsolatedExec: { noul: 0.91 },
+    };
+    const dir = makeTempDir();
+    const store = new SessionLifecycleStore(dir);
+    const judge = new SessionLifecycleJudgeClient({
+      gatewayBaseUrl: () => "https://edge.example.com/v1",
+      gatewayToken: () => "pg_desktop_token_1234",
+      fetchImpl: async (url) => {
+        if (String(url).endsWith("/harness/capabilities")) {
+          return jsonResponse({ available: true, provider: "workersai", model: "edge-decider", seams: ["sessionLifecycle"], limits: { maxStateBytes: 24_000, maxBodyBytes: 65_536 } });
+        }
+        return jsonResponse({ provider: "workersai", model: "edge-decider", answers: nextWireAnswer });
+      },
+    });
+    const spawned: string[] = [];
+    const deleted: string[] = [];
+    const engine = new SessionLifecycleEngine({
+      store,
+      judge,
+      getRecentExchanges: () => [
+        { role: "user", text: "我想做一个单文件任务管理工具" },
+        { role: "assistant", text: "好的，请确认方案后开始。" },
+      ],
+      getContextUsagePct: () => ({ pct: 6, tokens: 8_000, instanceId: "official-gateway" }),
+      hasWorkspaceDiff: () => false,
+      startFresh: () => ({ id: "fresh-iso" }),
+      spawnEphemeralWorker: async ({ mainThreadId }) => {
+        const workerThreadId = `w-${mainThreadId}-${spawned.length + 1}`;
+        spawned.push(workerThreadId);
+        return { workerThreadId };
+      },
+      sendToWorker: async () => true,
+      deleteWorkerTask: (_botId, workerId) => {
+        deleted.push(workerId);
+      },
+      appendMainNotice: () => {},
+      scheduleWarmCompact: () => {},
+      interruptWorker: async () => {},
+      replayWithPriorContext: async () => {},
+      broadcastState: () => {},
+    });
+
+    // 1. Direct mode substantive build/confirm triggers spawn_isolated on current turn.
+    const directSpawn = await engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-direct-iso",
+      text: "确认方案，创建一个完整美观的单文件 index.html，并做完整语法与功能自检",
+    });
+    expect(directSpawn.kind).toBe("handled_by_worker");
+    expect(directSpawn.decision?.action).toBe("spawn_isolated");
+    expect(directSpawn.decision?.needsIsolatedExecP).toBe(0.91);
+    expect(store.getThread("t-direct-iso").phase).toBe("executing_isolated");
+
+    // 2. After abandonIsolated resets to direct, resending the build/confirm prompt spawns isolated again.
+    engine.abandonIsolated("b1", "t-direct-iso");
+    expect(deleted).toHaveLength(1);
+    expect(store.getThread("t-direct-iso").phase).toBe("direct");
+    const afterAbandonSpawn = await engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-direct-iso",
+      text: "确认方案，创建一个完整美观的单文件 index.html，并做完整语法与功能自检",
+    });
+    expect(afterAbandonSpawn.kind).toBe("handled_by_worker");
+    expect(afterAbandonSpawn.decision?.action).toBe("spawn_isolated");
+
+    // 3a. Pure greeting hits Layer 0 directly; non-greeting clear_small still guards against needsIsolatedExec bleed.
+    nextWireAnswer = {
+      intentClarity: { choice: "clear_small", probabilities: { clear_small: 0.72, clear_actionable: 0.2, ambiguous_needs_plan: 0.08 } },
+      topicShift: { noul: 0.08 },
+      needsIsolatedExec: { noul: 0.94 },
+    };
+    const greetingWithPollutedNoul = await engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-clear-small-polluted",
+      text: "你好，简单介绍一下你自己",
+    });
+    expect(greetingWithPollutedNoul.kind).toBe("proceed");
+    expect(greetingWithPollutedNoul.planReadOnly).toBe(false);
+    expect(greetingWithPollutedNoul.decision?.layer).toBe("layer0");
+    expect(greetingWithPollutedNoul.decision?.action).toBe("passthrough");
+
+    const nonGreetingWithPollutedNoul = await engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-clear-small-polluted",
+      text: "顺便问下 localStorage 最多能存多少 MB",
+    });
+    expect(nonGreetingWithPollutedNoul.kind).toBe("proceed");
+    expect(nonGreetingWithPollutedNoul.planReadOnly).toBe(false);
+    expect(nonGreetingWithPollutedNoul.decision?.layer).toBe("layer1a_edge");
+    expect(nonGreetingWithPollutedNoul.decision?.action).toBe("passthrough");
+
+    // 3b. Direct mode with ambiguous_needs_plan enters clarifying even if needsIsolatedExec is high.
+    nextWireAnswer = {
+      intentClarity: { choice: "ambiguous_needs_plan", probabilities: { clear_small: 0.05, clear_actionable: 0.25, ambiguous_needs_plan: 0.7 } },
+      topicShift: { noul: 0.08 },
+      needsIsolatedExec: { noul: 0.86 },
+    };
+    const ambiguousButHighNoul = await engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-ambig-exec",
+      text: "我想做一个单文件网页版任务管理工具，先帮我理清方案",
+    });
+    expect(ambiguousButHighNoul.kind).toBe("proceed");
+    expect(ambiguousButHighNoul.planReadOnly).toBe(true);
+    expect(ambiguousButHighNoul.decision?.action).toBe("enter_clarifying");
+
+    // 4. Round-1 clarifying confirm with confirm_and_execute >= 0.65 & needsIsolatedExec >= 0.65 spawns immediately without 2 rounds.
+    nextWireAnswer = {
+      intentClarity: { choice: "clear_actionable", probabilities: { clear_small: 0.05, clear_actionable: 0.9, ambiguous_needs_plan: 0.05 } },
+      topicShift: { noul: 0.03 },
+      needsIsolatedExec: { noul: 0.89 },
+      clarifyAction: { choice: "confirm_and_execute", probabilities: { continue_clarifying: 0.2, confirm_and_execute: 0.72, exit_to_direct: 0.08 } },
+    };
+    store.patchThread("t-round1-confirm", { phase: "clarifying", clarifyingRounds: 1, turnsSinceFreshOrCompact: 1 });
+    const round1Spawn = await engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-round1-confirm",
+      text: "确认方案，按上面的要求开始执行",
+    });
+    expect(round1Spawn.kind).toBe("handled_by_worker");
+    expect(round1Spawn.decision?.action).toBe("spawn_isolated");
+
+    // 5. Simple query passes through cleanly when needsIsolatedExec < 0.65.
+    nextWireAnswer = {
+      intentClarity: { choice: "clear_small", probabilities: { clear_small: 0.94, clear_actionable: 0.05, ambiguous_needs_plan: 0.01 } },
+      topicShift: { noul: 0.1 },
+      needsIsolatedExec: { noul: 0.04 },
+    };
+    const simplePass = await engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-simple-pass",
+      text: "顺便问一下系统时间",
+    });
+    expect(simplePass.kind).toBe("proceed");
+    expect(simplePass.planReadOnly).toBe(false);
+    expect(simplePass.decision?.action).toBe("passthrough");
+    expect(spawned).toHaveLength(3);
+  });
+
+  it("anchors clarifying plans across side-topic detours, isolates abandoned confirmations, expires stale anchors, and includes sample-data guidance", async () => {
+    const dir = makeTempDir();
+    const store = new SessionLifecycleStore(dir);
+    let exchanges: BriefExchange[] = [];
+    const seenJudgeStates: Array<{ recentExchanges?: unknown }> = [];
+    const spawnedBriefs: Array<{ brief: string; workerThreadId: string }> = [];
+    let nextWireAnswer: Record<string, unknown> = {
+      intentClarity: { choice: "ambiguous_needs_plan", probabilities: { clear_small: 0.05, clear_actionable: 0.08, ambiguous_needs_plan: 0.87 } },
+      topicShift: { noul: 0.04 },
+      needsIsolatedExec: { noul: 0.1 },
+    };
+    let judgeCallCount = 0;
+
+    const judge = new SessionLifecycleJudgeClient({
+      gatewayBaseUrl: () => "https://edge.example.com/v1",
+      gatewayToken: () => "pg_desktop_token_1234",
+      fetchImpl: async (url, init) => {
+        if (String(url).endsWith("/harness/capabilities")) {
+          return jsonResponse({ available: true, provider: "workersai", model: "edge-decider", seams: ["sessionLifecycle"], limits: { maxStateBytes: 24_000, maxBodyBytes: 65_536 } });
+        }
+        judgeCallCount += 1;
+        const payload = JSON.parse(String(init?.body ?? "{}")) as { state?: { recentExchanges?: unknown } };
+        seenJudgeStates.push(payload.state ?? {});
+        return jsonResponse({ provider: "workersai", model: "edge-decider", answers: nextWireAnswer });
+      },
+    });
+    const engine = new SessionLifecycleEngine({
+      store,
+      judge,
+      getRecentExchanges: () => exchanges,
+      getContextUsagePct: () => ({ pct: 6, tokens: 12_000, instanceId: "official-gateway" }),
+      hasWorkspaceDiff: () => false,
+      startFresh: () => ({ id: "fresh-anchor" }),
+      spawnEphemeralWorker: async ({ brief }) => {
+        const workerThreadId = `w-anchor-${spawnedBriefs.length + 1}`;
+        spawnedBriefs.push({ brief, workerThreadId });
+        return { workerThreadId };
+      },
+      sendToWorker: async () => true,
+      deleteWorkerTask: () => {},
+      appendMainNotice: () => {},
+      scheduleWarmCompact: () => {},
+      interruptWorker: async () => {},
+      replayWithPriorContext: async () => {},
+      broadcastState: () => {},
+    });
+
+    // Turn 1: clarify enters planning & saves initial user requirement + assistant plan after turn.
+    const t1Req = "我想做一个单文件网页版任务管理工具，支持登录、任务增删改查、搜索筛选和导出，先帮我理清方案";
+    const t1Plan = "我建议的实现计划：\n1. 设计响应式页面与 localStorage 存储\n2. 列表与看板视图\n3. 搜索筛选与 CSV 导出";
+    await engine.beforeUserTurn({ botId: "b1", threadId: "t-sb", text: t1Req });
+    exchanges = [
+      { role: "user", text: t1Req },
+      { role: "assistant", text: t1Plan },
+    ];
+    await engine.afterTurn({ botId: "b1", threadId: "t-sb", ok: true, stopped: false, replyText: t1Plan });
+    expect(store.getThread("t-sb").planAnchor?.planText).toContain("我建议的实现计划");
+
+    // Turn 2: side-topic query exits clarifying to direct without overwriting planAnchor.
+    nextWireAnswer = {
+      intentClarity: { choice: "clear_small", probabilities: { clear_small: 0.9, clear_actionable: 0.08, ambiguous_needs_plan: 0.02 } },
+      topicShift: { noul: 0.15 },
+      clarifyAction: { choice: "exit_to_direct", probabilities: { continue_clarifying: 0.05, confirm_and_execute: 0.02, exit_to_direct: 0.93 } },
+    };
+    const sideTurn = await engine.beforeUserTurn({ botId: "b1", threadId: "t-sb", text: "帮我查一下当前系统时间" });
+    expect(sideTurn.decision?.action).toBe("exit_clarifying_direct");
+    exchanges = [
+      ...exchanges,
+      { role: "user", text: "帮我查一下当前系统时间" },
+      { role: "assistant", text: "当前系统时间是：2026 年 12 月 7 日 08:04:02（UTC+00:00）。" },
+    ];
+    await engine.afterTurn({
+      botId: "b1",
+      threadId: "t-sb",
+      ok: true,
+      stopped: false,
+      replyText: "当前系统时间是：2026 年 12 月 7 日 08:04:02（UTC+00:00）。",
+    });
+
+    // Turn 3: confirm after side-topic spawns isolated using Turn 1 planAnchor (never side-topic reply!) and includes sample-data instruction.
+    nextWireAnswer = {
+      intentClarity: { choice: "clear_actionable", probabilities: { clear_small: 0.05, clear_actionable: 0.9, ambiguous_needs_plan: 0.05 } },
+      topicShift: { noul: 0.08 },
+      needsIsolatedExec: { noul: 0.92 },
+    };
+    const confirmPrompt = "确认方案，按上面的要求开始执行，创建一个完整美观的单文件 index.html";
+    const t3 = await engine.beforeUserTurn({ botId: "b1", threadId: "t-sb", text: confirmPrompt });
+    expect(t3.decision?.action).toBe("spawn_isolated");
+    expect(spawnedBriefs[0].brief).toContain("我建议的实现计划");
+    expect(spawnedBriefs[0].brief).toContain("seed a few realistic sample items on first load");
+    expect(spawnedBriefs[0].brief).not.toContain("当前系统时间是");
+    expect(spawnedBriefs[0].brief).not.toContain("帮我查一下当前系统时间");
+
+    // Stop & abandon leaves unanswered Turn 3 user message in host thread exchanges.
+    await engine.stopIsolated("b1", "t-sb");
+    engine.abandonIsolated("b1", "t-sb");
+    exchanges = [...exchanges, { role: "user", text: confirmPrompt }];
+
+    // Turn 4a: Greeting hits Layer 0 at 0ms with zero Gateway call.
+    const callsBeforeGreeting = judgeCallCount;
+    const greeting = await engine.beforeUserTurn({ botId: "b1", threadId: "t-sb", text: "你好，简单介绍一下你自己" });
+    expect(greeting.decision?.layer).toBe("layer0");
+    expect(greeting.decision?.action).toBe("passthrough");
+    expect(judgeCallCount).toBe(callsBeforeGreeting);
+    exchanges = [
+      ...exchanges,
+      { role: "user", text: "你好，简单介绍一下你自己" },
+      { role: "assistant", text: "你好，我是助手。" },
+    ];
+    await engine.afterTurn({ botId: "b1", threadId: "t-sb", ok: true, stopped: false, replyText: "你好，我是助手。" });
+
+    // Turn 4b: Next non-greeting turn sees stripped recentExchanges (abandoned Turn 3 prompt excluded!).
+    seenJudgeStates.length = 0;
+    nextWireAnswer = {
+      intentClarity: { choice: "clear_small", probabilities: { clear_small: 0.93, clear_actionable: 0.05, ambiguous_needs_plan: 0.02 } },
+      topicShift: { noul: 0.1 },
+      needsIsolatedExec: { noul: 0.05 },
+    };
+    const followQ = await engine.beforeUserTurn({ botId: "b1", threadId: "t-sb", text: "顺便问下 localStorage 最多能存多少 MB" });
+    expect(followQ.decision?.action).toBe("passthrough");
+    const serializedSeen = JSON.stringify(seenJudgeStates[0]?.recentExchanges ?? []);
+    expect(serializedSeen).not.toContain(confirmPrompt);
+    exchanges = [
+      ...exchanges,
+      { role: "user", text: "顺便问下 localStorage 最多能存多少 MB" },
+      { role: "assistant", text: "一般约 5MB。" },
+    ];
+    await engine.afterTurn({ botId: "b1", threadId: "t-sb", ok: true, stopped: false, replyText: "一般约 5MB。" });
+
+    // Turn 5: Re-confirming still uses preserved Turn 1 planAnchor within 3 turns!
+    nextWireAnswer = {
+      intentClarity: { choice: "clear_actionable", probabilities: { clear_small: 0.04, clear_actionable: 0.91, ambiguous_needs_plan: 0.05 } },
+      topicShift: { noul: 0.1 },
+      needsIsolatedExec: { noul: 0.9 },
+    };
+    await engine.beforeUserTurn({ botId: "b1", threadId: "t-sb", text: confirmPrompt });
+    expect(spawnedBriefs[1].brief).toContain("我建议的实现计划");
+
+    // Completing isolated task clears planAnchor & abandonedTriggerTexts.
+    await engine.afterTurn({ botId: "b1", threadId: spawnedBriefs[1].workerThreadId, ok: true, stopped: false, replyText: "Done!" });
+    expect(store.getThread("t-sb").planAnchor).toBeNull();
+    expect(store.getThread("t-sb").abandonedTriggerTexts).toEqual([]);
+
+    // Separate check: planAnchor expires after > 3 non-clarifying turns and is ignored on high topicShiftP.
+    store.patchThread("t-expire", {
+      phase: "direct",
+      turnsSinceFreshOrCompact: 5,
+      planAnchor: { userRequirements: ["Req 1"], planText: "Old plan", savedAtTurn: 1, updatedAt: 1 },
+    });
+    await engine.afterTurn({ botId: "b1", threadId: "t-expire", ok: true, stopped: false, replyText: "More chat" });
+    expect(store.getThread("t-expire").planAnchor).toBeNull();
+
+    // Live-observed Scenario B variant: Turn 2 triggers auto_fresh (topicShiftP=0.86) on lightweight time lookup,
+    // Turn 3 confirmation returns high topicShiftP (0.74 / 0.90) vs Turn 2 but still keeps Turn 1 planAnchor!
+    exchanges = [];
+    nextWireAnswer = {
+      intentClarity: { choice: "ambiguous_needs_plan", probabilities: { clear_small: 0.05, clear_actionable: 0.08, ambiguous_needs_plan: 0.87 } },
+      topicShift: { noul: 0.04 },
+      needsIsolatedExec: { noul: 0.1 },
+    };
+    await engine.beforeUserTurn({ botId: "b1", threadId: "t-af-sb", text: t1Req });
+    exchanges = [
+      { role: "user", text: t1Req },
+      { role: "assistant", text: t1Plan },
+    ];
+    await engine.afterTurn({ botId: "b1", threadId: "t-af-sb", ok: true, stopped: false, replyText: t1Plan });
+
+    nextWireAnswer = {
+      intentClarity: { choice: "clear_small", probabilities: { clear_small: 0.88, clear_actionable: 0.09, ambiguous_needs_plan: 0.03 } },
+      topicShift: { noul: 0.86 },
+      needsIsolatedExec: { noul: 0.08 },
+      clarifyAction: { choice: "exit_to_direct", probabilities: { continue_clarifying: 0.05, confirm_and_execute: 0.03, exit_to_direct: 0.92 } },
+    };
+    const afSide = await engine.beforeUserTurn({ botId: "b1", threadId: "t-af-sb", text: "帮我查一下当前系统时间" });
+    expect(afSide.decision?.action).toBe("auto_fresh");
+    expect(store.getThread("t-af-sb").planAnchor?.planText).toContain("我建议的实现计划");
+    expect(store.getThread("t-af-sb").planAnchor?.savedAtTurn).toBe(0);
+    exchanges = [
+      ...exchanges,
+      { role: "user", text: "帮我查一下当前系统时间" },
+      { role: "assistant", text: "当前系统时间是：2026 年 12 月 7 日 09:07:48（UTC+00:00）。" },
+    ];
+    await engine.afterTurn({
+      botId: "b1",
+      threadId: "t-af-sb",
+      ok: true,
+      stopped: false,
+      replyText: "当前系统时间是：2026 年 12 月 7 日 09:07:48（UTC+00:00）。",
+    });
+
+    // Return confirmation hits topicShiftP=0.90 relative to time reply, yet matches PLAN_REFERENCE_RE -> no auto_fresh & preserves Turn 1 planAnchor!
+    nextWireAnswer = {
+      intentClarity: { choice: "clear_actionable", probabilities: { clear_small: 0.04, clear_actionable: 0.9, ambiguous_needs_plan: 0.06 } },
+      topicShift: { noul: 0.9 },
+      needsIsolatedExec: { noul: 0.75 },
+    };
+    const afConfirm = await engine.beforeUserTurn({ botId: "b1", threadId: "t-af-sb", text: confirmPrompt });
+    expect(afConfirm.decision?.action).toBe("spawn_isolated");
+    const lastBrief = spawnedBriefs[spawnedBriefs.length - 1].brief;
+    expect(lastBrief).toContain("我建议的实现计划");
+    expect(lastBrief).not.toContain("当前系统时间是");
+    expect(lastBrief).not.toContain("帮我查一下当前系统时间");
+
+    // Unrelated brand-new task (topicShiftP=0.92, no plan reference/tokens) does NOT receive old task-manager planAnchor.
+    store.patchThread("t-unrelated", {
+      phase: "direct",
+      turnsSinceFreshOrCompact: 0,
+      planAnchor: { userRequirements: [t1Req], planText: t1Plan, savedAtTurn: 0, updatedAt: 1 },
+    });
+    nextWireAnswer = {
+      intentClarity: { choice: "clear_actionable", probabilities: { clear_small: 0.05, clear_actionable: 0.9, ambiguous_needs_plan: 0.05 } },
+      topicShift: { noul: 0.92 },
+      needsIsolatedExec: { noul: 0.88 },
+    };
+    await engine.beforeUserTurn({ botId: "b1", threadId: "t-unrelated", text: "帮我写一个 Python 脚本解析 nginx 访问日志" });
+    const unrelatedBrief = spawnedBriefs[spawnedBriefs.length - 1].brief;
+    expect(unrelatedBrief).not.toContain("我建议的实现计划");
+  });
+});
+
+describe("Signal-Decision Router & PaceGateHostAdapter", () => {
+  it("forbids external implementation_plan.md artifacts in VOLATILE_CLARIFYING_PROTOCOL and sets Layer 0 taskDifficulty", async () => {
+    expect(VOLATILE_CLARIFYING_PROTOCOL).toContain("implementation_plan.md");
+    expect(VOLATILE_CLARIFYING_PROTOCOL).toContain("inline chat reply text");
+
+    const judge = new SessionLifecycleJudgeClient({
+      gatewayBaseUrl: () => null,
+      gatewayToken: () => null,
+    });
+    const greeting = await judge.decidePreTurn({
+      botId: "b1",
+      threadId: "t-l0",
+      message: "你好",
+      phase: "direct",
+      clarifyingRounds: 0,
+      turnsSinceFreshOrCompact: 0,
+      contextUsagePct: 1,
+      hasWorkspaceDiff: false,
+      hasIsolatedExecutionActive: false,
+      recentExchanges: [],
+    });
+    expect(greeting.layer).toBe("layer0");
+    expect(greeting.taskDifficulty).toBe("trivial");
+  });
+
+  it("calls /v1/harness/capabilities, caches /v1/harness/policy, posts /v1/harness/decide, and falls back to /v1/systemone on 404", async () => {
+    const urls: string[] = [];
+    const fetchSpy = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      urls.push(url);
+      if (url.endsWith("/harness/capabilities")) {
+        return jsonResponse({ available: true, model: "edge-decider", policyVersion: "2026.12.08-remote" });
+      }
+      if (url.endsWith("/harness/policy")) {
+        return jsonResponse({
+          policy: {
+            version: "2026.12.08-remote",
+            updatedAt: 1,
+            thresholds: {
+              clarifyMinConfidence: 0.65,
+              planConfirmMinConfidence: 0.65,
+              topicShiftMinConfidence: 0.8,
+              warmCompactMinPct: 80,
+              warmCompactMinTurns: 8,
+              isolatedMinClarifyingRounds: 1,
+              isolatedMinTurns: 3,
+              isolatedMinContextPct: 35,
+              phaseCompleteMinConfidence: 0.85,
+              difficultyMinConfidence: 0.65,
+            },
+            difficultyRules: [
+              { difficulty: "trivial", minConfidence: 0.65, intraThreadEffort: "low", isolatedEffort: "low", isolatedTier: "balanced", freshStartTier: "balanced" },
+              { difficulty: "standard", minConfidence: 0.65, intraThreadEffort: "low", isolatedEffort: "medium", isolatedTier: "balanced", freshStartTier: "balanced" },
+              { difficulty: "complex", minConfidence: 0.65, intraThreadEffort: "medium", isolatedEffort: "high", isolatedTier: "flagship", freshStartTier: "flagship" },
+              { difficulty: "deep_reasoning", minConfidence: 0.65, intraThreadEffort: "high", isolatedEffort: "high", isolatedTier: "flagship", freshStartTier: "flagship" },
+            ],
+            models: [],
+            engineGuardrails: [],
+          },
+        });
+      }
+      if (url.endsWith("/harness/decide")) {
+        return jsonResponse({
+          ok: true,
+          provider: "workersai",
+          model: "edge-decider",
+          policyVersion: "2026.12.08-remote",
+          answers: {
+            intentClarity: { choice: "clear_actionable", probabilities: { clear_actionable: 0.91 } },
+            topicShift: { noul: 0.04 },
+            needsIsolatedExec: { noul: 0.82 },
+            taskDifficulty: { choice: "deep_reasoning", probabilities: { deep_reasoning: 0.88 } },
+          },
+        });
+      }
+      return jsonResponse({ error: "not found" }, 404);
+    });
+
+    const judge = new SessionLifecycleJudgeClient({
+      gatewayBaseUrl: () => "https://edge.example.com/v1",
+      gatewayToken: () => "tok-123",
+      fetchImpl: fetchSpy,
+    });
+    expect(await judge.refreshCapabilities(true)).toBe(true);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(judge.getActivePolicy().version).toBe("2026.12.08-remote");
+
+    const decided = await judge.decidePreTurn({
+      botId: "b1",
+      threadId: "t-gw",
+      message: "Diagnose race condition in lock cleanup and refactor safely",
+      phase: "direct",
+      clarifyingRounds: 0,
+      turnsSinceFreshOrCompact: 0,
+      contextUsagePct: 5,
+      hasWorkspaceDiff: false,
+      hasIsolatedExecutionActive: false,
+      recentExchanges: [],
+    });
+    expect(decided.taskDifficulty).toBe("deep_reasoning");
+    expect(decided.policyVersion).toBe("2026.12.08-remote");
+    expect(urls.some((u) => u.endsWith("/harness/decide"))).toBe(true);
+
+    // Opt-in legacy fallback returning 404 on /harness/decide seamlessly falls back to /systemone.
+    const legacyUrls: string[] = [];
+    const legacyJudge = new SessionLifecycleJudgeClient({
+      gatewayBaseUrl: () => "https://legacy.example.com/v1",
+      gatewayToken: () => "tok-456",
+      legacySystemOne: { enabled: true, model: "edge-legacy" },
+      fetchImpl: async (input) => {
+        const u = String(input);
+        legacyUrls.push(u);
+        if (u.endsWith("/harness/decide")) return jsonResponse({ error: "not found" }, 404);
+        return jsonResponse({
+          ok: true,
+          model: "edge-legacy",
+          answers: {
+            intentClarity: { choice: "ambiguous_needs_plan", probabilities: { ambiguous_needs_plan: 0.85 } },
+            topicShift: { noul: 0.02 },
+            needsIsolatedExec: { noul: 0.1 },
+          },
+        });
+      },
+    });
+    const leg = await legacyJudge.decidePreTurn({
+      botId: "b1",
+      threadId: "t-leg",
+      message: "Design modular analytics workspace",
+      phase: "direct",
+      clarifyingRounds: 0,
+      turnsSinceFreshOrCompact: 0,
+      contextUsagePct: 2,
+      hasWorkspaceDiff: false,
+      hasIsolatedExecutionActive: false,
+      recentExchanges: [],
+    });
+    expect(leg.layer).toBe("layer1a_edge");
+    expect(legacyUrls.some((u) => u.endsWith("/systemone"))).toBe(true);
+  });
+
+  it("applies TurnExecutionPolicy across Codex, Gemini variants, Grok plan guardrails, and PaceGateHostAdapter", async () => {
+    const dir = makeTempDir();
+    const spawnedPolicies: Array<{ brief: string; policy: TurnExecutionPolicy }> = [];
+    let runtimeDriver = "codex";
+    let runtimeModel = "gpt-4.1";
+    let pinnedModel = false;
+
+    const judgeAnswer = {
+      intentClarity: "clear_actionable" as const,
+      clarityP: 0.92,
+      topicShiftP: 0.03,
+      planConfirmedP: 0.93,
+      needsIsolatedExecP: 0.9,
+      taskDifficulty: "deep_reasoning" as const,
+      taskDifficultyP: 0.91,
+      clarifyAction: "confirm_and_execute" as const,
+      clarifyContinueP: 0.02,
+      circuitBroken: false,
+    };
+
+    const host = createHarnessHost({
+      dataDir: dir,
+      adapter: {
+        getAuthContext: () => ({ gatewayBaseUrl: null, controlPlaneUrl: null, userToken: null, appVersion: "0.2.0" }),
+        getThreadContext: () => ({
+          driverKind: runtimeDriver,
+          instanceId: runtimeDriver,
+          model: runtimeModel,
+          pinnedEffort: false,
+          pinnedModel,
+          place: "cloud",
+          contextPct: 12,
+          offeredEffortLevels: ["low", "medium", "high"],
+          offeredVariants: ["low", "medium", "high", "xhigh"],
+          supportsModelVariants: runtimeDriver === "geminiAgent",
+          catalogModels: [
+            { id: "gpt-5", provider: "openai", effortLevels: ["low", "medium", "high", "xhigh"] },
+            { id: "gpt-4.1", provider: "openai", effortLevels: ["low", "medium", "high"] },
+            { id: "gemini-2.5-pro", provider: "google", variants: [{ id: "low" }, { id: "medium" }, { id: "high" }] },
+          ],
+        }),
+        getRecentExchanges: () => [
+          { role: "user", text: "Build Pomodoro timer" },
+          { role: "assistant", text: "1. Single HTML\n2. Self-check" },
+        ],
+        hasWorkspaceDiff: () => false,
+        startFresh: () => ({ id: "fresh-1" }),
+        spawnIsolatedWorker: async ({ brief, policy }) => {
+          spawnedPolicies.push({ brief, policy });
+          return { workerThreadId: `w-${spawnedPolicies.length}` };
+        },
+        sendToWorker: async () => true,
+        deleteWorkerTask: () => {},
+        interruptWorker: async () => {},
+        scheduleWarmCompact: () => {},
+        appendMainNotice: () => {},
+        broadcastLifecycle: () => {},
+      },
+      botIdForMainThread: () => "b1",
+      runTurn: async () => ({ id: "m1", at: Date.now(), role: "user", kind: "text" }),
+      readBody: async () => ({}),
+      json: () => {},
+      pass: Symbol("pass"),
+      mayChat: () => true,
+      isOwnerOrAdmin: () => true,
+    });
+
+    // 1. Direct deep_reasoning on Codex keeps gpt-4.1 fixed (KV cache safe) and sets effortOverride="high".
+    vi.spyOn(host.lifecycle.judge, "decidePreTurn").mockResolvedValueOnce({
+      layer: "layer1a_edge",
+      provider: "workersai",
+      model: "edge-decider",
+      latencyMs: 50,
+      ...judgeAnswer,
+      needsIsolatedExecP: 0.1,
+    });
+    const directOut = await host.lifecycle.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-codex",
+      text: "Explain root cause of race condition in detail",
+    });
+    expect(directOut.kind).toBe("proceed");
+    expect(directOut.policy?.modelOverride).toBeUndefined();
+    expect(directOut.policy?.effortOverride).toBe("high");
+
+    // 2. Spawning isolated worker on deep_reasoning upgrades gpt-4.1 -> gpt-5.
+    vi.spyOn(host.lifecycle.judge, "decidePreTurn").mockResolvedValueOnce({
+      layer: "layer1a_edge",
+      provider: "workersai",
+      model: "edge-decider",
+      latencyMs: 50,
+      ...judgeAnswer,
+    });
+    const isoOut = await host.lifecycle.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-codex",
+      text: "Build Pomodoro timer and verify with headless browser",
+    });
+    expect(isoOut.kind).toBe("handled_by_worker");
+    expect(spawnedPolicies[0]?.policy.modelOverride?.model).toBe("gpt-5");
+    expect(spawnedPolicies[0]?.policy.effortOverride).toBe("high");
+    expect(host.lifecycle.store.getThread("t-codex").isolatedTask?.routeModel).toBe("gpt-5");
+
+    // 3. Pinned model prevents tier override on isolated spawn.
+    pinnedModel = true;
+    vi.spyOn(host.lifecycle.judge, "decidePreTurn").mockResolvedValueOnce({
+      layer: "layer1a_edge",
+      provider: "workersai",
+      model: "edge-decider",
+      latencyMs: 50,
+      ...judgeAnswer,
+    });
+    await host.lifecycle.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-codex-pinned",
+      text: "Build another app and verify with headless browser",
+    });
+    expect(spawnedPolicies[1]?.policy.modelOverride).toBeUndefined();
+    expect(spawnedPolicies[1]?.policy.autoRoute?.pinnedByUser).toBe(true);
+    pinnedModel = false;
+
+    // 4. Variant-based engine clarifying emits variantOverride + planReadOnly without writing external artifacts.
+    runtimeDriver = "geminiAgent";
+    runtimeModel = "gemini-2.5-pro";
+    vi.spyOn(host.lifecycle.judge, "decidePreTurn").mockResolvedValueOnce({
+      layer: "layer1a_edge",
+      provider: "workersai",
+      model: "edge-decider",
+      latencyMs: 50,
+      intentClarity: "ambiguous_needs_plan",
+      clarityP: 0.88,
+      topicShiftP: 0.02,
+      planConfirmedP: 0.05,
+      needsIsolatedExecP: 0.1,
+      taskDifficulty: "complex",
+      taskDifficultyP: 0.85,
+      circuitBroken: false,
+    });
+    const agClarify = await host.lifecycle.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-ag",
+      text: "Design a multi-panel telemetry dashboard",
+    });
+    expect(agClarify.planReadOnly).toBe(true);
+    expect(agClarify.policy?.variantOverride).toBe("low");
+    expect(agClarify.policy?.disableNativePlanMode).toBeUndefined();
+
+    // 5. Grok clarifying sets disableNativePlanMode=true to avoid native plan loops.
+    runtimeDriver = "grokAgent";
+    runtimeModel = "grok-4";
+    vi.spyOn(host.lifecycle.judge, "decidePreTurn").mockResolvedValueOnce({
+      layer: "layer1a_edge",
+      provider: "workersai",
+      model: "edge-decider",
+      latencyMs: 50,
+      intentClarity: "ambiguous_needs_plan",
+      clarityP: 0.88,
+      topicShiftP: 0.02,
+      planConfirmedP: 0.05,
+      needsIsolatedExecP: 0.1,
+      taskDifficulty: "complex",
+      taskDifficultyP: 0.85,
+      circuitBroken: false,
+    });
+    const grokClarify = await host.lifecycle.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-grok",
+      text: "Plan a CLI deployment script",
+    });
+    expect(grokClarify.planReadOnly).toBe(true);
+    expect(grokClarify.policy?.disableNativePlanMode).toBe(true);
+    expect(VOLATILE_CLARIFYING_PROTOCOL).toContain("ls, pwd, find, or cat");
+
+    // 6. Read-only Q&A / negation never falsely spawns an isolated worker in direct mode.
+    vi.spyOn(host.lifecycle.judge, "decidePreTurn").mockResolvedValueOnce({
+      layer: "layer1a_edge",
+      provider: "workersai",
+      model: "edge-decider",
+      latencyMs: 50,
+      intentClarity: "clear_actionable",
+      clarityP: 0.85,
+      topicShiftP: 0.08,
+      planConfirmedP: 0,
+      needsIsolatedExecP: 0.9,
+      taskDifficulty: "complex",
+      taskDifficultyP: 0.55,
+      circuitBroken: false,
+    });
+    const explainOut = await host.lifecycle.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-codex",
+      text: "请用一句话说明刚才生成的 index.html 在哪里，不要修改或创建文件",
+    });
+    expect(explainOut.kind).toBe("proceed");
+    expect(explainOut.decision?.action).toBe("passthrough");
+  });
+
+  it("executes Signal-Driven Adaptive Verification: L1 auto-rework, L2 full_signoff -> awaiting_acceptance -> 0ms rework -> accept & /verify", async () => {
+    const dir = makeTempDir();
+    const workspaceDir = makeTempDir();
+    const store = new SessionLifecycleStore(dir);
+    let workerCounter = 0;
+    const sentToWorkers: Array<{ workerThreadId: string; text: string }> = [];
+    const deletedWorkers: string[] = [];
+    const mainNotices: Array<{ threadId: string; text: string }> = [];
+    const auditResponses: Array<{ text: string; provider: string; model?: string } | null> = [];
+    let forceFullSignal = false;
+
+    const judge = new SessionLifecycleJudgeClient({
+      gatewayBaseUrl: () => null,
+      gatewayToken: () => null,
+      localDecide: async () => ({
+        ok: true,
+        provider: "test-local",
+        answers: {
+          intentClarity: { choice: "clear_actionable", pTop: 0.92 },
+          topicShift: { p: 0.05 },
+          needsIsolatedExec: { p: 0.9 },
+          taskDifficulty: { choice: "complex", pTop: 0.85 },
+          verificationTier: { choice: forceFullSignal ? "full_signoff" : "checkpoint", pTop: 0.88 },
+        },
+      }),
+    });
+
+    const engine = new SessionLifecycleEngine({
+      store,
+      judge,
+      getRecentExchanges: () => [],
+      getContextUsagePct: () => ({ pct: 40, tokens: 40_000, instanceId: "inst-1" }),
+      getWorkspaceDir: () => workspaceDir,
+      runIndependentAudit: async () => auditResponses.shift() ?? null,
+      hasWorkspaceDiff: () => false,
+      startFresh: () => ({ id: "fresh-v" }),
+      spawnEphemeralWorker: async ({ onWorkerCreated }) => {
+        workerCounter += 1;
+        const workerThreadId = `vw-${workerCounter}`;
+        onWorkerCreated?.(workerThreadId);
+        return { workerThreadId };
+      },
+      sendToWorker: async ({ workerThreadId, text }) => {
+        sentToWorkers.push({ workerThreadId, text });
+        return true;
+      },
+      deleteWorkerTask: (_b, workerThreadId) => deletedWorkers.push(workerThreadId),
+      appendMainNotice: (_b, threadId, text) => mainNotices.push({ threadId, text }),
+      scheduleWarmCompact: () => {},
+      interruptWorker: async () => {},
+      replayWithPriorContext: async () => {},
+      broadcastState: () => {},
+    });
+
+    // 1. L1 checkpoint fails on broken JS syntax -> auto-reworks 1 round -> passes and auto-closes cleanly.
+    const l1Start = await engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-l1",
+      text: "做一个单文件 demo.html 计时器原型",
+    });
+    expect(l1Start.workerThreadId).toBe("vw-1");
+    expect(store.getThread("t-l1").isolatedTask?.verificationTier).toBe("checkpoint");
+
+    writeFileSync(join(workspaceDir, "demo.html"), "<html><body><script>const bad = (;</script></body></html>");
+    await engine.afterTurn({ botId: "b1", threadId: "vw-1", ok: true, stopped: false, replyText: "Built `demo.html`." });
+    expect(sentToWorkers).toHaveLength(1);
+    expect(sentToWorkers[0]?.text).toContain("Automated Verification Failed — Rework Round 1");
+    expect(deletedWorkers).toHaveLength(0);
+
+    writeFileSync(join(workspaceDir, "demo.html"), "<html><body><script>const ok = 1;</script></body></html>");
+    await engine.afterTurn({ botId: "b1", threadId: "vw-1", ok: true, stopped: false, replyText: "Fixed `demo.html`." });
+    expect(store.getThread("t-l1").phase).toBe("direct");
+    expect(store.getThread("t-l1").isolatedTask?.status).toBe("completed");
+    expect(store.getThread("t-l1").isolatedTask?.verificationReport?.verdict).toBe("pass");
+    expect(deletedWorkers).toEqual(["vw-1"]);
+
+    // 2. L2 full_signoff: transitions through verifying -> awaiting_acceptance, keeps worker alive for 0ms rework, then accepts!
+    forceFullSignal = true;
+    const l2Start = await engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-l2",
+      text: "搭建多角色管理员与员工审批流，支持桌面和移动端 390px 响应式上线版本",
+    });
+    expect(l2Start.workerThreadId).toBe("vw-2");
+    expect(store.getThread("t-l2").isolatedTask?.verificationTier).toBe("full_signoff");
+
+    writeFileSync(
+      join(workspaceDir, "approval.html"),
+      `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><style>@media (max-width:480px){body{display:flex;flex-wrap:wrap;}}</style></head><body><script>const roles = ["admin","employee"];</script></body></html>`,
+    );
+    auditResponses.push({
+      text: '{"verdict":"pass","summary":"Admin & Employee flows verified across desktop and mobile","checks":[{"id":"roles","label":"Role separation","category":"role_flow","status":"pass","detail":"Admin & employee verified"}],"gaps":[]}',
+      provider: "codex",
+      model: "gpt-4.1",
+    });
+    await engine.afterTurn({
+      botId: "b1",
+      threadId: "vw-2",
+      ok: true,
+      stopped: false,
+      replyText: "Built `approval.html` with Admin & Employee workflows.",
+    });
+    expect(store.getThread("t-l2").phase).toBe("awaiting_acceptance");
+    expect(store.getThread("t-l2").isolatedTask?.status).toBe("awaiting_acceptance");
+    expect(deletedWorkers).toEqual(["vw-1"]);
+
+    // User requests adjustment directly while awaiting acceptance -> 0ms rework in SAME worker vw-2
+    const userRework = await engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-l2",
+      text: "手机端顶部加一个角色统计徽章",
+    });
+    expect(userRework.kind).toBe("handled_by_worker");
+    expect(userRework.workerThreadId).toBe("vw-2");
+    expect(sentToWorkers[1]?.text).toContain("[User Acceptance Feedback");
+
+    auditResponses.push({
+      text: '{"verdict":"pass","summary":"Updated mobile role badge verified","checks":[],"gaps":[]}',
+      provider: "codex",
+      model: "gpt-4.1",
+    });
+    await engine.afterTurn({
+      botId: "b1",
+      threadId: "vw-2",
+      ok: true,
+      stopped: false,
+      replyText: "Added role counter badge to `approval.html`.",
+    });
+    expect(store.getThread("t-l2").phase).toBe("awaiting_acceptance");
+
+    // Re-verify button checks cleanly without duplicating notice
+    auditResponses.push({
+      text: '{"verdict":"pass","summary":"Re-audit confirmed","checks":[],"gaps":[]}',
+      provider: "codex",
+      model: "gpt-4.1",
+    });
+    const noticesBeforeReverify = mainNotices.length;
+    const reverifySnap = await engine.reverifyIsolated("b1", "t-l2");
+    expect(reverifySnap.isolatedTask?.status).toBe("awaiting_acceptance");
+    expect(mainNotices.length).toBe(noticesBeforeReverify);
+
+    // Clicking accept closes and cleans up vw-2 cleanly
+    const accepted = engine.acceptIsolated("b1", "t-l2");
+    expect(accepted.phase).toBe("direct");
+    expect(accepted.isolatedTask?.status).toBe("completed");
+    expect(deletedWorkers).toEqual(["vw-1", "vw-2"]);
+
+    // Explicit `/verify` in direct mode runs L1 checks cleanly in read-only mode
+    const directVerify = await engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-l2",
+      text: "/verify approval.html",
+    });
+    expect(directVerify.kind).toBe("proceed");
+    expect(directVerify.planReadOnly).toBe(true);
+    expect(directVerify.decision?.action).toBe("manual_verify");
+    expect(directVerify.volatileInstruction).toContain("L1 deterministic check snapshot");
+
+    // Also verify text acceptance ("确认验收") closes awaiting_acceptance cleanly
+    store.patchThread("t-text-accept", {
+      phase: "awaiting_acceptance",
+      isolatedTask: {
+        mainThreadId: "t-text-accept",
+        workerThreadId: "vw-text",
+        brief: "Task",
+        status: "awaiting_acceptance",
+        recentSteps: [],
+        verificationTier: "full_signoff",
+        updatedAt: 1,
+      },
+    });
+    const textAccept = await engine.beforeUserTurn({ botId: "b1", threadId: "t-text-accept", text: "确认验收" });
+    expect(textAccept.kind).toBe("proceed");
+    expect(store.getThread("t-text-accept").isolatedTask?.status).toBe("completed");
+    expect(deletedWorkers).toContain("vw-text");
+
+    // 3. Topic shift during awaiting_acceptance silently accepts & closes retained worker then triggers auto_fresh
+    let shiftMode = true;
+    const hShiftJudge = new SessionLifecycleJudgeClient({
+      gatewayBaseUrl: () => null,
+      gatewayToken: () => null,
+      localDecide: async () => ({
+        ok: true,
+        provider: "test-local",
+        answers: {
+          intentClarity: { choice: "clear_small", pTop: 0.9 },
+          topicShift: { p: shiftMode ? 0.95 : 0.05 },
+          needsIsolatedExec: { p: 0 },
+          taskDifficulty: { choice: "trivial", pTop: 0.9 },
+        },
+      }),
+    });
+    const shiftExchanges: BriefExchange[] = [
+      { role: "user", text: "Build approval app" },
+      { role: "assistant", text: "Done." },
+    ];
+    const shiftDeleted: string[] = [];
+    const shiftFresh: string[] = [];
+    const shiftEngine = new SessionLifecycleEngine({
+      store,
+      judge: hShiftJudge,
+      getRecentExchanges: () => shiftExchanges,
+      getContextUsagePct: () => ({ pct: 10, instanceId: "inst-1" }),
+      hasWorkspaceDiff: () => false,
+      startFresh: (_b, tid) => {
+        shiftFresh.push(tid);
+        return { id: "fresh-shift" };
+      },
+      spawnEphemeralWorker: async () => null,
+      sendToWorker: async () => true,
+      deleteWorkerTask: (_b, wid) => shiftDeleted.push(wid),
+      appendMainNotice: () => {},
+      scheduleWarmCompact: () => {},
+      interruptWorker: async () => {},
+      replayWithPriorContext: async () => {},
+      broadcastState: () => {},
+    });
+    store.patchThread("t-shift-accept", {
+      phase: "awaiting_acceptance",
+      turnsSinceFreshOrCompact: 2,
+      isolatedTask: {
+        mainThreadId: "t-shift-accept",
+        workerThreadId: "vw-shift",
+        brief: "Approval app",
+        status: "awaiting_acceptance",
+        recentSteps: [],
+        verificationTier: "full_signoff",
+        updatedAt: 1,
+      },
+    });
+    const shiftRes = await shiftEngine.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-shift-accept",
+      text: "帮我写一封给日本客户的新年问候邮件",
+    });
+    expect(shiftRes.decision?.action).toBe("auto_fresh");
+    expect(shiftFresh).toEqual(["t-shift-accept"]);
+    expect(shiftDeleted).toEqual(["vw-shift"]);
+    shiftMode = false;
+
+    // 4. verifyGen cancellation guard: stopping during verifying prevents late audit from mutating stopped state
+    let resolveAudit!: (val: { text: string; provider: string } | null) => void;
+    const raceEngine = new SessionLifecycleEngine({
+      store,
+      judge: hShiftJudge,
+      getRecentExchanges: () => [],
+      getContextUsagePct: () => ({ pct: 10 }),
+      getWorkspaceDir: () => workspaceDir,
+      runIndependentAudit: () =>
+        new Promise((resolve) => {
+          resolveAudit = resolve;
+        }),
+      hasWorkspaceDiff: () => false,
+      startFresh: () => null,
+      spawnEphemeralWorker: async () => null,
+      sendToWorker: async () => true,
+      deleteWorkerTask: () => {},
+      appendMainNotice: () => {},
+      scheduleWarmCompact: () => {},
+      interruptWorker: async () => {},
+      replayWithPriorContext: async () => {},
+      broadcastState: () => {},
+    });
+    store.patchThread("t-race", {
+      phase: "executing_isolated",
+      isolatedTask: {
+        mainThreadId: "t-race",
+        workerThreadId: "vw-race",
+        brief: "Race task",
+        status: "running",
+        recentSteps: [],
+        verificationTier: "full_signoff",
+        updatedAt: 1,
+      },
+    });
+    const verifyingPromise = raceEngine.afterTurn({
+      botId: "b1",
+      threadId: "vw-race",
+      ok: true,
+      stopped: false,
+      replyText: "Created `approval.html`.",
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    await raceEngine.stopIsolated("b1", "t-race");
+    resolveAudit({ text: '{"verdict":"pass","summary":"Late","checks":[],"gaps":[]}', provider: "codex" });
+    await verifyingPromise;
+    expect(store.getThread("t-race").phase).toBe("awaiting_fix");
+    expect(store.getThread("t-race").isolatedTask?.status).toBe("stopped");
+  });
+
+  it("supports per-bot Smart Orchestration toggle with persistence, clarifying clear, and global fallback", async () => {
+    const dir = makeTempDir();
+    const events: Array<{ type: string; threadId: string; botId?: string; botEnabled?: boolean }> = [];
+    let decideCalls = 0;
+    let bodyQueue: unknown[] = [];
+
+    const makeLc = () =>
+      createSessionLifecycle({
+        dataDir: dir,
+        appVersion: () => "0.1.15",
+        controlPlaneUrl: () => null,
+        gatewayBaseUrl: () => null,
+        userToken: () => null,
+        localDecide: async () => {
+          decideCalls += 1;
+          return {
+            ok: true,
+            provider: "local_test",
+            answers: {
+              intentClarity: { choice: "ambiguous_needs_plan", pTop: 0.9 },
+              needsIsolatedExec: { p: 0.85 },
+              topicShift: { p: 0 },
+              taskDifficulty: { choice: "standard" as const, pTop: 0.7 },
+            },
+          };
+        },
+        getRecentExchanges: () => [],
+        getThreadMeta: () => ({ driverKind: "codex", model: "gpt-4.1", place: "local", contextPct: 10 }),
+        hasWorkspaceDiff: () => false,
+        startFresh: () => null,
+        spawnEphemeralWorker: async () => null,
+        sendToWorker: async () => true,
+        deleteWorkerTask: () => {},
+        appendMainNotice: () => {},
+        scheduleWarmCompact: () => {},
+        interruptWorker: async () => {},
+        replayWithPriorContext: async () => {},
+        broadcastLifecycle: (ev) => {
+          events.push({
+            type: ev.type,
+            threadId: ev.threadId,
+            ...(ev.botId !== undefined ? { botId: ev.botId } : {}),
+            ...(ev.botEnabled !== undefined ? { botEnabled: ev.botEnabled } : {}),
+          });
+        },
+        botIdForMainThread: (tid) => (tid === "tA" ? "botA" : tid === "tB" ? "botB" : undefined),
+        readBody: async () => bodyQueue.shift(),
+        mayChat: (auth, botId) => (auth as { allowBot?: string })?.allowBot !== `deny:${botId}`,
+        isOwnerOrAdmin: (auth) => Boolean((auth as { admin?: boolean })?.admin),
+      });
+
+    const invoke = async (
+      lc: ReturnType<typeof makeLc>,
+      method: string,
+      urlStr: string,
+      auth: unknown = { admin: true },
+      body?: unknown,
+    ) => {
+      if (body !== undefined) bodyQueue.push(body);
+      const url = new URL(`http://127.0.0.1${urlStr}`);
+      let outStatus = 0;
+      let outBody: unknown = null;
+      const handled = await lc.handleRoute({
+        req: {} as IncomingMessage,
+        res: {} as ServerResponse,
+        path: url.pathname,
+        url,
+        method,
+        auth,
+        json: (_res, status, payload) => {
+          outStatus = status;
+          outBody = payload;
+          return true;
+        },
+        pass: Symbol("pass"),
+      });
+      return { handled, status: outStatus, body: outBody as Record<string, unknown> };
+    };
+
+    const lc1 = makeLc();
+    expect(lc1.store.isBotEnabled("botA")).toBe(true);
+    expect(lc1.store.isBotEnabled("botB")).toBe(true);
+
+    // Seed botA in clarifying phase to verify turning OFF skips clarifying immediately
+    lc1.store.setPhase("tA", "clarifying");
+    const disableRes = await invoke(
+      lc1,
+      "POST",
+      "/api/ext/session-lifecycle/toggle?botId=botA&threadId=tA",
+      { admin: false }, // non-admin with chat rights can toggle per bot
+      { botId: "botA", threadId: "tA", enabled: false },
+    );
+    expect(disableRes).toMatchObject({
+      handled: true,
+      status: 200,
+      body: { toggles: { enabled: true }, botId: "botA", botEnabled: false },
+    });
+    expect(lc1.store.getThread("tA").phase).toBe("direct");
+    expect(lc1.store.isBotEnabled("botA")).toBe(false);
+    expect(lc1.store.isBotEnabled("botB")).toBe(true);
+    expect(lc1.store.getToggles().enabled).toBe(true);
+    expect(events.some((e) => e.type === "lifecycle.bot_toggle" && e.botId === "botA" && e.botEnabled === false)).toBe(true);
+
+    // Disabled botA bypasses lifecycle engine completely, while botB still engages clarify on broad prompt
+    const turnA = await lc1.beforeUserTurn({ botId: "botA", threadId: "tA", text: "帮我做一个番茄钟小工具" });
+    expect(turnA).toEqual({ kind: "proceed", planReadOnly: false });
+    expect(decideCalls).toBe(0);
+    await lc1.afterTurn({ botId: "botA", threadId: "tA", ok: true, stopped: false, replyText: "Done" });
+    expect(lc1.store.getThread("tA").turnsSinceFreshOrCompact).toBe(0);
+
+    const turnB = await lc1.beforeUserTurn({ botId: "botB", threadId: "tB", text: "帮我做一个番茄钟小工具" });
+    expect(turnB.planReadOnly).toBe(true);
+    expect(decideCalls).toBe(1);
+
+    // Persists across store reload
+    const lc2 = makeLc();
+    expect(lc2.store.isBotEnabled("botA")).toBe(false);
+    expect(lc2.store.isBotEnabled("botB")).toBe(true);
+    const stateA = await invoke(lc2, "GET", "/api/ext/session-lifecycle/state?threadId=tA");
+    expect(stateA.body).toMatchObject({ botId: "botA", botEnabled: false });
+    const stateB = await invoke(lc2, "GET", "/api/ext/session-lifecycle/state?botId=botB");
+    expect(stateB.body).toMatchObject({ botId: "botB", botEnabled: true });
+
+    // ThreadId-only toggle resolves bot via botIdForMainThread and rejects unknown threadId instead of flipping global toggles
+    expect(
+      (await invoke(lc2, "POST", "/api/ext/session-lifecycle/toggle?threadId=unknown-thread", { admin: true }, { threadId: "unknown-thread", enabled: false })).status,
+    ).toBe(400);
+    expect(lc2.store.getToggles().enabled).toBe(true);
+    expect(
+      (await invoke(lc2, "POST", "/api/ext/session-lifecycle/toggle?threadId=tB", { admin: false }, { threadId: "tB", enabled: false })).body,
+    ).toMatchObject({ botId: "botB", botEnabled: false, toggles: { enabled: true } });
+    expect(lc2.store.isBotEnabled("botB")).toBe(false);
+    await invoke(lc2, "POST", "/api/ext/session-lifecycle/toggle?threadId=tB", { admin: false }, { threadId: "tB", enabled: true });
+
+    // Validation & auth checks
+    expect(
+      (await invoke(lc2, "POST", "/api/ext/session-lifecycle/toggle?botId=botA", { admin: true }, { botId: "botB", enabled: false })).status,
+    ).toBe(400);
+    expect(
+      (await invoke(lc2, "POST", "/api/ext/session-lifecycle/toggle", { allowBot: "deny:botA" }, { botId: "botA", enabled: true })).status,
+    ).toBe(403);
+    expect(
+      (await invoke(lc2, "POST", "/api/ext/session-lifecycle/toggle", { admin: false }, { enabled: false })).status,
+    ).toBe(403);
+
+    // Global off overrides all bots, and re-enabling botA restores it cleanly
+    await invoke(lc2, "POST", "/api/ext/session-lifecycle/toggle", { admin: true }, { enabled: false });
+    expect(lc2.store.isBotEnabled("botB")).toBe(false);
+    await invoke(lc2, "POST", "/api/ext/session-lifecycle/toggle", { admin: true }, { enabled: true });
+    expect(lc2.store.isBotEnabled("botA")).toBe(false);
+    expect(lc2.store.isBotEnabled("botB")).toBe(true);
+
+    await invoke(lc2, "POST", "/api/ext/session-lifecycle/toggle?botId=botA", { admin: true }, { botId: "botA", enabled: true });
+    expect(lc2.store.isBotEnabled("botA")).toBe(true);
+    expect(lc2.store.getBotOverrides()).toEqual({});
+  });
+});

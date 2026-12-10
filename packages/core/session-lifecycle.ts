@@ -1,0 +1,400 @@
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { z } from "zod";
+import type {
+  FeatureEvalContextMode,
+  FeatureEvalTargetKind,
+  HarnessPolicyBundle,
+  HarnessThreadRuntimeContext,
+  SessionLifecycleDecision,
+  SessionLifecycleToggles,
+  ThreadLifecycleSnapshot,
+  TurnExecutionPolicy,
+} from "../shared/contracts.ts";
+import { collectSessionLifecycleContext, FeatureEvalClient } from "./eval-client.ts";
+import {
+  SessionLifecycleJudgeClient,
+  type LegacySystemOneConfig,
+  type LocalDeciderAnswer,
+  type OwnEngineJudgeTarget,
+} from "./judge-client.ts";
+import { SessionLifecycleEngine, type BeforeTurnOutcome } from "./lifecycle-engine.ts";
+import type { BriefExchange } from "./readonly-policy.ts";
+import { SessionLifecycleStore } from "./state-store.ts";
+
+export interface SessionLifecycleHostDeps {
+  dataDir: string;
+  appVersion: () => string | undefined;
+  controlPlaneUrl: () => string | null;
+  gatewayBaseUrl: () => string | null;
+  userToken: () => string | null;
+  defaultPolicy?: HarnessPolicyBundle;
+  legacySystemOne?: LegacySystemOneConfig;
+  localDecide?: (input: {
+    kind: "pre" | "post";
+    state: Record<string, unknown>;
+    phase: ThreadLifecycleSnapshot["phase"];
+    signal: AbortSignal;
+  }) => Promise<LocalDeciderAnswer | null>;
+  ownEngineJudge?: (botId: string, threadId: string) => OwnEngineJudgeTarget | null;
+  getRecentExchanges: (threadId: string) => BriefExchange[];
+  getThreadMeta: (botId: string, threadId: string) => {
+    driverKind: string;
+    model: string;
+    place: string;
+    contextTokens?: number;
+    windowTokens?: number;
+    contextPct: number | null;
+    instanceId?: string;
+    cacheStats?: { input?: number; cachedInput?: number; output?: number };
+  };
+  getThreadRuntime?: (botId: string, threadId: string) => HarnessThreadRuntimeContext | undefined;
+  hasWorkspaceDiff: (botId: string, threadId: string) => boolean;
+  getWorkspaceDir?: (botId: string, threadId: string) => string | undefined;
+  runIndependentAudit?: (input: {
+    botId: string;
+    threadId: string;
+    prompt: string;
+    timeoutMs: number;
+  }) => Promise<{ text: string; provider: string; model?: string } | null>;
+  startFresh: (botId: string, threadId: string) => { id: string } | null;
+  spawnEphemeralWorker: (input: {
+    botId: string;
+    mainThreadId: string;
+    brief: string;
+    policy?: TurnExecutionPolicy;
+    onWorkerCreated?: (workerThreadId: string) => void;
+  }) => Promise<{ workerThreadId: string } | null>;
+  sendToWorker: (input: { botId: string; workerThreadId: string; text: string; policy?: TurnExecutionPolicy }) => Promise<boolean>;
+  deleteWorkerTask: (botId: string, workerThreadId: string) => void;
+  appendMainNotice: (
+    botId: string,
+    threadId: string,
+    text: string,
+    meta?: { kind?: "activity" | "text"; turnSucceeded?: boolean; workerThreadId?: string },
+  ) => void;
+  scheduleWarmCompact: (target: { botId: string; threadId: string; instanceId: string }, contextTokens?: number) => void;
+  interruptWorker: (botId: string, workerThreadId: string) => Promise<void>;
+  replayWithPriorContext: (input: { botId: string; threadId: string; text: string }) => Promise<void>;
+  broadcastLifecycle: (event: {
+    type: "lifecycle.state" | "lifecycle.decision" | "lifecycle.bot_toggle";
+    threadId: string;
+    snapshot?: ThreadLifecycleSnapshot;
+    decision?: SessionLifecycleDecision;
+    botId?: string;
+    botEnabled?: boolean;
+  }) => void;
+  onDecisionLog?: (row: {
+    seam: string;
+    provider: string;
+    model?: string;
+    ok: boolean;
+    reason?: string;
+    status?: number;
+    choice?: string;
+    pTop: number | null;
+    margin: number | null;
+    latencyMs: number;
+    state: unknown;
+  }) => void;
+  botIdForMainThread: (threadId: string) => string | undefined;
+  readBody: (req: IncomingMessage, maxBytes?: number) => Promise<unknown>;
+  mayChat: (auth: unknown, botId: string) => boolean;
+  isOwnerOrAdmin: (auth: unknown) => boolean;
+  fetchImpl?: typeof fetch;
+}
+
+export type ExtensionRouteArgs = {
+  req: IncomingMessage;
+  res: ServerResponse;
+  path: string;
+  url: URL;
+  method: string;
+  auth: unknown;
+  json: (res: ServerResponse, status: number, body: unknown) => boolean;
+  pass: symbol;
+};
+
+const ToggleBodySchema = z.strictObject({
+  botId: z.string().min(1).max(200).optional(),
+  threadId: z.string().min(1).max(200).optional(),
+  enabled: z.boolean().optional(),
+  clarify: z.boolean().optional(),
+  isolatedExec: z.boolean().optional(),
+  verify: z.boolean().optional(),
+  warmCompact: z.boolean().optional(),
+  autoFresh: z.boolean().optional(),
+  autoRoute: z.boolean().optional(),
+});
+
+const ThreadActionBodySchema = z.strictObject({
+  botId: z.string().min(1).max(200),
+  threadId: z.string().min(1).max(200),
+});
+
+const EvalCollectBodySchema = z.strictObject({
+  featureKey: z.string().min(2).max(64),
+  releaseVersion: z.string().min(1).max(64),
+  targetKind: z.enum(["message", "isolated_task", "auto_fresh", "warm_compact", "other"]),
+  botId: z.string().min(1).max(200),
+  threadId: z.string().min(1).max(200),
+  contextMode: z.enum(["full_redacted", "metadata_only"]),
+  rating: z.enum(["good", "bad", "suggestion"]),
+  quickTags: z.array(z.string().max(48)).max(12).default([]),
+  userComment: z.string().max(2_000).default(""),
+  previewOnly: z.boolean().optional(),
+});
+
+export function createSessionLifecycle(deps: SessionLifecycleHostDeps) {
+  const store = new SessionLifecycleStore(deps.dataDir);
+  const judge = new SessionLifecycleJudgeClient({
+    gatewayBaseUrl: deps.gatewayBaseUrl,
+    gatewayToken: deps.userToken,
+    defaultPolicy: deps.defaultPolicy,
+    legacySystemOne: deps.legacySystemOne,
+    localDecide: deps.localDecide,
+    ownEngineJudge: deps.ownEngineJudge,
+    fetchImpl: deps.fetchImpl,
+    onDecisionLog: deps.onDecisionLog,
+    onInspector: (threadId, decision) => {
+      deps.broadcastLifecycle({ type: "lifecycle.decision", threadId, decision });
+    },
+  });
+  const engine = new SessionLifecycleEngine({
+    store,
+    judge,
+    getRecentExchanges: deps.getRecentExchanges,
+    getContextUsagePct: (botId, threadId) => {
+      const m = deps.getThreadMeta(botId, threadId);
+      return { pct: m.contextPct, tokens: m.contextTokens, instanceId: m.instanceId };
+    },
+    getThreadRuntime: deps.getThreadRuntime,
+    hasWorkspaceDiff: deps.hasWorkspaceDiff,
+    getWorkspaceDir: deps.getWorkspaceDir,
+    runIndependentAudit: deps.runIndependentAudit,
+    startFresh: deps.startFresh,
+    spawnEphemeralWorker: deps.spawnEphemeralWorker,
+    sendToWorker: deps.sendToWorker,
+    deleteWorkerTask: deps.deleteWorkerTask,
+    appendMainNotice: deps.appendMainNotice,
+    scheduleWarmCompact: deps.scheduleWarmCompact,
+    interruptWorker: deps.interruptWorker,
+    replayWithPriorContext: deps.replayWithPriorContext,
+    broadcastState: (threadId, snapshot) => {
+      deps.broadcastLifecycle({ type: "lifecycle.state", threadId, snapshot });
+    },
+  });
+  const evalClient = new FeatureEvalClient({
+    controlPlaneUrl: deps.controlPlaneUrl,
+    userToken: deps.userToken,
+    fetchImpl: deps.fetchImpl,
+  });
+
+  let sweepTimer: ReturnType<typeof setInterval> | null = null;
+
+  return {
+    store,
+    judge,
+    engine,
+    evalClient,
+
+    start(): void {
+      void judge.refreshCapabilities().catch(() => {});
+      void evalClient.getAssignments().catch(() => {});
+      sweepTimer = setInterval(() => {
+        engine.sweepStaleWorkers(deps.botIdForMainThread);
+      }, 30 * 60_000);
+      sweepTimer.unref?.();
+    },
+
+    close(): void {
+      if (sweepTimer) {
+        clearInterval(sweepTimer);
+        sweepTimer = null;
+      }
+    },
+
+    async beforeUserTurn(input: {
+      botId: string;
+      threadId: string;
+      text: string;
+      isAutomatedOrInternal?: boolean;
+    }): Promise<BeforeTurnOutcome> {
+      return engine.beforeUserTurn(input);
+    },
+
+    async afterTurn(input: {
+      botId: string;
+      threadId: string;
+      ok: boolean;
+      stopped: boolean;
+      replyText: string;
+      errorText?: string;
+      isAutomatedOrInternal?: boolean;
+    }): Promise<void> {
+      return engine.afterTurn(input);
+    },
+
+    onChildProgress(input: { workerThreadId: string; checklist?: string | null; stepLine?: string }): void {
+      engine.onChildProgress(input);
+    },
+
+    isEphemeralWorker(workerThreadId: string): boolean {
+      return Boolean(store.findMainByWorker(workerThreadId));
+    },
+
+    getMainThreadForWorker(workerThreadId: string): string | null {
+      return store.findMainByWorker(workerThreadId)?.threadId ?? null;
+    },
+
+    onManualFreshStart(threadId: string) {
+      return engine.onManualFreshStart(threadId, deps.botIdForMainThread(threadId));
+    },
+
+    handleRoute: async ({ req, res, path, url, method, auth, json, pass }: ExtensionRouteArgs): Promise<boolean> => {
+      if (!path.startsWith("/api/ext/session-lifecycle/") && !path.startsWith("/api/ext/feature-eval/")) {
+        return false;
+      }
+
+      if (path === "/api/ext/session-lifecycle/state" && method === "GET") {
+        const threadId = url.searchParams.get("threadId")?.trim() || undefined;
+        const botId = url.searchParams.get("botId")?.trim() || (threadId ? deps.botIdForMainThread(threadId) : undefined);
+        return json(res, 200, {
+          toggles: store.getToggles(),
+          metrics: store.getMetrics(),
+          ...(botId ? { botId, botEnabled: store.isBotEnabled(botId) } : {}),
+          ...(threadId ? { snapshot: store.getThread(threadId) } : {}),
+        });
+      }
+
+      if (path === "/api/ext/session-lifecycle/toggle" && method === "POST") {
+        const body = ToggleBodySchema.safeParse(await deps.readBody(req, 4_096).catch(() => null));
+        if (!body.success) return json(res, 400, { error: "Invalid toggle payload." });
+        const queryBotId = url.searchParams.get("botId")?.trim() || undefined;
+        if (queryBotId && body.data.botId && queryBotId !== body.data.botId) {
+          return json(res, 400, { error: "Mismatched botId." });
+        }
+        const effectiveThreadId = body.data.threadId ?? (url.searchParams.get("threadId")?.trim() || undefined);
+        let effectiveBotId = body.data.botId ?? queryBotId;
+        if (!effectiveBotId && effectiveThreadId) {
+          effectiveBotId = deps.botIdForMainThread(effectiveThreadId);
+          if (!effectiveBotId) {
+            return json(res, 400, { error: "Unknown threadId for bot toggle." });
+          }
+        }
+        if (effectiveBotId) {
+          if (!deps.mayChat(auth, effectiveBotId)) return json(res, 403, { error: "Forbidden." });
+          if (typeof body.data.enabled !== "boolean") {
+            return json(res, 400, { error: "Missing boolean enabled flag for bot toggle." });
+          }
+          const botEnabled = store.setBotEnabled(effectiveBotId, body.data.enabled);
+          if (!botEnabled && effectiveThreadId && store.getThread(effectiveThreadId).phase === "clarifying") {
+            engine.skipClarify(effectiveThreadId);
+          }
+          if (effectiveThreadId) {
+            deps.broadcastLifecycle({
+              type: "lifecycle.bot_toggle",
+              threadId: effectiveThreadId,
+              botId: effectiveBotId,
+              botEnabled,
+            });
+          }
+          return json(res, 200, { toggles: store.getToggles(), botId: effectiveBotId, botEnabled });
+        }
+        if (!deps.isOwnerOrAdmin(auth)) return json(res, 403, { error: "Forbidden." });
+        const { botId: _botId, threadId: _threadId, ...globalPatch } = body.data;
+        const toggles: SessionLifecycleToggles = store.updateToggles(globalPatch);
+        return json(res, 200, { toggles });
+      }
+
+      if (path === "/api/ext/session-lifecycle/skip-clarify" && method === "POST") {
+        const body = ThreadActionBodySchema.safeParse(await deps.readBody(req, 4_096).catch(() => null));
+        if (!body.success) return json(res, 400, { error: "Invalid thread payload." });
+        if (!deps.mayChat(auth, body.data.botId)) return json(res, 403, { error: "Forbidden." });
+        return json(res, 200, { snapshot: engine.skipClarify(body.data.threadId) });
+      }
+
+      if (path === "/api/ext/session-lifecycle/stop-isolated" && method === "POST") {
+        const body = ThreadActionBodySchema.safeParse(await deps.readBody(req, 4_096).catch(() => null));
+        if (!body.success) return json(res, 400, { error: "Invalid thread payload." });
+        if (!deps.mayChat(auth, body.data.botId)) return json(res, 403, { error: "Forbidden." });
+        const snapshot = await engine.stopIsolated(body.data.botId, body.data.threadId);
+        return json(res, 200, { snapshot });
+      }
+
+      if (path === "/api/ext/session-lifecycle/abandon-isolated" && method === "POST") {
+        const body = ThreadActionBodySchema.safeParse(await deps.readBody(req, 4_096).catch(() => null));
+        if (!body.success) return json(res, 400, { error: "Invalid thread payload." });
+        if (!deps.mayChat(auth, body.data.botId)) return json(res, 403, { error: "Forbidden." });
+        return json(res, 200, { snapshot: engine.abandonIsolated(body.data.botId, body.data.threadId) });
+      }
+
+      if (path === "/api/ext/session-lifecycle/accept-isolated" && method === "POST") {
+        const body = ThreadActionBodySchema.safeParse(await deps.readBody(req, 4_096).catch(() => null));
+        if (!body.success) return json(res, 400, { error: "Invalid thread payload." });
+        if (!deps.mayChat(auth, body.data.botId)) return json(res, 403, { error: "Forbidden." });
+        return json(res, 200, { snapshot: engine.acceptIsolated(body.data.botId, body.data.threadId) });
+      }
+
+      if (path === "/api/ext/session-lifecycle/verify-isolated" && method === "POST") {
+        const body = ThreadActionBodySchema.safeParse(await deps.readBody(req, 4_096).catch(() => null));
+        if (!body.success) return json(res, 400, { error: "Invalid thread payload." });
+        if (!deps.mayChat(auth, body.data.botId)) return json(res, 403, { error: "Forbidden." });
+        const snapshot = await engine.reverifyIsolated(body.data.botId, body.data.threadId);
+        return json(res, 200, { snapshot });
+      }
+
+      if (path === "/api/ext/session-lifecycle/undo-fresh" && method === "POST") {
+        const body = ThreadActionBodySchema.safeParse(await deps.readBody(req, 4_096).catch(() => null));
+        if (!body.success) return json(res, 400, { error: "Invalid thread payload." });
+        if (!deps.mayChat(auth, body.data.botId)) return json(res, 403, { error: "Forbidden." });
+        const result = await engine.undoAutoFresh(body.data.botId, body.data.threadId);
+        return json(res, result.ok ? 200 : 409, result);
+      }
+
+      if (path === "/api/ext/feature-eval/assignments" && method === "GET") {
+        const force = url.searchParams.get("refresh") === "1";
+        const assignments = await evalClient.getAssignments(force);
+        return json(res, 200, { assignments });
+      }
+
+      if (path === "/api/ext/feature-eval/feedback" && method === "POST") {
+        const body = EvalCollectBodySchema.safeParse(await deps.readBody(req, 64 * 1024).catch(() => null));
+        if (!body.success) return json(res, 400, { error: "Invalid evaluation payload." });
+        if (!deps.mayChat(auth, body.data.botId)) return json(res, 403, { error: "Forbidden." });
+        const meta = deps.getThreadMeta(body.data.botId, body.data.threadId);
+        const capturedContext = collectSessionLifecycleContext({
+          appVersion: deps.appVersion(),
+          releaseVersion: body.data.releaseVersion,
+          driverKind: meta.driverKind,
+          model: meta.model,
+          place: meta.place,
+          targetKind: body.data.targetKind as FeatureEvalTargetKind,
+          contextMode: body.data.contextMode as FeatureEvalContextMode,
+          snapshot: store.getThread(body.data.threadId),
+          contextTokens: meta.contextTokens,
+          windowTokens: meta.windowTokens,
+          cacheStats: meta.cacheStats,
+          recentExchanges: deps.getRecentExchanges(body.data.threadId),
+        });
+        if (body.data.previewOnly) {
+          return json(res, 200, { preview: capturedContext });
+        }
+        const submitted = await evalClient.submitFeedback({
+          featureKey: body.data.featureKey,
+          releaseVersion: body.data.releaseVersion,
+          targetKind: body.data.targetKind,
+          rating: body.data.rating,
+          quickTags: body.data.quickTags,
+          userComment: body.data.userComment,
+          contextMode: body.data.contextMode,
+          capturedContext,
+        });
+        if (!submitted.ok) return json(res, submitted.status, { error: submitted.error });
+        return json(res, 201, submitted);
+      }
+
+      void pass;
+      return false;
+    },
+  };
+}

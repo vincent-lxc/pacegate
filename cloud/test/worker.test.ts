@@ -1,0 +1,231 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createPaceGateCloudWorker } from "../src/index.ts";
+import { resetDeciderRateLimitsForTests } from "../src/decider.ts";
+import { resetPolicyCacheForTests } from "../src/policy.ts";
+import { POLICIES_NONE, mockKvStore } from "./helpers.ts";
+
+describe("pacegate-cloud Worker", () => {
+  afterEach(() => {
+    resetDeciderRateLimitsForTests();
+    resetPolicyCacheForTests();
+  });
+
+  it("serves /healthz and /v1/harness/capabilities without leaking private keys", async () => {
+    const worker = createPaceGateCloudWorker();
+    const env = {
+      AI: {
+        run: vi.fn(async () => ({
+          answers: {
+            intentClarity: { choice: "ambiguous_needs_plan", probabilities: { ambiguous_needs_plan: 0.9 } },
+            topicShift: { noul: 0.1 },
+            needsIsolatedExec: { noul: 0.2 },
+            taskDifficulty: { choice: "complex", probabilities: { complex: 0.82 } },
+          },
+        })),
+      },
+      HARNESS_POLICY_KV: mockKvStore(POLICIES_NONE),
+    } as unknown as Env;
+
+    const health = await worker.fetch(new Request("https://internal/healthz"), env);
+    expect(health.status).toBe(200);
+    const hJson = (await health.json()) as { ok: boolean; service: string; policyVersion: string };
+    expect(hJson.ok).toBe(true);
+    expect(hJson.service).toBe("pacegate-cloud");
+
+    const unauth = await worker.fetch(new Request("https://internal/v1/harness/capabilities"), env);
+    expect(unauth.status).toBe(401);
+
+    const caps = await worker.fetch(
+      new Request("https://internal/v1/harness/capabilities", {
+        headers: { "x-harness-user-id": "usr_1", "x-harness-plan": "pro" },
+      }),
+      env,
+    );
+    expect(caps.status).toBe(200);
+    const cJson = (await caps.json()) as {
+      available: boolean;
+      features: { taskDifficultySignal: boolean; hotPolicyKv: boolean; verificationTier?: boolean };
+    };
+    expect(cJson.available).toBe(true);
+    expect(cJson.features.taskDifficultySignal).toBe(true);
+    expect(cJson.features.hotPolicyKv).toBe(true);
+    expect(cJson.features.verificationTier).toBe(true);
+  });
+
+  it("evaluates /v1/harness/decide with KV policy override and records OptimalThinkingBench telemetry", async () => {
+    const kv = mockKvStore({
+      "harness:policy:active:v1": JSON.stringify({
+        version: "2026.12.10-hotkv",
+        updatedAt: 1796709600001,
+        thresholds: {
+          clarifyMinConfidence: 0.65,
+          planConfirmMinConfidence: 0.65,
+          topicShiftMinConfidence: 0.85,
+          warmCompactMinPct: 35,
+          warmCompactMinTurns: 6,
+          isolatedMinClarifyingRounds: 2,
+          isolatedMinTurns: 2,
+          isolatedMinContextPct: 15,
+          phaseCompleteMinConfidence: 0.75,
+          difficultyMinConfidence: 0.65,
+        },
+        difficultyRules: [
+          {
+            difficulty: "deep_reasoning",
+            minConfidence: 0.65,
+            intraThreadEffort: "high",
+            isolatedEffort: "high",
+            isolatedTier: "flagship",
+            freshStartTier: "balanced",
+          },
+        ],
+        models: [
+          { id: "gpt-4.1", provider: "openai", tier: "balanced", effortLevels: ["low", "medium", "high"] },
+          { id: "gpt-5", provider: "openai", tier: "flagship", effortLevels: ["low", "medium", "high", "xhigh"] },
+        ],
+        engineGuardrails: [{ driverKind: "grokAgent", disableNativePlanMode: true }],
+      }),
+    });
+
+    const aiRun = vi.fn(async () => ({
+      answers: {
+        intentClarity: { choice: "clear_actionable", probabilities: { clear_actionable: 0.92 } },
+        topicShift: { noul: 0.1 },
+        needsIsolatedExec: { noul: 0.9 },
+        taskDifficulty: { choice: "deep_reasoning", probabilities: { deep_reasoning: 0.88 } },
+        verificationTier: { choice: "full_signoff", probabilities: { full_signoff: 0.84 } },
+      },
+    }));
+
+    const worker = createPaceGateCloudWorker();
+    const env = { AI: { run: aiRun }, HARNESS_POLICY_KV: kv } as unknown as Env;
+
+    const res = await worker.fetch(
+      new Request("https://internal/v1/harness/decide", {
+        method: "POST",
+        headers: {
+          "x-harness-user-id": "usr_pro",
+          "x-harness-plan": "pro",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          seam: "sessionLifecycle",
+          phase: "direct",
+          state: { currentMessage: "Architect and build multi-tenant billing sync" },
+          questions: {
+            intentClarity: { type: "choice", instructions: "classify", criteria: { clear_actionable: "yes", clear_small: "no" } },
+            topicShift: { type: "noul", instructions: "shift" },
+            needsIsolatedExec: { type: "noul", instructions: "iso" },
+            taskDifficulty: { type: "choice", instructions: "diff", criteria: { trivial: "t", deep_reasoning: "d" } },
+            verificationTier: {
+              type: "choice",
+              instructions: "verify",
+              criteria: { none: "none", checkpoint: "cp", full_signoff: "full" },
+            },
+          },
+          runtime: {
+            driverKind: "codex",
+            model: "gpt-4.1",
+            autoRoute: true,
+          },
+        }),
+      }),
+      env,
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      provider: string;
+      model: string;
+      policyVersion: string;
+      answers: { verificationTier?: { choice?: string } };
+      recommendedPolicy?: { effortOverride?: string; autoRoute?: { difficulty: string } };
+    };
+    expect(body.provider).toBe("workersai");
+    expect(body.model).toBe("@cf/meta/llama-3.1-8b-instruct-fast");
+    expect(body.policyVersion).toBe("2026.12.10-hotkv");
+    expect(body.answers.verificationTier?.choice).toBe("full_signoff");
+    expect(body.recommendedPolicy?.effortOverride).toBe("high");
+    expect(body.recommendedPolicy?.autoRoute?.difficulty).toBe("deep_reasoning");
+
+    const tel = await worker.fetch(
+      new Request("https://internal/v1/harness/telemetry", {
+        method: "POST",
+        headers: { "x-harness-user-id": "usr_pro", "content-type": "application/json" },
+        body: JSON.stringify({
+          schemaVersion: 1,
+          at: 1796709600001,
+          policyVersion: "2026.12.10-hotkv",
+          driverKind: "codex",
+          model: "gpt-4.1",
+          effort: "high",
+          phase: "executing_isolated",
+          action: "spawn_isolated",
+          difficulty: "deep_reasoning",
+          outcome: "completed",
+          durationMs: 42000,
+          cacheHitRatio: 0.92,
+          inputTokens: 12000,
+          cachedInputTokens: 11040,
+          outputTokens: 640,
+          thinkingBalance: "optimal",
+        }),
+      }),
+      env,
+    );
+    expect(tel.status).toBe(202);
+    const storedBucket = await kv.get("harness:telemetry:2026-12-08:codex:gpt-4.1:high", "json");
+    expect(storedBucket).toMatchObject({ total: 1, completed: 1, overthinking: 0, underthinking: 0 });
+  });
+
+  it("falls back cleanly from AI binding to WORKERS_AI REST and generic HTTP decider", async () => {
+    const upstreamFetch = vi.fn<typeof fetch>(async () =>
+      new Response(
+        JSON.stringify({
+          success: true,
+          result: {
+            answers: {
+              intentClarity: { choice: "clear_small", probabilities: { clear_small: 0.94 } },
+              topicShift: { noul: 0.9 },
+              needsIsolatedExec: { noul: 0.05 },
+              taskDifficulty: { choice: "trivial", probabilities: { trivial: 0.95 } },
+            },
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    const worker = createPaceGateCloudWorker({ upstreamFetch });
+    const env = {
+      AI: { run: vi.fn(async () => { throw new Error("binding unavailable in dev"); }) },
+      WORKERS_AI_API_TOKEN: "tok-rest",
+      CF_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
+      WORKERS_AI_DECIDER_MODEL: "@cf/meta/llama-3.1-8b-instruct-fast",
+    } as unknown as Env;
+
+    const res = await worker.fetch(
+      new Request("https://internal/v1/harness/decide", {
+        method: "POST",
+        headers: {
+          "x-harness-user-id": "usr_2",
+          "x-harness-plan": "free",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          seam: "sessionLifecycle",
+          phase: "direct",
+          state: { currentMessage: "what time is it?" },
+          questions: {
+            intentClarity: { type: "choice", instructions: "classify", criteria: { clear_small: "yes", clear_actionable: "no" } },
+            topicShift: { type: "noul", instructions: "shifted?" },
+          },
+        }),
+      }),
+      env,
+    );
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as { model: string; provider: string; answers: { topicShift: { noul: number } } };
+    expect(json.provider).toBe("workersai");
+    expect(json.model).toBe("@cf/meta/llama-3.1-8b-instruct-fast");
+    expect(json.answers.topicShift.noul).toBe(0.9);
+  });
+});

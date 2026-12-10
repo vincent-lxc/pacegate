@@ -1,0 +1,43 @@
+{
+  "name": "pacegate",
+  "version": "0.1.0",
+  "description": "Cache-safe session lifecycle control plane, adaptive verification loop, and dual-axis compute router for stateful AI agents.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "repository": "https://github.com/vincent-lxc/pacegate",
+  "homepage": "https://github.com/vincent-lxc/pacegate",
+  "packageManager": "pnpm@10.33.0",
+  "engines": {
+    "node": ">=22"
+  },
+  "exports": {
+    "./shared": "./packages/shared/index.ts",
+    "./core": "./packages/core/index.ts",
+    "./react-ui": "./packages/react-ui/index.ts"
+  },
+  "scripts": {
+    "lint": "oxlint --deny-warnings cloud packages examples tests",
+    "typecheck": "tsc -p tsconfig.server.json --noEmit && tsc -p tsconfig.ui.json --noEmit && pnpm --filter @pacegate/cloud check",
+    "test": "pnpm test:core && pnpm test:cloud",
+    "test:core": "vitest run --config vitest.config.ts",
+    "test:cloud": "pnpm --filter @pacegate/cloud test",
+    "example": "node examples/minimal-agent/demo.ts",
+    "check": "pnpm lint && pnpm typecheck && pnpm test && pnpm example"
+  },
+  "dependencies": {
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.2.0",
+    "@types/react": "^19.1.9",
+    "@types/react-dom": "^19.1.7",
+    "happy-dom": "^21.0.4",
+    "lucide-react": "^0.539.0",
+    "oxlint": "1.80.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "typescript": "7.0.2",
+    "vitest": "^4.1.12",
+    "wrangler": "4.125.0"
+  }
+}

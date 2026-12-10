@@ -1,0 +1,410 @@
+import { z } from "zod";
+import type { AutoRouteDecision, TaskDifficulty, TurnExecutionPolicy, VerificationTier } from "./policy-schema.ts";
+
+export {
+  AutoRouteDecisionSchema,
+  DifficultyEffortRuleSchema,
+  EFFORT_LEVELS,
+  EngineGuardrailSchema,
+  HarnessPolicyBundleSchema,
+  HarnessTelemetryEventSchema,
+  MODEL_TIERS,
+  ModelTierProfileSchema,
+  TASK_DIFFICULTIES,
+  THINKING_BALANCES,
+  TurnExecutionPolicySchema,
+  VERIFICATION_TIERS,
+  VerificationPolicySchema,
+} from "./policy-schema.ts";
+export type {
+  AutoRouteDecision,
+  DifficultyEffortRule,
+  EngineGuardrail,
+  HarnessEffortLevel,
+  HarnessPolicyBundle,
+  HarnessTelemetryEvent,
+  ModelTier,
+  ModelTierProfile,
+  TaskDifficulty,
+  ThinkingBalance,
+  TurnExecutionPolicy,
+  VerificationPolicy,
+  VerificationTier,
+} from "./policy-schema.ts";
+
+export type PaceGatePolicyBundle = import("./policy-schema.ts").HarnessPolicyBundle;
+export type PaceGateTurnExecutionPolicy = TurnExecutionPolicy;
+export type PaceGateTelemetryEvent = import("./policy-schema.ts").HarnessTelemetryEvent;
+
+export const LIFECYCLE_PHASES = [
+  "direct",
+  "clarifying",
+  "executing_isolated",
+  "verifying",
+  "awaiting_fix",
+  "awaiting_acceptance",
+] as const;
+export type LifecyclePhase = (typeof LIFECYCLE_PHASES)[number];
+
+export const INTENT_CLARITIES = ["clear_small", "clear_actionable", "ambiguous_needs_plan"] as const;
+export type IntentClarity = (typeof INTENT_CLARITIES)[number];
+
+export const JUDGE_LAYERS = ["layer0", "layer1a_edge", "layer1b_local", "layer2_harness"] as const;
+export type JudgeLayer = (typeof JUDGE_LAYERS)[number];
+
+export interface SessionLifecycleToggles {
+  enabled: boolean;
+  clarify: boolean;
+  isolatedExec: boolean;
+  verify: boolean;
+  warmCompact: boolean;
+  autoFresh: boolean;
+  autoRoute: boolean;
+}
+
+export const DEFAULT_LIFECYCLE_TOGGLES: SessionLifecycleToggles = {
+  enabled: true,
+  clarify: true,
+  isolatedExec: true,
+  verify: true,
+  warmCompact: true,
+  autoFresh: true,
+  autoRoute: true,
+};
+
+export interface LifecycleThresholds {
+  clarifyMinConfidence: number;
+  planConfirmMinConfidence: number;
+  topicShiftMinConfidence: number;
+  warmCompactMinPct: number;
+  warmCompactMinTurns: number;
+  isolatedMinClarifyingRounds: number;
+  isolatedMinTurns: number;
+  isolatedMinContextPct: number;
+  phaseCompleteMinConfidence: number;
+  difficultyMinConfidence: number;
+}
+
+export const DEFAULT_LIFECYCLE_THRESHOLDS: LifecycleThresholds = {
+  clarifyMinConfidence: 0.65,
+  planConfirmMinConfidence: 0.65,
+  topicShiftMinConfidence: 0.85,
+  warmCompactMinPct: 35,
+  warmCompactMinTurns: 6,
+  isolatedMinClarifyingRounds: 2,
+  isolatedMinTurns: 2,
+  isolatedMinContextPct: 15,
+  phaseCompleteMinConfidence: 0.75,
+  difficultyMinConfidence: 0.65,
+};
+
+export interface SessionLifecycleDecision {
+  at: number;
+  layer: JudgeLayer;
+  provider: string;
+  model?: string;
+  latencyMs: number;
+  intentClarity: IntentClarity;
+  clarityP: number;
+  topicShiftP: number;
+  planConfirmedP?: number;
+  needsIsolatedExecP?: number;
+  taskDifficulty?: TaskDifficulty;
+  taskDifficultyP?: number;
+  verificationTier?: VerificationTier;
+  verificationTierP?: number;
+  policyVersion?: string;
+  autoRoute?: AutoRouteDecision;
+  clarifyAction?: "continue_clarifying" | "confirm_and_execute" | "exit_to_direct";
+  clarifyContinueP?: number;
+  clarifyExitP?: number;
+  phaseCompletedP?: number;
+  action:
+    | "passthrough"
+    | "enter_clarifying"
+    | "stay_clarifying"
+    | "spawn_isolated"
+    | "resume_isolated"
+    | "enter_verifying"
+    | "verify_rework"
+    | "await_acceptance"
+    | "accept_and_close"
+    | "manual_verify"
+    | "exit_clarifying_direct"
+    | "auto_fresh"
+    | "warm_compact";
+  circuitBroken?: boolean;
+}
+
+export type IsolatedTaskStatus =
+  | "running"
+  | "verifying"
+  | "awaiting_acceptance"
+  | "awaiting_fix"
+  | "completed"
+  | "stopped"
+  | "abandoned";
+
+export interface VerificationCheckItem {
+  id: string;
+  label: string;
+  category: "artifact" | "syntax" | "runtime" | "requirement" | "role_flow" | "viewport";
+  status: "pass" | "fail" | "warn" | "skipped";
+  detail?: string;
+}
+
+export interface VerificationReport {
+  tier: VerificationTier;
+  verdict: "pass" | "fail";
+  round: number;
+  maxAutoFixRounds: number;
+  auditorProvider: string;
+  auditorModel?: string;
+  summary: string;
+  checks: VerificationCheckItem[];
+  gaps: string[];
+  evaluatedAt: number;
+}
+
+export interface ClarifyingPlanAnchor {
+  userRequirements: string[];
+  planText: string;
+  acceptanceCriteria?: string[];
+  savedAtTurn: number;
+  updatedAt: number;
+}
+
+export interface IsolatedTaskCardState {
+  mainThreadId: string;
+  workerThreadId: string;
+  brief: string;
+  triggerText?: string;
+  status: IsolatedTaskStatus;
+  checklist?: string | null;
+  recentSteps: string[];
+  blockerSummary?: string;
+  summary?: string;
+  verificationTier?: VerificationTier;
+  verificationRound?: number;
+  verificationReport?: VerificationReport | null;
+  acceptanceCriteria?: string[];
+  routeModel?: string;
+  routeEffort?: string;
+  routeTier?: string;
+  updatedAt: number;
+}
+
+export interface AutoFreshBannerMeta {
+  threadId: string;
+  dividerMessageId: string;
+  originalUserText: string;
+  priorSummary: string;
+  createdAt: number;
+  undone?: boolean;
+}
+
+export interface ThreadLifecycleSnapshot {
+  threadId: string;
+  phase: LifecyclePhase;
+  clarifyingRounds: number;
+  turnsSinceFreshOrCompact: number;
+  lastDecision?: SessionLifecycleDecision;
+  isolatedTask?: IsolatedTaskCardState | null;
+  autoFresh?: AutoFreshBannerMeta | null;
+  planAnchor?: ClarifyingPlanAnchor | null;
+  abandonedTriggerTexts?: string[];
+  lastTurnPolicy?: TurnExecutionPolicy;
+}
+
+export interface SessionLifecycleMetrics {
+  clarifySkippedCount: number;
+  clarifyTotalCount: number;
+  autoFreshUndoneCount: number;
+  autoFreshTotalCount: number;
+  isolatedSuccessCount: number;
+  isolatedResumedCount: number;
+  isolatedTotalCount: number;
+  verifyCheckpointPassCount?: number;
+  verifyFullSignoffPassCount?: number;
+  verifyAutoReworkCount?: number;
+  verifyUserAcceptedCount?: number;
+  verifyUserReworkCount?: number;
+}
+
+export const EMPTY_LIFECYCLE_METRICS: SessionLifecycleMetrics = {
+  clarifySkippedCount: 0,
+  clarifyTotalCount: 0,
+  autoFreshUndoneCount: 0,
+  autoFreshTotalCount: 0,
+  isolatedSuccessCount: 0,
+  isolatedResumedCount: 0,
+  isolatedTotalCount: 0,
+  verifyCheckpointPassCount: 0,
+  verifyFullSignoffPassCount: 0,
+  verifyAutoReworkCount: 0,
+  verifyUserAcceptedCount: 0,
+  verifyUserReworkCount: 0,
+};
+
+export interface HarnessCatalogModel {
+  id: string;
+  label?: string;
+  provider?: string;
+  custom?: boolean;
+  contextWindow?: number;
+  effortLevels?: readonly string[];
+  variants?: ReadonlyArray<{ id: string; label?: string }>;
+}
+
+export type PaceGateCatalogModel = HarnessCatalogModel;
+
+export interface HarnessThreadRuntimeContext {
+  driverKind: string;
+  instanceId?: string;
+  model: string;
+  effort?: string;
+  variant?: string;
+  pinnedEffort?: boolean;
+  pinnedModel?: boolean;
+  threadPinnedModel?: boolean;
+  approvalMode?: string;
+  place: string;
+  contextTokens?: number;
+  windowTokens?: number;
+  contextPct: number | null;
+  cacheStats?: { input?: number; cachedInput?: number; output?: number };
+  offeredEffortLevels?: readonly string[];
+  offeredVariants?: readonly string[];
+  supportsModelVariants?: boolean;
+  catalogModels?: readonly HarnessCatalogModel[];
+}
+
+export type PaceGateThreadRuntimeContext = HarnessThreadRuntimeContext;
+
+/**
+ * Clean, minimal boundary contract every host runtime (desktop, server, CLI, or mobile)
+ * implements once so PaceGate stays decoupled and independently upgradeable.
+ */
+export interface HarnessHostAdapter {
+  getAuthContext(): {
+    gatewayBaseUrl: string | null;
+    controlPlaneUrl: string | null;
+    userToken: string | null;
+    appVersion?: string;
+  };
+  getThreadContext(botId: string, threadId: string): HarnessThreadRuntimeContext;
+  getRecentExchanges(threadId: string): Array<{ role: "user" | "assistant"; text: string }>;
+  hasWorkspaceDiff(botId: string, threadId: string): boolean;
+  getWorkspaceDir?(botId: string, threadId: string): string | undefined;
+  runIndependentAudit?(input: {
+    botId: string;
+    threadId: string;
+    prompt: string;
+    timeoutMs: number;
+  }): Promise<{ text: string; provider: string; model?: string } | null>;
+  startFresh(botId: string, threadId: string): { id: string } | null;
+  spawnIsolatedWorker(input: {
+    botId: string;
+    mainThreadId: string;
+    brief: string;
+    policy: TurnExecutionPolicy;
+    onWorkerCreated?: (workerThreadId: string) => void;
+  }): Promise<{ workerThreadId: string } | null>;
+  sendToWorker(input: { botId: string; workerThreadId: string; text: string; policy?: TurnExecutionPolicy }): Promise<boolean>;
+  deleteWorkerTask(botId: string, workerThreadId: string): void;
+  interruptWorker(botId: string, workerThreadId: string): Promise<void>;
+  scheduleWarmCompact(target: { botId: string; threadId: string; instanceId: string }, contextTokens?: number): void;
+  appendMainNotice(
+    botId: string,
+    threadId: string,
+    text: string,
+    meta?: { kind?: "activity" | "text"; turnSucceeded?: boolean; workerThreadId?: string },
+  ): void;
+  broadcastLifecycle(event: {
+    type: "lifecycle.state" | "lifecycle.decision" | "lifecycle.bot_toggle";
+    threadId: string;
+    snapshot?: ThreadLifecycleSnapshot;
+    decision?: SessionLifecycleDecision;
+    botId?: string;
+    botEnabled?: boolean;
+  }): void;
+}
+
+export type PaceGateHostAdapter = HarnessHostAdapter;
+
+export interface FeatureEvalAssignment {
+  featureKey: string;
+  enabled: boolean;
+  evalMode: boolean;
+  releaseVersion: string;
+  releaseId?: string | null;
+  config: Record<string, unknown>;
+}
+
+export type FeatureEvalTargetKind = "message" | "isolated_task" | "auto_fresh" | "warm_compact" | "other";
+export type FeatureEvalRating = "good" | "bad" | "suggestion";
+export type FeatureEvalContextMode = "full_redacted" | "metadata_only";
+
+export const FeatureEvalFeedbackInputSchema = z.strictObject({
+  featureKey: z.string().trim().min(2).max(64),
+  releaseVersion: z.string().trim().min(1).max(64),
+  targetKind: z.enum(["message", "isolated_task", "auto_fresh", "warm_compact", "other"]),
+  rating: z.enum(["good", "bad", "suggestion"]),
+  quickTags: z.array(z.string().trim().min(1).max(48)).max(12).default([]),
+  userComment: z.string().trim().max(2_000).default(""),
+  contextMode: z.enum(["full_redacted", "metadata_only"]),
+  capturedContext: z.record(z.string(), z.unknown()).default({}),
+});
+
+export type FeatureEvalFeedbackPayload = z.infer<typeof FeatureEvalFeedbackInputSchema>;
+
+export interface FeatureEvalRegistration {
+  featureKey: string;
+  quickTags: readonly string[];
+  collectContext: (target: {
+    kind: FeatureEvalTargetKind;
+    botId: string;
+    threadId: string;
+    messageId?: string;
+    mode: FeatureEvalContextMode;
+  }) => Promise<Record<string, unknown>> | Record<string, unknown>;
+}
+
+const SENSITIVE_FIELD_RE =
+  /(?:api[_-]?key|secret|token|password|passphrase|authorization|cookie|private[_-]?key)/i;
+
+/** Strips credential-like tokens and env secret assignments before any evaluation payload leaves the host. */
+export function redactSensitiveText(raw: string): string {
+  return raw
+    .replace(/\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9._-]{8,}\b/g, "[REDACTED_KEY]")
+    .replace(/\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g, "[REDACTED_KEY]")
+    .replace(/\b(?:pg|tok|key)_[A-Za-z0-9._+-]{12,}\b/gi, "[REDACTED_TOKEN]")
+    .replace(/\bBearer\s+[A-Za-z0-9._+/=-]{8,}\b/gi, "Bearer [REDACTED]")
+    .replace(
+      /(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----)[\s\S]*?(-----END [A-Z0-9 ]*PRIVATE KEY-----)/g,
+      "$1[REDACTED]$2",
+    )
+    .replace(
+      /\b([A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSPHRASE)[A-Z0-9_]*)\s*=\s*(['"]?)[^\s'"]{6,}\2/gi,
+      "$1=[REDACTED]",
+    );
+}
+
+/** Recursively redacts sensitive fields and strings in captured evaluation context objects. */
+export function redactSensitivePayload<T>(value: T, depth = 0): T {
+  if (value === null || value === undefined) return value;
+  if (depth > 6) return "[TRUNCATED]" as unknown as T;
+  if (typeof value === "string") return redactSensitiveText(value).slice(0, 4_000) as unknown as T;
+  if (typeof value === "number" || typeof value === "boolean") return value;
+  if (Array.isArray(value)) {
+    return value.slice(0, 40).map((item) => redactSensitivePayload(item, depth + 1)) as unknown as T;
+  }
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = SENSITIVE_FIELD_RE.test(k) ? "[REDACTED]" : redactSensitivePayload(v, depth + 1);
+    }
+    return out as T;
+  }
+  return String(value) as unknown as T;
+}

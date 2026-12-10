@@ -1,0 +1,22 @@
+{
+  "name": "@pacegate/cloud",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "dependencies": {
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20260825.1",
+    "@types/node": "^26.2.0",
+    "typescript": "7.0.2",
+    "vitest": "^4.1.12",
+    "wrangler": "4.125.0"
+  },
+  "scripts": {
+    "types": "wrangler types --config wrangler.example.jsonc worker-configuration.d.ts",
+    "check": "pnpm types && tsc -p tsconfig.json",
+    "test": "vitest run --config vitest.config.ts",
+    "dry-run": "wrangler deploy --dry-run --config wrangler.example.jsonc"
+  }
+}

@@ -1,0 +1,140 @@
+import { z } from "zod";
+
+export const VERIFICATION_TIERS = ["none", "checkpoint", "full_signoff"] as const;
+export type VerificationTier = (typeof VERIFICATION_TIERS)[number];
+
+export const VerificationPolicySchema = z.strictObject({
+  enabled: z.boolean().default(true),
+  checkpointMaxAutoFixRounds: z.number().int().min(0).max(3).default(1),
+  fullSignoffMaxAutoFixRounds: z.number().int().min(0).max(3).default(2),
+  fullSignoffMinConfidence: z.number().min(0).max(1).default(0.55),
+  softRetainMs: z.number().int().min(0).max(86_400_000).default(30 * 60_000),
+  verifierTimeoutMs: z.number().int().min(5_000).max(120_000).default(45_000),
+});
+export type VerificationPolicy = z.infer<typeof VerificationPolicySchema>;
+
+export const TASK_DIFFICULTIES = ["trivial", "standard", "complex", "deep_reasoning"] as const;
+export type TaskDifficulty = (typeof TASK_DIFFICULTIES)[number];
+
+export const MODEL_TIERS = ["fast", "balanced", "flagship"] as const;
+export type ModelTier = (typeof MODEL_TIERS)[number];
+
+export const EFFORT_LEVELS = ["none", "low", "medium", "high", "xhigh", "max"] as const;
+export type HarnessEffortLevel = (typeof EFFORT_LEVELS)[number];
+
+export const THINKING_BALANCES = ["optimal", "overthinking", "underthinking"] as const;
+export type ThinkingBalance = (typeof THINKING_BALANCES)[number];
+
+export const ModelTierProfileSchema = z.strictObject({
+  id: z.string().min(1).max(160),
+  provider: z.string().min(1).max(64),
+  tier: z.enum(MODEL_TIERS),
+  contextWindow: z.number().int().positive().optional(),
+  effortLevels: z.array(z.enum(EFFORT_LEVELS)).optional(),
+  variants: z.array(z.string().min(1).max(64)).optional(),
+  excludeFromAutoDowngrade: z.boolean().optional(),
+  excludeFromClarifying: z.boolean().optional(),
+  preferredForIsolated: z.boolean().optional(),
+});
+export type ModelTierProfile = z.infer<typeof ModelTierProfileSchema>;
+
+export const EngineGuardrailSchema = z.strictObject({
+  driverKind: z.string().min(1).max(64),
+  disableNativePlanMode: z.boolean().optional(),
+  defaultVariantEffortMap: z.record(z.string(), z.string()).optional(),
+});
+export type EngineGuardrail = z.infer<typeof EngineGuardrailSchema>;
+
+export const DifficultyEffortRuleSchema = z.strictObject({
+  difficulty: z.enum(TASK_DIFFICULTIES),
+  minConfidence: z.number().min(0).max(1).default(0.65),
+  intraThreadEffort: z.enum(["low", "medium", "high", "xhigh"]),
+  isolatedEffort: z.enum(["low", "medium", "high", "xhigh"]),
+  isolatedTier: z.enum(MODEL_TIERS),
+  freshStartTier: z.enum(MODEL_TIERS),
+});
+export type DifficultyEffortRule = z.infer<typeof DifficultyEffortRuleSchema>;
+
+export const HarnessPolicyBundleSchema = z.strictObject({
+  version: z.string().min(1).max(64),
+  updatedAt: z.number().int().nonnegative(),
+  thresholds: z.strictObject({
+    clarifyMinConfidence: z.number().min(0).max(1),
+    planConfirmMinConfidence: z.number().min(0).max(1),
+    topicShiftMinConfidence: z.number().min(0).max(1),
+    warmCompactMinPct: z.number().min(1).max(100),
+    warmCompactMinTurns: z.number().int().min(1),
+    isolatedMinClarifyingRounds: z.number().int().min(1),
+    isolatedMinTurns: z.number().int().min(1),
+    isolatedMinContextPct: z.number().min(1).max(100),
+    phaseCompleteMinConfidence: z.number().min(0).max(1),
+    difficultyMinConfidence: z.number().min(0).max(1),
+  }),
+  difficultyRules: z.array(DifficultyEffortRuleSchema).min(1),
+  models: z.array(ModelTierProfileSchema),
+  engineGuardrails: z.array(EngineGuardrailSchema),
+  verification: VerificationPolicySchema.optional(),
+});
+export type HarnessPolicyBundle = z.infer<typeof HarnessPolicyBundleSchema>;
+
+export const AutoRouteDecisionSchema = z.strictObject({
+  applied: z.boolean(),
+  scope: z.enum(["none", "intra_thread_effort", "isolated_worker", "fresh_turn"]),
+  difficulty: z.enum(TASK_DIFFICULTIES),
+  difficultyP: z.number().min(0).max(1),
+  targetModel: z.string().optional(),
+  targetTier: z.enum(MODEL_TIERS).optional(),
+  targetEffort: z.enum(["low", "medium", "high", "xhigh"]).optional(),
+  targetVariant: z.string().optional(),
+  reason: z.string().max(160),
+  pinnedByUser: z.boolean().optional(),
+});
+export type AutoRouteDecision = z.infer<typeof AutoRouteDecisionSchema>;
+
+export const TurnExecutionPolicySchema = z.strictObject({
+  planReadOnly: z.boolean(),
+  volatileInstruction: z.string().optional(),
+  disableNativePlanMode: z.boolean().optional(),
+  modelOverride: z
+    .strictObject({
+      model: z.string().min(1).max(160),
+      tier: z.enum(MODEL_TIERS),
+      reason: z.string().max(160),
+    })
+    .optional(),
+  effortOverride: z.enum(["low", "medium", "high", "xhigh"]).optional(),
+  variantOverride: z.string().min(1).max(64).optional(),
+  autoRoute: AutoRouteDecisionSchema.optional(),
+});
+export type TurnExecutionPolicy = z.infer<typeof TurnExecutionPolicySchema>;
+
+export const HarnessTelemetryEventSchema = z.strictObject({
+  schemaVersion: z.literal(1),
+  at: z.number().int().nonnegative(),
+  policyVersion: z.string().min(1).max(64),
+  driverKind: z.string().min(1).max(64),
+  model: z.string().min(1).max(160),
+  effort: z.string().max(64).optional(),
+  variant: z.string().max(64).optional(),
+  phase: z.string().min(1).max(32),
+  action: z.string().min(1).max(48),
+  difficulty: z.enum(TASK_DIFFICULTIES).optional(),
+  outcome: z.enum([
+    "completed",
+    "stopped",
+    "abandoned",
+    "failed",
+    "verified_pass",
+    "verified_rework",
+    "accepted",
+    "rejected_rework",
+  ]),
+  durationMs: z.number().nonnegative().optional(),
+  cacheHitRatio: z.number().min(0).max(1).optional(),
+  inputTokens: z.number().int().nonnegative().optional(),
+  cachedInputTokens: z.number().int().nonnegative().optional(),
+  outputTokens: z.number().int().nonnegative().optional(),
+  reworkCount: z.number().int().nonnegative().optional(),
+  thinkingBalance: z.enum(THINKING_BALANCES).optional(),
+});
+export type HarnessTelemetryEvent = z.infer<typeof HarnessTelemetryEventSchema>;
