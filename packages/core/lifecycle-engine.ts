@@ -94,7 +94,16 @@ const PLAN_REFERENCE_RE =
 
 const ISOLATED_EXEC_MIN_CONFIDENCE = 0.65;
 const NO_EDIT_OR_EXPLAIN_RE =
-  /(?:不要(?:修改|改|创建|新建|写入|执行|跑|动|改代码)|别(?:修改|改|创建|写|动)|只(?:回答|解释|说明)|仅(?:回答|解释|说明)|用一(?:两)?句话(?:说明|回答|解释)|(?:在哪里|在哪儿|在哪个文件)|(?:do\s+not|don't|never)\s+(?:modify|edit|create|write|run|change)|without\s+(?:modifying|editing|creating|changing)|explain\s+in\s+(?:one|a\s+few)\s+sentence)/i;
+  /(?:(?:不要|先不要|不用)(?:修改|编辑|改|创建|新建|写入|写|执行|跑|动|改代码|写代码)|(?:先)?别(?:修改|编辑|改|创建|写入|写|动|开始(?:写|改|编码))|只(?:回答|解释|说明)|仅(?:回答|解释|说明)|用一(?:两)?句话(?:说明|回答|解释)|(?:在哪里|在哪儿|在哪个文件)|(?:do\s+not|don't|never)\s+(?:modify|edit|create|write|run|change|code|implement)|without\s+(?:modifying|editing|creating|changing)|explain\s+in\s+(?:one|a\s+few)\s+sentence)/i;
+
+const EXPLICIT_EXECUTE_COMMAND_RE =
+  /(?:(?:开始|直接|现在|立即|马上)(?:做|干|开发|实现|编码|写代码|执行|构建|动手)|开工(?:吧|了)?|动手(?:做|写|开发|实现)|按(?:上面|刚才|之前|此|这个|下面|默认)(?:方案|清单|要求)?(?:开始|直接)?(?:做|开发|实现|执行|开工)|(?:start|begin)\s+(?:building|implementing|coding|executing|working\s+on)|go\s+ahead\s+(?:and\s+)?(?:build|implement|code|execute|start))/i;
+
+const PLAN_INTENT_RE =
+  /(?:帮我规划|规划(?:一下|下)?|先列方案|设计方案|方案和(?:关键)?取舍|技术方案|怎么设计|plan\s+(?:out|the|v\d)|design\s+plan|architecture\s+plan|trade-?offs)/i;
+
+const VOLATILE_READONLY_GUARD =
+  "Read-only mode is active for this turn because the user explicitly asked not to modify files. Do NOT edit, create, or delete workspace files, and do NOT run mutating shell commands. Answer or plan concisely in text only.";
 
 function matchesAnchoredPlan(
   text: string,
@@ -203,6 +212,114 @@ export class SessionLifecycleEngine {
     };
   }
 
+  private resolveTierContext(params: {
+    verifyEnabled: boolean;
+    text: string;
+    recentExchanges: readonly BriefExchange[];
+    planAnchor?: {
+      userRequirements: readonly string[];
+      planText: string;
+      acceptanceCriteria?: readonly string[];
+    } | null;
+    judged: PreTurnJudgeResult;
+  }) {
+    const activePolicy = this.deps.judge.getActivePolicy();
+    const userReqs = params.planAnchor?.userRequirements?.length
+      ? params.planAnchor.userRequirements
+      : params.recentExchanges
+          .filter((e) => e.role === "user")
+          .slice(-4)
+          .map((e) => e.text);
+    const acceptanceCriteria = params.planAnchor?.acceptanceCriteria?.length
+      ? params.planAnchor.acceptanceCriteria
+      : extractAcceptanceCriteria(params.planAnchor?.planText ?? "", [...userReqs, params.text]);
+    const verificationTier = resolveVerificationTier({
+      verifyEnabled: params.verifyEnabled,
+      verificationPolicy: activePolicy.verification,
+      forceVerify: params.judged.forceVerify,
+      message: params.text,
+      planAnchorText: params.planAnchor?.planText,
+      planRequirements: userReqs,
+      acceptanceCriteria,
+      cloudTier: params.judged.verificationTier,
+      cloudTierP: params.judged.verificationTierP,
+      taskDifficulty: params.judged.taskDifficulty,
+    });
+    return { activePolicy, acceptanceCriteria, verificationTier };
+  }
+
+  private enterClarifyingPhase(params: {
+    threadId: string;
+    text: string;
+    savedAtTurn: number;
+    judged: PreTurnJudgeResult;
+    runtime?: HarnessThreadRuntimeContext;
+    autoRouteEnabled: boolean;
+    now: number;
+  }): BeforeTurnOutcome {
+    const policy = this.buildPolicy({
+      phase: "clarifying",
+      planReadOnly: true,
+      volatileInstruction: VOLATILE_CLARIFYING_PROTOCOL,
+      scope: "intra_thread",
+      judged: params.judged,
+      runtime: params.runtime,
+      autoRouteEnabled: params.autoRouteEnabled,
+    });
+    const decision = this.makeDecision({ now: params.now, judged: params.judged, action: "enter_clarifying", policy });
+    this.deps.store.patchThread(params.threadId, {
+      phase: "clarifying",
+      clarifyingRounds: 1,
+      planAnchor: {
+        userRequirements: [cleanExchangeText(params.text, 280)],
+        planText: "",
+        savedAtTurn: params.savedAtTurn,
+        updatedAt: params.now,
+      },
+      lastDecision: decision,
+      lastTurnPolicy: policy,
+    });
+    this.deps.store.recordMetric("clarifyTotalCount", 1);
+    this.deps.judge.emitDecisionInspector(params.threadId, decision);
+    this.emitState(params.threadId);
+    return {
+      kind: "proceed",
+      planReadOnly: true,
+      volatileInstruction: VOLATILE_CLARIFYING_PROTOCOL,
+      decision,
+      policy,
+    };
+  }
+
+  private proceedReadOnlyGuard(params: {
+    threadId: string;
+    phase: LifecyclePhase;
+    judged: PreTurnJudgeResult;
+    runtime?: HarnessThreadRuntimeContext;
+    autoRouteEnabled: boolean;
+    now: number;
+  }): BeforeTurnOutcome {
+    const policy = this.buildPolicy({
+      phase: params.phase,
+      planReadOnly: true,
+      volatileInstruction: VOLATILE_READONLY_GUARD,
+      scope: "intra_thread",
+      judged: params.judged,
+      runtime: params.runtime,
+      autoRouteEnabled: params.autoRouteEnabled,
+    });
+    const decision = this.makeDecision({ now: params.now, judged: params.judged, action: "passthrough", policy });
+    this.deps.store.patchThread(params.threadId, { lastDecision: decision, lastTurnPolicy: policy });
+    this.deps.judge.emitDecisionInspector(params.threadId, decision);
+    return {
+      kind: "proceed",
+      planReadOnly: true,
+      volatileInstruction: VOLATILE_READONLY_GUARD,
+      decision,
+      policy,
+    };
+  }
+
   private resolvePlanAnchorForSpawn(
     snap: ThreadLifecycleSnapshot,
     prevPhase: LifecyclePhase,
@@ -253,27 +370,12 @@ export class SessionLifecycleEngine {
       autoFreshDividerId,
     } = params;
     const toggles = this.deps.store.getToggles();
-    const activePolicy = this.deps.judge.getActivePolicy();
-    const userReqs = planAnchor?.userRequirements?.length
-      ? planAnchor.userRequirements
-      : recentExchanges
-          .filter((e) => e.role === "user")
-          .slice(-4)
-          .map((e) => e.text);
-    const acceptanceCriteria = planAnchor?.acceptanceCriteria?.length
-      ? planAnchor.acceptanceCriteria
-      : extractAcceptanceCriteria(planAnchor?.planText ?? "", [...userReqs, text]);
-    const verificationTier = resolveVerificationTier({
+    const { acceptanceCriteria, verificationTier } = this.resolveTierContext({
       verifyEnabled: toggles.verify,
-      verificationPolicy: activePolicy.verification,
-      forceVerify: judged.forceVerify,
-      message: text,
-      planAnchorText: planAnchor?.planText,
-      planRequirements: userReqs,
-      acceptanceCriteria,
-      cloudTier: judged.verificationTier,
-      cloudTierP: judged.verificationTierP,
-      taskDifficulty: judged.taskDifficulty,
+      text,
+      recentExchanges,
+      planAnchor,
+      judged,
     });
 
     const brief = buildExecutionBrief({
@@ -759,7 +861,11 @@ export class SessionLifecycleEngine {
     }
 
     // 1A: If an ephemeral worker is retained in awaiting_fix (or stuck verifying), route reply cleanly.
-    if ((snap.phase === "awaiting_fix" || snap.phase === "verifying") && snap.isolatedTask?.workerThreadId) {
+    if (
+      (snap.phase === "awaiting_fix" || snap.phase === "verifying") &&
+      snap.isolatedTask?.workerThreadId &&
+      (SLASH_VERIFY_RE.test(trimmed) || !NO_EDIT_OR_EXPLAIN_RE.test(trimmed))
+    ) {
       const prevCard = snap.isolatedTask;
       const workerId = prevCard.workerThreadId;
 
@@ -853,10 +959,43 @@ export class SessionLifecycleEngine {
 
     const isShortAnaphora = trimmed.length < 18 && SHORT_FOLLOWUP_RE.test(trimmed);
 
-    // If awaiting_acceptance receives either rework feedback OR an unrelated topic shift:
+    if ((snap.phase === "awaiting_fix" || snap.phase === "verifying") && NO_EDIT_OR_EXPLAIN_RE.test(trimmed)) {
+      return this.proceedReadOnlyGuard({
+        threadId: input.threadId,
+        phase: snap.phase,
+        judged,
+        runtime,
+        autoRouteEnabled: toggles.autoRoute,
+        now,
+      });
+    }
+
+    // If awaiting_acceptance receives read-only/no-edit planning, rework feedback, or an unrelated topic shift:
     if (snap.phase === "awaiting_acceptance" && snap.isolatedTask?.workerThreadId) {
       const card = snap.isolatedTask;
       const workerId = card.workerThreadId;
+      if (NO_EDIT_OR_EXPLAIN_RE.test(trimmed)) {
+        if (toggles.clarify && (judged.intentClarity === "ambiguous_needs_plan" || PLAN_INTENT_RE.test(trimmed))) {
+          snap = this.acceptIsolated(input.botId, input.threadId);
+          return this.enterClarifyingPhase({
+            threadId: input.threadId,
+            text: input.text,
+            savedAtTurn: snap.turnsSinceFreshOrCompact,
+            judged,
+            runtime,
+            autoRouteEnabled: toggles.autoRoute,
+            now,
+          });
+        }
+        return this.proceedReadOnlyGuard({
+          threadId: input.threadId,
+          phase: snap.phase,
+          judged,
+          runtime,
+          autoRouteEnabled: toggles.autoRoute,
+          now,
+        });
+      }
       if (!isShortAnaphora && judged.topicShiftP >= thresholds.topicShiftMinConfidence) {
         // User clearly moved on to another task -> accept & close out the awaiting session quietly, then continue to auto_fresh.
         snap = this.acceptIsolated(input.botId, input.threadId);
@@ -975,14 +1114,22 @@ export class SessionLifecycleEngine {
       };
     }
 
+    const hasExplicitExecuteCommand =
+      snap.phase === "clarifying" &&
+      !NO_EDIT_OR_EXPLAIN_RE.test(input.text) &&
+      judged.clarifyAction !== "exit_to_direct" &&
+      judged.topicShiftP < thresholds.topicShiftMinConfidence &&
+      EXPLICIT_EXECUTE_COMMAND_RE.test(input.text);
+
     const isPlanConfirmed =
-      snap.phase === "clarifying" && snap.clarifyingRounds <= 1
+      hasExplicitExecuteCommand ||
+      (snap.phase === "clarifying" && snap.clarifyingRounds <= 1
         ? judged.planConfirmedP >= 0.8 ||
           (judged.clarifyAction === "confirm_and_execute" &&
             judged.planConfirmedP >= 0.65 &&
             judged.needsIsolatedExecP >= ISOLATED_EXEC_MIN_CONFIDENCE)
         : judged.planConfirmedP >= thresholds.planConfirmMinConfidence ||
-          (judged.clarifyAction === "confirm_and_execute" && judged.planConfirmedP >= 0.55);
+          (judged.clarifyAction === "confirm_and_execute" && judged.planConfirmedP >= 0.55));
 
     // Stage 4 (2A): High-confidence topic shift triggers in-window Start fresh when idle or when abandoning an unconfirmed clarifying session.
     const inAbandonableClarify = snap.phase === "clarifying" && !isPlanConfirmed;
@@ -1081,10 +1228,22 @@ export class SessionLifecycleEngine {
             policy: freshPolicy,
           };
         }
+        const { verificationTier: freshTier } = this.resolveTierContext({
+          verifyEnabled: toggles.verify,
+          text: input.text,
+          recentExchanges: [],
+          planAnchor: null,
+          judged: freshJudge,
+        });
+        const allowFreshIsolated =
+          freshTier === "full_signoff" ||
+          freshJudge.forceVerify === true ||
+          freshJudge.taskDifficulty === "deep_reasoning";
         if (
           toggles.isolatedExec &&
           freshJudge.intentClarity === "clear_actionable" &&
           freshJudge.needsIsolatedExecP >= ISOLATED_EXEC_MIN_CONFIDENCE &&
+          allowFreshIsolated &&
           !NO_EDIT_OR_EXPLAIN_RE.test(input.text)
         ) {
           const spawnedOutcome = await this.trySpawnIsolated({
@@ -1238,51 +1397,44 @@ export class SessionLifecycleEngine {
       judged.intentClarity === "ambiguous_needs_plan" &&
       judged.clarityP >= thresholds.clarifyMinConfidence
     ) {
-      const policy = this.buildPolicy({
-        phase: "clarifying",
-        planReadOnly: true,
-        volatileInstruction: VOLATILE_CLARIFYING_PROTOCOL,
-        scope: "intra_thread",
+      return this.enterClarifyingPhase({
+        threadId: input.threadId,
+        text: input.text,
+        savedAtTurn: snap.turnsSinceFreshOrCompact,
         judged,
         runtime,
         autoRouteEnabled: toggles.autoRoute,
+        now,
       });
-      const decision = this.makeDecision({ now, judged, action: "enter_clarifying", policy });
-      this.deps.store.patchThread(input.threadId, {
-        phase: "clarifying",
-        clarifyingRounds: 1,
-        planAnchor: {
-          userRequirements: [cleanExchangeText(input.text, 280)],
-          planText: "",
-          savedAtTurn: snap.turnsSinceFreshOrCompact,
-          updatedAt: now,
-        },
-        lastDecision: decision,
-        lastTurnPolicy: policy,
-      });
-      this.deps.store.recordMetric("clarifyTotalCount", 1);
-      this.deps.judge.emitDecisionInspector(input.threadId, decision);
-      this.emitState(input.threadId);
-      return {
-        kind: "proceed",
-        planReadOnly: true,
-        volatileInstruction: VOLATILE_CLARIFYING_PROTOCOL,
-        decision,
-        policy,
-      };
     }
 
     const planAnchor = this.resolvePlanAnchorForSpawn(snap, "direct", judged.topicShiftP, input.text);
+    const { activePolicy, verificationTier: directVerificationTier } = this.resolveTierContext({
+      verifyEnabled: toggles.verify,
+      text: input.text,
+      recentExchanges,
+      planAnchor,
+      judged,
+    });
+    const guardrail = runtime?.driverKind
+      ? activePolicy.engineGuardrails.find((g) => g.driverKind === runtime.driverKind)
+      : undefined;
     const isFreshEmptyDirectTurn =
       snap.turnsSinceFreshOrCompact === 0 &&
       recentExchanges.length === 0 &&
       !planAnchor &&
       (usage.pct ?? 0) < thresholds.isolatedMinContextPct;
-    const allowDirectIsolated =
-      !isFreshEmptyDirectTurn ||
-      judged.verificationTier === "full_signoff" ||
+    const isHighSignalIsolatedTurn =
+      directVerificationTier === "full_signoff" ||
       judged.forceVerify === true ||
       judged.taskDifficulty === "deep_reasoning";
+    const preferInlineForCache =
+      guardrail?.preferInlineCheckpointBelowPct !== undefined &&
+      !planAnchor &&
+      !isHighSignalIsolatedTurn &&
+      (usage.pct ?? 0) < guardrail.preferInlineCheckpointBelowPct;
+    const allowDirectIsolated =
+      isHighSignalIsolatedTurn || (!isFreshEmptyDirectTurn && !preferInlineForCache);
 
     // Current-turn isolated execution from direct mode (after abandon/stop, after side-topic, or direct multi-step task).
     if (

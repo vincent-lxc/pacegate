@@ -199,7 +199,7 @@ export function buildPreTurnQuestions(phase: LifecyclePhase) {
     needsIsolatedExec: {
       type: "noul",
       instructions:
-        "Evaluate ONLY currentMessage on its own (ignore prior recentExchanges and phase). True ONLY if currentMessage itself asks the assistant to execute a substantive multi-step coding, file-building, app-creation, refactoring, or plan-implementation task right now (for example: confirming a plan to start creating/updating files, building or upgrading an HTML/web app with self-checks, or implementing a multi-part feature). False for greetings, self-introduction, questions/Q&A, status/time lookups, still clarifying/planning without executing yet, or tiny single-step edits.",
+        "Evaluate ONLY currentMessage on its own (ignore prior recentExchanges and phase). True ONLY if currentMessage itself asks the assistant to execute a substantive multi-step coding, file-building, app-creation, refactoring, or plan-implementation task right now (for example: locking final scope/requirements and commanding immediate execution like '开始做 V1'/'start implementing', confirming a plan to start creating/updating files, building or upgrading an HTML/web app with self-checks, or implementing a multi-part feature). False for greetings, self-introduction, questions/Q&A, status/time lookups, still clarifying/planning without executing yet, or tiny single-step edits.",
       criteria: {
         true: "currentMessage itself requests executing multi-step coding, app/file building, or confirmed-plan implementation now",
         false: "Greeting, self-introduction, Q&A, status/time lookup, still planning/clarifying, or tiny one-step edit",
@@ -231,10 +231,10 @@ export function buildPreTurnQuestions(phase: LifecyclePhase) {
           clarifyAction: {
             type: "choice",
             instructions:
-              "The thread is currently in read-only planning/clarifying mode. Decide what should happen on currentMessage: choose continue_clarifying if the user is answering the assistant's clarifying questions, supplying requirements, tech stack, data storage, UI scope, or constraints WITHOUT explicitly telling the assistant to start coding/executing right now; choose confirm_and_execute ONLY when the user explicitly approves the plan and commands execution now; choose exit_to_direct if the user switched to an unrelated topic/task, issued a standalone command unrelated to the plan, or recentExchanges is no longer an active planning discussion.",
+              "The thread is currently in read-only planning/clarifying mode. Decide what should happen on currentMessage: choose continue_clarifying if the user is answering questions or supplying requirements/constraints WITHOUT commanding immediate execution; choose confirm_and_execute when the user approves the plan OR locks final requirements/scope together with an explicit command to start building/implementing now (for example: '开始做', '开始实现', '开工', 'start building', 'go ahead and implement'); choose exit_to_direct if the user switched to an unrelated topic/task, issued a standalone command unrelated to the plan, or recentExchanges is no longer an active planning discussion.",
             criteria: {
               continue_clarifying: "User answers planning questions or specifies requirements/constraints/tech stack without commanding execution yet",
-              confirm_and_execute: "User explicitly confirms the proposed plan AND instructs to start implementing/executing now",
+              confirm_and_execute: "User approves the plan or locks scope AND instructs to start implementing/executing now",
               exit_to_direct: "Unrelated topic/task, standalone concrete command unrelated to plan, or conversation is no longer in planning",
             },
           },

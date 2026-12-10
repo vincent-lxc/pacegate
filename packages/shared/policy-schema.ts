@@ -42,6 +42,8 @@ export const EngineGuardrailSchema = z.strictObject({
   driverKind: z.string().min(1).max(64),
   disableNativePlanMode: z.boolean().optional(),
   defaultVariantEffortMap: z.record(z.string(), z.string()).optional(),
+  /** Keep low-context direct checkpoint turns inline to preserve prefix KV cache on high-cache-discount engines. */
+  preferInlineCheckpointBelowPct: z.number().min(0).max(100).optional(),
 });
 export type EngineGuardrail = z.infer<typeof EngineGuardrailSchema>;
 

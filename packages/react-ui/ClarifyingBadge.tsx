@@ -42,7 +42,7 @@ export function ClarifyingBadge({ botId, threadId }: { botId: string; threadId: 
         {routeLabel && (
           <span
             data-testid="clarifying-route-pill"
-            className="hidden rounded border border-hairline/40 bg-well px-1.5 py-0.5 text-[10px] font-normal text-ink-secondary sm:inline-block"
+            className="inline-block max-sm:hidden rounded border border-hairline/40 bg-well px-1.5 py-0.5 text-[10px] font-normal text-ink-secondary"
           >
             {tLifecycle("route.autoPrefix")} · {routeLabel}
           </span>

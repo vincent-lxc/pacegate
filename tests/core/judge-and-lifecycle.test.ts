@@ -6,11 +6,18 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { collectSessionLifecycleContext, FeatureEvalClient } from "../../packages/core/eval-client.ts";
 import { createHarnessHost, createPaceGateHost } from "../../packages/core/host-adapter.ts";
 import { createSessionLifecycle } from "../../packages/core/index.ts";
-import { BREAKER_503_COOLDOWN_MS, BREAKER_ERR_COOLDOWN_MS, buildSanitizedJudgeState, SessionLifecycleJudgeClient } from "../../packages/core/judge-client.ts";
+import {
+  BREAKER_503_COOLDOWN_MS,
+  BREAKER_ERR_COOLDOWN_MS,
+  buildPreTurnQuestions,
+  buildSanitizedJudgeState,
+  SessionLifecycleJudgeClient,
+} from "../../packages/core/judge-client.ts";
 import { SessionLifecycleEngine } from "../../packages/core/lifecycle-engine.ts";
 import { buildExecutionBrief, VOLATILE_CLARIFYING_PROTOCOL, type BriefExchange } from "../../packages/core/readonly-policy.ts";
 import { SessionLifecycleStore } from "../../packages/core/state-store.ts";
 import type { TurnExecutionPolicy } from "../../packages/shared/contracts.ts";
+import { DEFAULT_HARNESS_POLICY } from "../../packages/shared/default-policy.ts";
 
 const createdDirs: string[] = [];
 
@@ -2497,5 +2504,346 @@ describe("Signal-Decision Router & PaceGateHostAdapter", () => {
     const nonEmptyStd = await engine.beforeUserTurn({ botId: "b1", threadId: "t-nonempty-std", text: "开始实现并运行测试" });
     expect(nonEmptyStd.kind).toBe("handled_by_worker");
     expect(nonEmptyStd.decision?.action).toBe("spawn_isolated");
+  });
+
+  it("exits Round-1 clarifying on scope lock with explicit start command while keeping non-command answers clarifying", async () => {
+    const clarifyQ = buildPreTurnQuestions("clarifying") as {
+      clarifyAction?: { instructions: string };
+      needsIsolatedExec: { instructions: string };
+    };
+    expect(clarifyQ.clarifyAction?.instructions).toContain("开始做");
+    expect(clarifyQ.needsIsolatedExec.instructions).toContain("开始做 V1");
+
+    const dir = makeTempDir();
+    const store = new SessionLifecycleStore(dir);
+    let nextWireAnswer: Record<string, unknown> = {
+      intentClarity: { choice: "clear_actionable", probabilities: { clear_small: 0.05, clear_actionable: 0.85, ambiguous_needs_plan: 0.1 } },
+      topicShift: { noul: 0.04 },
+      needsIsolatedExec: { noul: 0.32 },
+      clarifyAction: {
+        choice: "continue_clarifying",
+        probabilities: { continue_clarifying: 0.56, confirm_and_execute: 0.38, exit_to_direct: 0.06 },
+      },
+    };
+    const judge = new SessionLifecycleJudgeClient({
+      gatewayBaseUrl: () => "https://edge.example.com/v1",
+      gatewayToken: () => "pg_desktop_token_1234",
+      fetchImpl: async (url) => {
+        if (String(url).endsWith("/harness/capabilities")) {
+          return jsonResponse({ available: true, provider: "workersai", model: "edge-decider", seams: ["sessionLifecycle"], limits: { maxStateBytes: 24_000, maxBodyBytes: 65_536 } });
+        }
+        return jsonResponse({ provider: "workersai", model: "edge-decider", answers: nextWireAnswer });
+      },
+    });
+    const engine = new SessionLifecycleEngine({
+      store,
+      judge,
+      getRecentExchanges: () => [
+        { role: "user", text: "我想做一个团队日常任务看板工具，先帮我理清最小版本范围和关键设计，先别写代码。" },
+        { role: "assistant", text: "请确认前端技术栈与筛选维度后我再开始。" },
+      ],
+      getContextUsagePct: () => ({ pct: 6, tokens: 8_000, instanceId: "official-gateway" }),
+      hasWorkspaceDiff: () => false,
+      startFresh: () => ({ id: "fresh-cmd" }),
+      spawnEphemeralWorker: async ({ mainThreadId }) => ({ workerThreadId: `w-${mainThreadId}` }),
+      sendToWorker: async () => true,
+      deleteWorkerTask: () => {},
+      appendMainNotice: () => {},
+      scheduleWarmCompact: () => {},
+      interruptWorker: async () => {},
+      replayWithPriorContext: async () => {},
+      broadcastState: () => {},
+    });
+
+    // 1. Round-1 scope lock + explicit "开始做 V1。" confirms and exits clarifying even when judge leans continue_clarifying (0.38).
+    store.patchThread("t-r1-cmd-low", { phase: "clarifying", clarifyingRounds: 1, turnsSinceFreshOrCompact: 1 });
+    const out1 = await engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-r1-cmd-low",
+      text: "V1 范围锁定：先做纯前端 HTML（localStorage 持久化），支持按日期筛选、卡片看板和汇总卡片；暂不做后端 API 和多用户登录。开始做 V1。",
+    });
+    expect(out1.kind).toBe("proceed");
+    expect(out1.planReadOnly).toBe(false);
+    expect(out1.decision?.action).toBe("exit_clarifying_direct");
+    expect(store.getThread("t-r1-cmd-low").phase).toBe("direct");
+
+    // 2. Borderline confirm_and_execute (0.68, needsIsolatedExec 0.51) with explicit start command also exits Round-1 clarifying.
+    nextWireAnswer = {
+      intentClarity: { choice: "clear_actionable", probabilities: { clear_small: 0.04, clear_actionable: 0.9, ambiguous_needs_plan: 0.06 } },
+      topicShift: { noul: 0.03 },
+      needsIsolatedExec: { noul: 0.5148 },
+      clarifyAction: {
+        choice: "confirm_and_execute",
+        probabilities: { continue_clarifying: 0.28, confirm_and_execute: 0.6847, exit_to_direct: 0.0353 },
+      },
+    };
+    store.patchThread("t-r1-cmd-border", { phase: "clarifying", clarifyingRounds: 1, turnsSinceFreshOrCompact: 1 });
+    const out2 = await engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-r1-cmd-border",
+      text: "V1 范围锁定：纯前端 HTML + localStorage，开始做 V1。",
+    });
+    expect(out2.planReadOnly).toBe(false);
+    expect(out2.decision?.action).toBe("exit_clarifying_direct");
+
+    // 3. Scope clarification WITHOUT an explicit start command still stays in clarifying.
+    nextWireAnswer = {
+      intentClarity: { choice: "clear_actionable", probabilities: { clear_small: 0.06, clear_actionable: 0.84, ambiguous_needs_plan: 0.1 } },
+      topicShift: { noul: 0.03 },
+      needsIsolatedExec: { noul: 0.44 },
+      clarifyAction: {
+        choice: "continue_clarifying",
+        probabilities: { continue_clarifying: 0.62, confirm_and_execute: 0.34, exit_to_direct: 0.04 },
+      },
+    };
+    store.patchThread("t-r1-no-cmd", { phase: "clarifying", clarifyingRounds: 1, turnsSinceFreshOrCompact: 1 });
+    const stay = await engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-r1-no-cmd",
+      text: "做成纯前端 HTML，暂不做后端 API 和多用户登录",
+    });
+    expect(stay.planReadOnly).toBe(true);
+    expect(stay.decision?.action).toBe("stay_clarifying");
+  });
+
+  it("keeps no-edit planning and inspection turns read-only without resuming workers in awaiting_acceptance or awaiting_fix", async () => {
+    const dir = makeTempDir();
+    const store = new SessionLifecycleStore(dir);
+    const sentToWorker: string[] = [];
+    const deletedWorkers: string[] = [];
+    const judge = new SessionLifecycleJudgeClient({
+      gatewayBaseUrl: () => null,
+      gatewayToken: () => null,
+      localDecide: async () => ({
+        ok: true,
+        provider: "test-local",
+        answers: {
+          intentClarity: { choice: "clear_actionable", pTop: 0.8 },
+          topicShift: { p: 0.1 },
+          needsIsolatedExec: { p: 0.85 },
+          taskDifficulty: { choice: "complex", pTop: 0.8 },
+        },
+      }),
+    });
+    const engine = new SessionLifecycleEngine({
+      store,
+      judge,
+      getRecentExchanges: () => [
+        { role: "user", text: "做 V1 任务看板" },
+        { role: "assistant", text: "V1 已完成待验收。" },
+      ],
+      getContextUsagePct: () => ({ pct: 12, tokens: 12_000, instanceId: "inst-1" }),
+      hasWorkspaceDiff: () => false,
+      startFresh: () => ({ id: "fresh-ro" }),
+      spawnEphemeralWorker: async () => ({ workerThreadId: "w-unused" }),
+      sendToWorker: async ({ workerThreadId }) => {
+        sentToWorker.push(workerThreadId);
+        return true;
+      },
+      deleteWorkerTask: (_b, workerThreadId) => deletedWorkers.push(workerThreadId),
+      appendMainNotice: () => {},
+      scheduleWarmCompact: () => {},
+      interruptWorker: async () => {},
+      replayWithPriorContext: async () => {},
+      broadcastState: () => {},
+    });
+
+    // 1. awaiting_acceptance + "先别改代码，帮我规划下 V2..." accepts V1 & transitions to read-only clarifying without touching worker.
+    store.patchThread("t-acc-plan", {
+      phase: "awaiting_acceptance",
+      turnsSinceFreshOrCompact: 2,
+      isolatedTask: {
+        mainThreadId: "t-acc-plan",
+        workerThreadId: "w-v1-plan",
+        brief: "Build V1",
+        status: "awaiting_acceptance",
+        recentSteps: [],
+        verificationTier: "full_signoff",
+        updatedAt: 1,
+      },
+    });
+    const accPlan = await engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-acc-plan",
+      text: "先别改代码，帮我规划下 V2（多用户登录 + 导出报表）应该怎么设计，先列方案和关键取舍。",
+    });
+    expect(sentToWorker).toHaveLength(0);
+    expect(deletedWorkers).toEqual(["w-v1-plan"]);
+    expect(accPlan.kind).toBe("proceed");
+    expect(accPlan.planReadOnly).toBe(true);
+    expect(accPlan.decision?.action).toBe("enter_clarifying");
+    expect(store.getThread("t-acc-plan").phase).toBe("clarifying");
+    expect(store.getThread("t-acc-plan").isolatedTask?.status).toBe("completed");
+
+    // 2. awaiting_acceptance + read-only explanation keeps awaiting_acceptance intact without calling sendToWorker.
+    store.patchThread("t-acc-q", {
+      phase: "awaiting_acceptance",
+      turnsSinceFreshOrCompact: 2,
+      isolatedTask: {
+        mainThreadId: "t-acc-q",
+        workerThreadId: "w-v1-q",
+        brief: "Build V1",
+        status: "awaiting_acceptance",
+        recentSteps: [],
+        verificationTier: "full_signoff",
+        updatedAt: 1,
+      },
+    });
+    const accQ = await engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-acc-q",
+      text: "请用一句话说明刚才生成的 index.html 在哪里，不要修改或创建文件",
+    });
+    expect(sentToWorker).toHaveLength(0);
+    expect(accQ.kind).toBe("proceed");
+    expect(accQ.planReadOnly).toBe(true);
+    expect(accQ.volatileInstruction).toContain("Do NOT edit, create, or delete workspace files");
+    expect(store.getThread("t-acc-q").phase).toBe("awaiting_acceptance");
+    expect(store.getThread("t-acc-q").isolatedTask?.status).toBe("awaiting_acceptance");
+
+    // 3. awaiting_fix + no-edit planning keeps awaiting_fix & worker untouched instead of resuming worker edits.
+    store.patchThread("t-fix-ro", {
+      phase: "awaiting_fix",
+      turnsSinceFreshOrCompact: 2,
+      isolatedTask: {
+        mainThreadId: "t-fix-ro",
+        workerThreadId: "w-v1-fix",
+        brief: "Build V1",
+        status: "stopped",
+        recentSteps: [],
+        updatedAt: 1,
+      },
+    });
+    const fixRo = await engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-fix-ro",
+      text: "先别改代码，帮我规划下 V2（多用户登录 + 导出报表）应该怎么设计，先列方案和关键取舍。",
+    });
+    expect(sentToWorker).toHaveLength(0);
+    expect(fixRo.kind).toBe("proceed");
+    expect(fixRo.planReadOnly).toBe(true);
+    expect(store.getThread("t-fix-ro").phase).toBe("awaiting_fix");
+    expect(store.getThread("t-fix-ro").isolatedTask?.status).toBe("stopped");
+  });
+
+  it("keeps post-autoFresh checkpoint turns and Codex <20% checkpoint direct turns inline while isolating high-signal/high-pct turns", async () => {
+    const dir = makeTempDir();
+    const store = new SessionLifecycleStore(dir);
+    let exchanges: BriefExchange[] = [
+      { role: "user", text: "写 calc.mjs" },
+      { role: "assistant", text: "已创建 calc.mjs。" },
+    ];
+    let contextPct = 6;
+    let driverKind = "codex";
+    let nextWireAnswer: Record<string, unknown> = {
+      intentClarity: { choice: "clear_actionable", probabilities: { clear_small: 0.04, clear_actionable: 0.92, ambiguous_needs_plan: 0.04 } },
+      topicShift: { noul: 0.92 },
+      needsIsolatedExec: { noul: 0.9 },
+      taskDifficulty: { choice: "complex", probabilities: { trivial: 0.02, standard: 0.1, complex: 0.85, deep_reasoning: 0.03 } },
+      verificationTier: { choice: "checkpoint", probabilities: { none: 0.04, checkpoint: 0.9, full_signoff: 0.06 } },
+    };
+    const spawned: string[] = [];
+    const judge = new SessionLifecycleJudgeClient({
+      gatewayBaseUrl: () => "https://edge.example.com/v1",
+      gatewayToken: () => "pg_desktop_token_1234",
+      fetchImpl: async (url) => {
+        if (String(url).endsWith("/harness/capabilities")) {
+          return jsonResponse({ available: true, provider: "workersai", model: "edge-decider", seams: ["sessionLifecycle"], limits: { maxStateBytes: 24_000, maxBodyBytes: 65_536 } });
+        }
+        return jsonResponse({ provider: "workersai", model: "edge-decider", answers: nextWireAnswer });
+      },
+    });
+    judge.setPolicyForTests({
+      ...DEFAULT_HARNESS_POLICY,
+      engineGuardrails: [{ driverKind: "codex", preferInlineCheckpointBelowPct: 20 }],
+    });
+
+    const engine = new SessionLifecycleEngine({
+      store,
+      judge,
+      getRecentExchanges: () => exchanges,
+      getContextUsagePct: () => ({ pct: contextPct, tokens: contextPct * 1_000, instanceId: "official-gateway" }),
+      getThreadRuntime: () => ({
+        driverKind,
+        model: "gpt-6.1-terra",
+        place: "cloud",
+        contextPct,
+        contextTokens: contextPct * 1_000,
+        windowTokens: 475_000,
+      }),
+      hasWorkspaceDiff: () => false,
+      startFresh: () => ({ id: "fresh-inline" }),
+      spawnEphemeralWorker: async ({ mainThreadId }) => {
+        const workerThreadId = `w-${mainThreadId}-${spawned.length + 1}`;
+        spawned.push(workerThreadId);
+        return { workerThreadId };
+      },
+      sendToWorker: async () => true,
+      deleteWorkerTask: () => {},
+      appendMainNotice: () => {},
+      scheduleWarmCompact: () => {},
+      interruptWorker: async () => {},
+      replayWithPriorContext: async () => {},
+      broadcastState: () => {},
+    });
+
+    // 1. Post-autoFresh checkpoint/complex turn stays inline on the fresh thread (does NOT spawn isolated).
+    store.patchThread("t-af-inline", { phase: "direct", turnsSinceFreshOrCompact: 2 });
+    const afCheckpoint = await engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-af-inline",
+      text: "先别管 Node.js 了，写一个 stats.py 并运行测试",
+    });
+    expect(afCheckpoint.kind).toBe("proceed");
+    expect(afCheckpoint.decision?.action).toBe("auto_fresh");
+    expect(afCheckpoint.autoFreshDividerId).toBe("fresh-inline");
+    expect(spawned).toHaveLength(0);
+
+    // 2. Codex direct checkpoint turn below 20% context stays inline to preserve KV cache.
+    nextWireAnswer = {
+      intentClarity: { choice: "clear_actionable", probabilities: { clear_small: 0.04, clear_actionable: 0.92, ambiguous_needs_plan: 0.04 } },
+      topicShift: { noul: 0.05 },
+      needsIsolatedExec: { noul: 0.91 },
+      taskDifficulty: { choice: "complex", probabilities: { trivial: 0.02, standard: 0.1, complex: 0.85, deep_reasoning: 0.03 } },
+      verificationTier: { choice: "checkpoint", probabilities: { none: 0.04, checkpoint: 0.9, full_signoff: 0.06 } },
+    };
+    store.patchThread("t-codex-inline", { phase: "direct", turnsSinceFreshOrCompact: 2 });
+    const codexLowCtx = await engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-codex-inline",
+      text: "给 calc.mjs 增加 multiply 和 divide 并测试",
+    });
+    expect(codexLowCtx.kind).toBe("proceed");
+    expect(codexLowCtx.decision?.action).toBe("passthrough");
+    expect(spawned).toHaveLength(0);
+
+    // 3. Codex >= 20% context spawns isolated cleanly.
+    contextPct = 24;
+    const codexHighCtx = await engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-codex-inline",
+      text: "给 calc.mjs 增加方差统计并运行测试",
+    });
+    expect(codexHighCtx.kind).toBe("handled_by_worker");
+    expect(codexHighCtx.decision?.action).toBe("spawn_isolated");
+
+    // 4. Post-autoFresh full_signoff still spawns isolated even from 0% fresh context.
+    contextPct = 6;
+    driverKind = "antigravityAgent";
+    nextWireAnswer = {
+      intentClarity: { choice: "clear_actionable", probabilities: { clear_small: 0.03, clear_actionable: 0.94, ambiguous_needs_plan: 0.03 } },
+      topicShift: { noul: 0.93 },
+      needsIsolatedExec: { noul: 0.94 },
+      taskDifficulty: { choice: "complex", probabilities: { trivial: 0.01, standard: 0.05, complex: 0.84, deep_reasoning: 0.1 } },
+      verificationTier: { choice: "full_signoff", probabilities: { none: 0.01, checkpoint: 0.1, full_signoff: 0.89 } },
+    };
+    store.patchThread("t-af-full", { phase: "direct", turnsSinceFreshOrCompact: 2 });
+    const afFull = await engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-af-full",
+      text: "搭建多角色审批流，支持桌面和移动端 390px 响应式上线版本",
+    });
+    expect(afFull.kind).toBe("handled_by_worker");
+    expect(afFull.decision?.action).toBe("spawn_isolated");
   });
 });

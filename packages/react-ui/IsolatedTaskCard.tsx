@@ -302,7 +302,7 @@ export function IsolatedTaskCard({ botId, threadId }: { botId: string; threadId:
           {routeBadge && (
             <span
               data-testid="isolated-route-badge"
-              className="hidden rounded border border-hairline/40 bg-well px-1.5 py-0.5 text-[10px] font-normal text-ink-secondary sm:inline-block"
+              className="inline-block max-sm:hidden rounded border border-hairline/40 bg-well px-1.5 py-0.5 text-[10px] font-normal text-ink-secondary"
             >
               {tLifecycle("route.autoPrefix")} · {routeBadge}
             </span>

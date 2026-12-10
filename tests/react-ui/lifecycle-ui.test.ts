@@ -314,8 +314,14 @@ describe("pacegate react-ui", () => {
       );
     });
 
-    expect(container.querySelector('[data-testid="clarifying-route-pill"]')?.textContent).toContain("gpt-4.1 · low");
-    expect(container.querySelector('[data-testid="isolated-route-badge"]')?.textContent).toContain("gpt-5 · high");
+    const clarifyPill = container.querySelector('[data-testid="clarifying-route-pill"]');
+    expect(clarifyPill?.textContent).toContain("gpt-4.1 · low");
+    expect(clarifyPill?.className).toContain("inline-block");
+    expect(clarifyPill?.className).toContain("max-sm:hidden");
+    const isoBadge = container.querySelector('[data-testid="isolated-route-badge"]');
+    expect(isoBadge?.textContent).toContain("gpt-5 · high");
+    expect(isoBadge?.className).toContain("inline-block");
+    expect(isoBadge?.className).toContain("max-sm:hidden");
     expect(container.querySelector('[data-testid="isolated-latest-step"]')?.textContent).toContain("更新任务清单");
     expect(container.querySelector('[data-testid="auto-fresh-undo-btn"]')).not.toBeNull();
 
