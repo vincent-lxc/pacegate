@@ -22,7 +22,8 @@
     "test:core": "vitest run --config vitest.config.ts",
     "test:cloud": "pnpm --filter @pacegate/cloud test",
     "example": "node examples/minimal-agent/demo.ts",
-    "check": "pnpm lint && pnpm typecheck && pnpm test && pnpm example"
+    "check": "pnpm lint && pnpm typecheck && pnpm test && pnpm example",
+    "compare": "node examples/codex-comparison/compare.ts"
   },
   "dependencies": {
     "zod": "4.6.7"
