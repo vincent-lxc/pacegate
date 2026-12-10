@@ -8,7 +8,7 @@ import { createHarnessHost, createPaceGateHost } from "../../packages/core/host-
 import { createSessionLifecycle } from "../../packages/core/index.ts";
 import { BREAKER_503_COOLDOWN_MS, BREAKER_ERR_COOLDOWN_MS, buildSanitizedJudgeState, SessionLifecycleJudgeClient } from "../../packages/core/judge-client.ts";
 import { SessionLifecycleEngine } from "../../packages/core/lifecycle-engine.ts";
-import { VOLATILE_CLARIFYING_PROTOCOL, type BriefExchange } from "../../packages/core/readonly-policy.ts";
+import { buildExecutionBrief, VOLATILE_CLARIFYING_PROTOCOL, type BriefExchange } from "../../packages/core/readonly-policy.ts";
 import { SessionLifecycleStore } from "../../packages/core/state-store.ts";
 import type { TurnExecutionPolicy } from "../../packages/shared/contracts.ts";
 
@@ -2415,5 +2415,87 @@ describe("Signal-Decision Router & PaceGateHostAdapter", () => {
     await invoke(lc2, "POST", "/api/ext/session-lifecycle/toggle?botId=botA", { admin: true }, { botId: "botA", enabled: true });
     expect(lc2.store.isBotEnabled("botA")).toBe(true);
     expect(lc2.store.getBotOverrides()).toEqual({});
+  });
+
+  it("preserves <attached-file> tags in isolated briefs and avoids isolating fresh empty Turn-0 checkpoint/standard requests", async () => {
+    const brief = buildExecutionBrief({
+      exchanges: [{ role: "user", text: '请处理 <attached-file path="/tmp/queue.mjs" name="queue.mjs" />' }],
+      latestUserText: "修复并测试",
+      verificationTier: "checkpoint",
+    });
+    expect(brief).toContain("Attached Files (read directly from these paths):");
+    expect(brief).toContain('<attached-file path="/tmp/queue.mjs" name="queue.mjs" />');
+
+    const dir = makeTempDir();
+    const store = new SessionLifecycleStore(dir);
+    let exchanges: BriefExchange[] = [];
+    let nextWireAnswer: Record<string, unknown> = {
+      intentClarity: { choice: "clear_actionable", probabilities: { clear_small: 0.04, clear_actionable: 0.92, ambiguous_needs_plan: 0.04 } },
+      topicShift: { noul: 0.02 },
+      needsIsolatedExec: { noul: 0.88 },
+      taskDifficulty: { choice: "standard", probabilities: { trivial: 0.02, standard: 0.9, complex: 0.06, deep_reasoning: 0.02 } },
+      verificationTier: { choice: "checkpoint", probabilities: { none: 0.05, checkpoint: 0.88, full_signoff: 0.07 } },
+    };
+    const spawned: string[] = [];
+    const judge = new SessionLifecycleJudgeClient({
+      gatewayBaseUrl: () => "https://edge.example.com/v1",
+      gatewayToken: () => "pg_desktop_token_1234",
+      fetchImpl: async (url) => {
+        if (String(url).endsWith("/harness/capabilities")) {
+          return jsonResponse({ available: true, provider: "workersai", model: "edge-decider", seams: ["sessionLifecycle"], limits: { maxStateBytes: 24_000, maxBodyBytes: 65_536 } });
+        }
+        return jsonResponse({ provider: "workersai", model: "edge-decider", answers: nextWireAnswer });
+      },
+    });
+    const engine = new SessionLifecycleEngine({
+      store,
+      judge,
+      getRecentExchanges: () => exchanges,
+      getContextUsagePct: () => ({ pct: 4, tokens: 4_000, instanceId: "official-gateway" }),
+      hasWorkspaceDiff: () => false,
+      startFresh: () => ({ id: "fresh-gate" }),
+      spawnEphemeralWorker: async ({ mainThreadId }) => {
+        const workerThreadId = `w-${mainThreadId}-${spawned.length + 1}`;
+        spawned.push(workerThreadId);
+        return { workerThreadId };
+      },
+      sendToWorker: async () => true,
+      deleteWorkerTask: () => {},
+      appendMainNotice: () => {},
+      scheduleWarmCompact: () => {},
+      interruptWorker: async () => {},
+      replayWithPriorContext: async () => {},
+      broadcastState: () => {},
+    });
+
+    // Fresh empty Turn-0 standard + checkpoint stays direct (avoids overthinking/isolation overhead).
+    const t0Std = await engine.beforeUserTurn({ botId: "b1", threadId: "t-turn0-std", text: "改一下 config.json 里的 timeoutMs" });
+    expect(t0Std.kind).toBe("proceed");
+    expect(t0Std.decision?.action).toBe("passthrough");
+
+    // Fresh empty Turn-0 deep_reasoning or full_signoff DOES spawn isolated.
+    nextWireAnswer = {
+      intentClarity: { choice: "clear_actionable", probabilities: { clear_small: 0.02, clear_actionable: 0.94, ambiguous_needs_plan: 0.04 } },
+      topicShift: { noul: 0.02 },
+      needsIsolatedExec: { noul: 0.9 },
+      taskDifficulty: { choice: "deep_reasoning", probabilities: { trivial: 0.01, standard: 0.05, complex: 0.2, deep_reasoning: 0.74 } },
+      verificationTier: { choice: "checkpoint", probabilities: { none: 0.02, checkpoint: 0.85, full_signoff: 0.13 } },
+    };
+    const t0Deep = await engine.beforeUserTurn({ botId: "b1", threadId: "t-turn0-deep", text: "定位并修复并发 queue.mjs 的死锁与退避竞态" });
+    expect(t0Deep.kind).toBe("handled_by_worker");
+    expect(t0Deep.decision?.action).toBe("spawn_isolated");
+
+    // Non-empty thread with standard + checkpoint spawns isolated cleanly.
+    exchanges = [{ role: "user", text: "之前的上下文" }, { role: "assistant", text: "好的" }];
+    nextWireAnswer = {
+      intentClarity: { choice: "clear_actionable", probabilities: { clear_small: 0.04, clear_actionable: 0.92, ambiguous_needs_plan: 0.04 } },
+      topicShift: { noul: 0.02 },
+      needsIsolatedExec: { noul: 0.88 },
+      taskDifficulty: { choice: "standard", probabilities: { trivial: 0.02, standard: 0.9, complex: 0.06, deep_reasoning: 0.02 } },
+      verificationTier: { choice: "checkpoint", probabilities: { none: 0.05, checkpoint: 0.88, full_signoff: 0.07 } },
+    };
+    const nonEmptyStd = await engine.beforeUserTurn({ botId: "b1", threadId: "t-nonempty-std", text: "开始实现并运行测试" });
+    expect(nonEmptyStd.kind).toBe("handled_by_worker");
+    expect(nonEmptyStd.decision?.action).toBe("spawn_isolated");
   });
 });

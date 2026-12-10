@@ -253,4 +253,17 @@ describe("Adaptive Verification Engine (L1 deterministic + L2 independent audit)
     });
     expect(prompt).toContain("Strict Scope Rule");
   });
+
+  it("ignores shell command invocations in backticks and fenced code blocks when extracting claimed files", () => {
+    const cwd = makeWorkspace();
+    const reply = [
+      "已运行 `node test.mjs` 和 `node csv2json.mjs input.csv`，输出如下：",
+      "```bash",
+      "node --test queue.test.mjs",
+      "cat fake-example.json",
+      "```",
+      "生成文件：`weighted-cache.mjs` 与 `test.mjs`（以及 `-flag.js` 应忽略）。",
+    ].join("\n");
+    expect(extractClaimedFilePaths(reply, cwd)).toEqual(["weighted-cache.mjs", "test.mjs"]);
+  });
 });

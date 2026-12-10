@@ -208,9 +208,9 @@ export function buildPreTurnQuestions(phase: LifecyclePhase) {
     taskDifficulty: {
       type: "choice",
       instructions:
-        "Estimate reasoning complexity required for currentMessage and context. Use trivial for greetings/acks/simple Q&A/quick status checks; standard for routine single-goal edits or clear clarifications; complex for multi-file features, system planning, or multi-step browser/code tasks; deep_reasoning ONLY for hard root-cause debugging, security audits, or complex multi-component architecture trade-offs.",
+        "Estimate reasoning complexity required for currentMessage and context. Use trivial for greetings/acks/factual Q&A/short explanations or summary tables/quick lookups requiring no coding or file edits; standard for routine single-goal edits or clear clarifications; complex for multi-file features, system planning, or multi-step browser/code tasks; deep_reasoning ONLY for hard root-cause debugging, security audits, or complex multi-component architecture trade-offs.",
       criteria: {
-        trivial: "Greeting, simple lookup, factual Q&A, or acknowledgement requiring minimal reasoning",
+        trivial: "Greeting, factual Q&A, concise explanation or summary table, quick lookup, or acknowledgement requiring no coding or file changes",
         standard: "Routine focused request, straightforward single-file task, or supplying clear requirements",
         complex: "Multi-step coding, standalone app creation with tests, broad design planning, or refactoring",
         deep_reasoning: "Hard multi-system debugging, race conditions, architecture trade-offs, or security analysis",

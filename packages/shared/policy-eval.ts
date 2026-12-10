@@ -56,7 +56,7 @@ function normalizeModelId(id: string): string {
 
 function inferTierFromName(id: string): ModelTier {
   const n = normalizeModelId(id);
-  if (/(?:terra|astra|opus|neon|pro-orchestrator-neon|ultra|max)\b/i.test(n)) return "flagship";
+  if (/(?:astra|opus|pro-orchestrator-neon|ultra|max)\b/i.test(n)) return "flagship";
   if (/(?:hydrogen|luna|haiku|flash|mini|nano|lite|small|fast|4\.5)\b/i.test(n)) return "fast";
   return "balanced";
 }

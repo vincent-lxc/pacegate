@@ -23,11 +23,29 @@ export interface BriefExchange {
   text: string;
 }
 
+const ATTACHED_TAG_RE =
+  /<attached-(?:image|file|video)\b[^>]*?(?:\/>|>[\s\S]*?<\/attached-(?:image|file|video)>)/g;
+
+export function extractAttachmentTags(texts: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of texts) {
+    if (!raw) continue;
+    for (const match of raw.matchAll(ATTACHED_TAG_RE)) {
+      const tag = match[0]?.trim();
+      if (!tag || seen.has(tag)) continue;
+      seen.add(tag);
+      out.push(tag);
+    }
+  }
+  return out;
+}
+
 export function cleanExchangeText(raw: string, maxChars: number): string {
   const cleaned = redactSensitiveText(
     raw
       .replace(/```[\s\S]*?```/g, "[code-block]")
-      .replace(/<attached-(?:image|file|video)\b[^>]*?(?:\/>|>[\s\S]*?<\/attached-(?:image|file|video)>)/g, "[attachment]")
+      .replace(ATTACHED_TAG_RE, "[attachment]")
       .replace(/\s+/g, " ")
       .trim(),
   );
@@ -183,6 +201,14 @@ export function buildExecutionBrief(input: {
     );
   }
   lines.push("", "Final Confirmation:", cleanExchangeText(input.latestUserText, 600));
+  const attachmentTags = extractAttachmentTags([
+    ...(input.planAnchor?.userRequirements ?? []),
+    ...recent.filter((e) => e.role === "user").map((e) => e.text),
+    input.latestUserText,
+  ]);
+  if (attachmentTags.length > 0) {
+    lines.push("", "Attached Files (read directly from these paths):", ...attachmentTags);
+  }
   return lines.join("\n");
 }
 

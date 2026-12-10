@@ -20,8 +20,11 @@ const SKIP_DIRS = new Set([".git", "node_modules", "dist", "dist-server", ".next
 const EXCERPT_EXTS = new Set([".html", ".htm", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".css", ".json", ".py", ".md"]);
 const CLAIMED_FILE_EXTS =
   "(?:html?|js|mjs|cjs|ts|tsx|jsx|css|json|py|md|txt|csv|svg|ya?ml|sh)";
-const BACKTICK_PATH_RE = new RegExp("`([^`\\n]+?\\." + CLAIMED_FILE_EXTS + ")`", "gi");
+const BACKTICK_PATH_RE = new RegExp("`([\\w./@-]+?\\." + CLAIMED_FILE_EXTS + ")`", "gi");
 const BARE_PATH_RE = new RegExp("(?:^|[\\s(\\[])([\\w./-]+?\\." + CLAIMED_FILE_EXTS + ")(?=$|[\\s),.:;\\]])", "gi");
+const FENCED_CODE_RE = /```[\s\S]*?```/g;
+const BACKTICK_SHELL_CMD_RE =
+  /`(?:node|npx|npm|pnpm|yarn|bun|deno|python3?|bash|sh|zsh|chmod|ls|cat|curl|git|rm|cp|mv|mkdir|cd|tsx|ts-node|vitest|jest|pytest)\s+[^`\n]+`/gi;
 const RESPONSIVE_HINT_RE = /(?:移动|手机|响应式|多端|多终端|390|mobile|responsive|viewport|desktop)/i;
 
 function toPosix(p: string): string {
@@ -122,7 +125,7 @@ export function extractClaimedFilePaths(replyText: string, cwd?: string): string
   const found = new Set<string>();
   const tryAdd = (raw: string) => {
     const cleaned = raw.trim().replace(/[),.;:'"`]+$/, "");
-    if (!cleaned || /^https?:\/\//i.test(cleaned)) return;
+    if (!cleaned || /\s/.test(cleaned) || cleaned.startsWith("-") || /^https?:\/\//i.test(cleaned)) return;
     if (/(?:providers\/antigravity\/|\/antigravity-acp\/brain\/|node_modules\/)/i.test(cleaned)) return;
     if (cleaned.startsWith("/api/") || cleaned.startsWith("/v1/")) return;
     if (cwd && path.isAbsolute(cleaned)) {
@@ -134,10 +137,14 @@ export function extractClaimedFilePaths(replyText: string, cwd?: string): string
     found.add(toPosix(cleaned.replace(/^\.\//, "")));
   };
 
-  for (const match of replyText.matchAll(BACKTICK_PATH_RE)) {
+  const sanitized = replyText
+    .replace(FENCED_CODE_RE, " ")
+    .replace(BACKTICK_SHELL_CMD_RE, " ");
+
+  for (const match of sanitized.matchAll(BACKTICK_PATH_RE)) {
     if (match[1]) tryAdd(match[1]);
   }
-  for (const match of replyText.matchAll(BARE_PATH_RE)) {
+  for (const match of sanitized.matchAll(BARE_PATH_RE)) {
     if (match[1]) tryAdd(match[1]);
   }
   return [...found].slice(0, 16);

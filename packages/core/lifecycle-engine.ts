@@ -1272,12 +1272,25 @@ export class SessionLifecycleEngine {
       };
     }
 
+    const planAnchor = this.resolvePlanAnchorForSpawn(snap, "direct", judged.topicShiftP, input.text);
+    const isFreshEmptyDirectTurn =
+      snap.turnsSinceFreshOrCompact === 0 &&
+      recentExchanges.length === 0 &&
+      !planAnchor &&
+      (usage.pct ?? 0) < thresholds.isolatedMinContextPct;
+    const allowDirectIsolated =
+      !isFreshEmptyDirectTurn ||
+      judged.verificationTier === "full_signoff" ||
+      judged.forceVerify === true ||
+      judged.taskDifficulty === "deep_reasoning";
+
     // Current-turn isolated execution from direct mode (after abandon/stop, after side-topic, or direct multi-step task).
     if (
       snap.phase === "direct" &&
       toggles.isolatedExec &&
       judged.intentClarity === "clear_actionable" &&
       judged.needsIsolatedExecP >= ISOLATED_EXEC_MIN_CONFIDENCE &&
+      allowDirectIsolated &&
       !NO_EDIT_OR_EXPLAIN_RE.test(input.text)
     ) {
       const spawnedOutcome = await this.trySpawnIsolated({
@@ -1285,7 +1298,7 @@ export class SessionLifecycleEngine {
         threadId: input.threadId,
         text: input.text,
         recentExchanges,
-        planAnchor: this.resolvePlanAnchorForSpawn(snap, "direct", judged.topicShiftP, input.text),
+        planAnchor,
         judged,
         runtime,
         autoRouteEnabled: toggles.autoRoute,
