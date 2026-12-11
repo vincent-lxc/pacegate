@@ -8,12 +8,13 @@ import {
   type LifecyclePhase,
   type LifecycleThresholds,
   type SessionLifecycleDecision,
+  type SessionLifecycleToggles,
   type ThreadLifecycleSnapshot,
   type TurnExecutionPolicy,
   type VerificationTier,
 } from "../shared/contracts.ts";
 import { classifyThinkingBalance } from "../shared/thinking-eval.ts";
-import { type PreTurnJudgeResult, SessionLifecycleJudgeClient } from "./judge-client.ts";
+import { type PreTurnJudgeInput, type PreTurnJudgeResult, SessionLifecycleJudgeClient } from "./judge-client.ts";
 import { ACCEPT_SIGNOFF_RE, resolveVerificationTier, SLASH_VERIFY_RE } from "./layer0-signals.ts";
 import {
   buildClarifyingProtocol,
@@ -150,6 +151,91 @@ function matchesAnchoredPlan(
   if (tokens.length === 0) return false;
   const hay = `${anchor.userRequirements.join(" ")} ${anchor.planText}`.toLowerCase();
   return tokens.some((tok) => hay.includes(tok));
+}
+
+interface BeforeTurnContext {
+  botId: string;
+  threadId: string;
+  text: string;
+  trimmed: string;
+  now: number;
+  thresholds: LifecycleThresholds;
+  runtime?: HarnessThreadRuntimeContext;
+}
+
+interface JudgedBeforeTurnContext extends BeforeTurnContext {
+  snap: ThreadLifecycleSnapshot;
+  toggles: SessionLifecycleToggles;
+  judged: PreTurnJudgeResult;
+  recentExchanges: BriefExchange[];
+  usage: { pct: number | null; tokens?: number; instanceId?: string };
+  hasWorkspaceDiff: boolean;
+  hasExistingProject?: boolean;
+  clarifyingProtocol: string;
+  isShortAnaphora: boolean;
+}
+
+function buildPreTurnRuntimeInput(
+  runtime: HarnessThreadRuntimeContext | undefined,
+  autoRoute: boolean,
+): PreTurnJudgeInput["runtime"] | undefined {
+  if (!runtime) return undefined;
+  return {
+    driverKind: runtime.driverKind,
+    model: runtime.model,
+    ...(runtime.effort ? { effort: runtime.effort } : {}),
+    ...(runtime.variant ? { variant: runtime.variant } : {}),
+    pinnedEffort: runtime.pinnedEffort ?? Boolean(runtime.effort || runtime.variant),
+    pinnedModel: runtime.pinnedModel ?? runtime.threadPinnedModel ?? false,
+    ...(runtime.contextTokens !== undefined ? { contextTokens: runtime.contextTokens } : {}),
+    ...(runtime.windowTokens !== undefined ? { windowTokens: runtime.windowTokens } : {}),
+    autoRoute,
+  };
+}
+
+function isClarifyingPlanConfirmed(
+  snap: ThreadLifecycleSnapshot,
+  text: string,
+  judged: PreTurnJudgeResult,
+  thresholds: LifecycleThresholds,
+): boolean {
+  if (snap.phase !== "clarifying") return false;
+  const hasExplicitExecuteCommand =
+    !NO_EDIT_OR_EXPLAIN_RE.test(text) &&
+    judged.clarifyAction !== "exit_to_direct" &&
+    judged.topicShiftP < thresholds.topicShiftMinConfidence &&
+    EXPLICIT_EXECUTE_COMMAND_RE.test(text);
+  if (hasExplicitExecuteCommand) return true;
+  if (snap.clarifyingRounds <= 1) {
+    return (
+      judged.planConfirmedP >= 0.8 ||
+      (judged.clarifyAction === "confirm_and_execute" &&
+        judged.planConfirmedP >= 0.65 &&
+        judged.needsIsolatedExecP >= ISOLATED_EXEC_MIN_CONFIDENCE)
+    );
+  }
+  return (
+    judged.planConfirmedP >= thresholds.planConfirmMinConfidence ||
+    (judged.clarifyAction === "confirm_and_execute" && judged.planConfirmedP >= 0.55)
+  );
+}
+
+function shouldExitClarifyingToDirect(judged: PreTurnJudgeResult): boolean {
+  if (judged.clarifyAction === "exit_to_direct") return true;
+  if (judged.clarifyAction !== undefined) {
+    return (
+      typeof judged.clarifyExitP === "number" &&
+      judged.clarifyExitP >= 0.25 &&
+      (judged.clarifyContinueP ?? 0) < 0.5
+    );
+  }
+  if (judged.topicShiftP >= 0.65) return true;
+  return judged.intentClarity !== "ambiguous_needs_plan" && judged.clarityP >= 0.75 && judged.topicShiftP >= 0.4;
+}
+
+function isConfirmingRecentPlanAnchor(snap: ThreadLifecycleSnapshot, text: string): boolean {
+  if (snap.phase !== "direct" || !snap.planAnchor?.planText.trim()) return false;
+  return snap.turnsSinceFreshOrCompact - snap.planAnchor.savedAtTurn <= 3 && PLAN_REFERENCE_RE.test(text);
 }
 
 export class SessionLifecycleEngine {
@@ -498,6 +584,118 @@ export class SessionLifecycleEngine {
     return null;
   }
 
+  private guardBeforeSpawn(
+    threadId: string,
+    runtime: HarnessThreadRuntimeContext | undefined,
+    autoRouteEnabled: boolean,
+  ): BeforeTurnOutcome | null {
+    const executingGuard = this.guardActiveExecutingIsolated(threadId, runtime);
+    if (executingGuard) return executingGuard;
+    const preSpawnCard = this.deps.store.getThread(threadId).isolatedTask;
+    if (preSpawnCard?.workerThreadId && isNonTerminalIsolatedStatus(preSpawnCard.status)) {
+      return this.proceedExecutingIsolatedReadOnly({
+        threadId,
+        runtime,
+        autoRouteEnabled,
+        now: this.now(),
+      });
+    }
+    return null;
+  }
+
+  private resolveWorkerBaseline(
+    resolvedCwd: string | undefined,
+    initialCwd: string | undefined,
+    initialBaseline: WorkspaceBaseline | undefined,
+  ): WorkspaceBaseline | undefined {
+    if (resolvedCwd === initialCwd && initialBaseline) return initialBaseline;
+    return resolvedCwd ? captureWorkspaceBaseline(resolvedCwd) : undefined;
+  }
+
+  private registerIsolatedCard(params: {
+    botId: string;
+    threadId: string;
+    workerThreadId: string;
+    text: string;
+    brief: string;
+    verificationTier: VerificationTier;
+    acceptanceCriteria: readonly string[];
+    policy: TurnExecutionPolicy;
+    decision: SessionLifecycleDecision;
+    runtime?: HarnessThreadRuntimeContext;
+    initialCwd?: string;
+    initialBaseline?: WorkspaceBaseline;
+    now: number;
+  }): void {
+    const {
+      botId,
+      threadId,
+      workerThreadId,
+      text,
+      brief,
+      verificationTier,
+      acceptanceCriteria,
+      policy,
+      decision,
+      runtime,
+    } = params;
+    const resolvedCwd =
+      this.deps.getWorkspaceDir?.(botId, workerThreadId) ??
+      params.initialCwd ??
+      this.deps.getWorkspaceDir?.(botId, threadId);
+    const snapBaseline = this.resolveWorkerBaseline(resolvedCwd, params.initialCwd, params.initialBaseline);
+    if (snapBaseline) {
+      this.preRunBaselines.set(workerThreadId, snapBaseline);
+    }
+    this.bumpVerifyGen(threadId);
+    const routeModel = policy.modelOverride?.model ?? runtime?.model;
+    const routeEffort = policy.effortOverride ?? policy.variantOverride;
+    const routeTier = policy.modelOverride?.tier ?? policy.autoRoute?.targetTier;
+    const card: IsolatedTaskCardState = {
+      mainThreadId: threadId,
+      workerThreadId,
+      brief,
+      triggerText: text,
+      status: "running",
+      recentSteps: [],
+      verificationTier,
+      verificationRound: 0,
+      ...(acceptanceCriteria.length > 0 ? { acceptanceCriteria: [...acceptanceCriteria] } : {}),
+      ...(routeModel ? { routeModel } : {}),
+      ...(routeEffort ? { routeEffort } : {}),
+      ...(routeTier ? { routeTier } : {}),
+      updatedAt: params.now,
+    };
+    this.deps.store.patchThread(threadId, {
+      phase: "executing_isolated",
+      clarifyingRounds: 0,
+      isolatedTask: card,
+      lastDecision: decision,
+      lastTurnPolicy: policy,
+    });
+    this.deps.judge.emitDecisionInspector(threadId, decision);
+    this.emitState(threadId);
+  }
+
+  private rollbackFailedSpawn(
+    threadId: string,
+    registeredWorkerId: string | null,
+    prevPhase: LifecyclePhase,
+    prevClarifyingRounds: number,
+  ): void {
+    if (!registeredWorkerId) return;
+    this.preRunBaselines.delete(registeredWorkerId);
+    const cur = this.deps.store.getThread(threadId);
+    if (cur.isolatedTask?.workerThreadId === registeredWorkerId && cur.phase === "executing_isolated") {
+      this.deps.store.patchThread(threadId, {
+        phase: prevPhase,
+        clarifyingRounds: prevClarifyingRounds,
+        isolatedTask: null,
+      });
+      this.emitState(threadId);
+    }
+  }
+
   private async trySpawnIsolated(params: {
     botId: string;
     threadId: string;
@@ -531,17 +729,8 @@ export class SessionLifecycleEngine {
       prevClarifyingRounds,
       autoFreshDividerId,
     } = params;
-    const preSpawnGuard = this.guardActiveExecutingIsolated(threadId, runtime);
+    const preSpawnGuard = this.guardBeforeSpawn(threadId, runtime, autoRouteEnabled);
     if (preSpawnGuard) return preSpawnGuard;
-    const preSpawnCard = this.deps.store.getThread(threadId).isolatedTask;
-    if (preSpawnCard?.workerThreadId && isNonTerminalIsolatedStatus(preSpawnCard.status)) {
-      return this.proceedExecutingIsolatedReadOnly({
-        threadId,
-        runtime,
-        autoRouteEnabled,
-        now: this.now(),
-      });
-    }
     const spawnStartGen = this.getVerifyGen(threadId);
     const toggles = this.deps.store.getToggles();
     const resolvedWs =
@@ -578,49 +767,19 @@ export class SessionLifecycleEngine {
     const initialCwd = resolvedWs.cwd;
     const initialBaseline = initialCwd ? captureWorkspaceBaseline(initialCwd) : undefined;
     let registeredWorkerId: string | null = null;
-    const registerCard = (workerThreadId: string): void => {
-      const resolvedCwd = this.deps.getWorkspaceDir?.(botId, workerThreadId) ?? initialCwd ?? this.deps.getWorkspaceDir?.(botId, threadId);
-      let snapBaseline: WorkspaceBaseline | undefined;
-      if (resolvedCwd === initialCwd && initialBaseline) {
-        snapBaseline = initialBaseline;
-      } else if (resolvedCwd) {
-        snapBaseline = captureWorkspaceBaseline(resolvedCwd);
-      }
-      if (snapBaseline) {
-        this.preRunBaselines.set(workerThreadId, snapBaseline);
-      }
-      this.bumpVerifyGen(threadId);
-      const card: IsolatedTaskCardState = {
-        mainThreadId: threadId,
-        workerThreadId,
-        brief,
-        triggerText: text,
-        status: "running",
-        recentSteps: [],
-        verificationTier,
-        verificationRound: 0,
-        ...(acceptanceCriteria.length > 0 ? { acceptanceCriteria: [...acceptanceCriteria] } : {}),
-        ...(policy.modelOverride?.model ?? runtime?.model
-          ? { routeModel: policy.modelOverride?.model ?? runtime?.model }
-          : {}),
-        ...(policy.effortOverride ?? policy.variantOverride
-          ? { routeEffort: policy.effortOverride ?? policy.variantOverride }
-          : {}),
-        ...(policy.modelOverride?.tier ?? policy.autoRoute?.targetTier
-          ? { routeTier: policy.modelOverride?.tier ?? policy.autoRoute?.targetTier }
-          : {}),
-        updatedAt: now,
-      };
-      this.deps.store.patchThread(threadId, {
-        phase: "executing_isolated",
-        clarifyingRounds: 0,
-        isolatedTask: card,
-        lastDecision: decision,
-        lastTurnPolicy: policy,
-      });
-      this.deps.judge.emitDecisionInspector(threadId, decision);
-      this.emitState(threadId);
-      registeredWorkerId = workerThreadId;
+    const cardBase = {
+      botId,
+      threadId,
+      text,
+      brief,
+      verificationTier,
+      acceptanceCriteria,
+      policy,
+      decision,
+      runtime,
+      initialCwd,
+      initialBaseline,
+      now,
     };
     const spawned = await this.deps.spawnEphemeralWorker({
       botId,
@@ -628,39 +787,31 @@ export class SessionLifecycleEngine {
       brief,
       policy,
       onWorkerCreated: (workerThreadId) => {
-        registerCard(workerThreadId);
+        this.registerIsolatedCard({ ...cardBase, workerThreadId });
+        registeredWorkerId = workerThreadId;
       },
     });
-    if (spawned) {
-      if (registeredWorkerId === null && this.getVerifyGen(threadId) !== spawnStartGen) {
-        void this.deps.interruptWorker(botId, spawned.workerThreadId).catch(() => {});
-        this.deps.deleteWorkerTask(botId, spawned.workerThreadId);
-        return null;
-      }
-      if (registeredWorkerId !== spawned.workerThreadId) registerCard(spawned.workerThreadId);
-      this.deps.store.recordMetric("isolatedTotalCount", 1);
-      return {
-        kind: "handled_by_worker",
-        planReadOnly: false,
-        workerThreadId: spawned.workerThreadId,
-        ...(autoFreshDividerId ? { autoFreshDividerId } : {}),
-        decision,
-        policy,
-      };
+    if (!spawned) {
+      this.rollbackFailedSpawn(threadId, registeredWorkerId, prevPhase, prevClarifyingRounds);
+      return null;
     }
-    if (registeredWorkerId) {
-      this.preRunBaselines.delete(registeredWorkerId);
-      const cur = this.deps.store.getThread(threadId);
-      if (cur.isolatedTask?.workerThreadId === registeredWorkerId && cur.phase === "executing_isolated") {
-        this.deps.store.patchThread(threadId, {
-          phase: prevPhase,
-          clarifyingRounds: prevClarifyingRounds,
-          isolatedTask: null,
-        });
-        this.emitState(threadId);
-      }
+    if (registeredWorkerId === null && this.getVerifyGen(threadId) !== spawnStartGen) {
+      void this.deps.interruptWorker(botId, spawned.workerThreadId).catch(() => {});
+      this.deps.deleteWorkerTask(botId, spawned.workerThreadId);
+      return null;
     }
-    return null;
+    if (registeredWorkerId !== spawned.workerThreadId) {
+      this.registerIsolatedCard({ ...cardBase, workerThreadId: spawned.workerThreadId });
+    }
+    this.deps.store.recordMetric("isolatedTotalCount", 1);
+    return {
+      kind: "handled_by_worker",
+      planReadOnly: false,
+      workerThreadId: spawned.workerThreadId,
+      ...(autoFreshDividerId ? { autoFreshDividerId } : {}),
+      decision,
+      policy,
+    };
   }
 
   private emitIsolatedTelemetry(params: {
@@ -1024,696 +1175,772 @@ export class SessionLifecycleEngine {
     text: string;
     isAutomatedOrInternal?: boolean;
   }): Promise<BeforeTurnOutcome> {
-    let toggles = this.deps.store.getToggles();
     if (!this.deps.store.isBotEnabled(input.botId) || input.isAutomatedOrInternal) {
       return { kind: "proceed", planReadOnly: false };
     }
 
-    const thresholds = this.activeThresholds();
-    let { snap, justAbandoned } = this.reconcileBeforeTurnSnapshot(input.threadId);
-    const now = this.now();
-    const trimmed = input.text.trim();
-    const runtime = this.deps.getThreadRuntime?.(input.botId, input.threadId);
+    const toggles = this.deps.store.getToggles();
+    const { snap, justAbandoned } = this.reconcileBeforeTurnSnapshot(input.threadId);
+    const ctx: BeforeTurnContext = {
+      botId: input.botId,
+      threadId: input.threadId,
+      text: input.text,
+      trimmed: input.text.trim(),
+      now: this.now(),
+      thresholds: this.activeThresholds(),
+      runtime: this.deps.getThreadRuntime?.(input.botId, input.threadId),
+    };
 
-    const executingGuard = this.guardActiveExecutingIsolated(input.threadId, runtime);
+    const executingGuard = this.guardActiveExecutingIsolated(ctx.threadId, ctx.runtime);
     if (executingGuard) return executingGuard;
 
-    // Handle awaiting_acceptance first (sign-off, /verify re-audit, or 0ms rework).
-    if (snap.phase === "awaiting_acceptance" && snap.isolatedTask?.workerThreadId) {
-      const card = snap.isolatedTask;
-      const workerId = card.workerThreadId;
+    const acceptedEarly = await this.handlePreJudgeAwaitingAcceptance(ctx, snap, toggles);
+    if (acceptedEarly) return acceptedEarly;
 
-      if (ACCEPT_SIGNOFF_RE.test(trimmed)) {
-        const closed = this.acceptIsolated(input.botId, input.threadId);
-        const policy = selectTurnExecutionPolicy({
-          policy: this.deps.judge.getActivePolicy(),
-          phase: "direct",
-          planReadOnly: false,
-          scope: "intra_thread",
-          difficulty: "trivial",
-          difficultyP: 1,
-          runtime,
-          autoRouteEnabled: toggles.autoRoute,
-        });
-        return { kind: "proceed", planReadOnly: false, decision: closed.lastDecision, policy };
-      }
+    const retained = await this.handlePreJudgeRetainedWorker(ctx, snap);
+    if (retained.outcome) return retained.outcome;
 
-      if (SLASH_VERIFY_RE.test(trimmed)) {
-        const updated = await this.reverifyIsolated(input.botId, input.threadId);
-        return {
-          kind: "handled_by_worker",
-          planReadOnly: false,
-          workerThreadId: workerId,
-          decision: updated.lastDecision,
-          policy: snap.lastTurnPolicy,
-        };
-      }
+    return this.judgeAndRouteBeforeTurn(ctx, retained.snap, toggles, justAbandoned);
+  }
+
+  private async handlePreJudgeAwaitingAcceptance(
+    ctx: BeforeTurnContext,
+    snap: ThreadLifecycleSnapshot,
+    toggles: SessionLifecycleToggles,
+  ): Promise<BeforeTurnOutcome | null> {
+    if (snap.phase !== "awaiting_acceptance" || !snap.isolatedTask?.workerThreadId) return null;
+    const workerId = snap.isolatedTask.workerThreadId;
+
+    if (ACCEPT_SIGNOFF_RE.test(ctx.trimmed)) {
+      const closed = this.acceptIsolated(ctx.botId, ctx.threadId);
+      const policy = selectTurnExecutionPolicy({
+        policy: this.deps.judge.getActivePolicy(),
+        phase: "direct",
+        planReadOnly: false,
+        scope: "intra_thread",
+        difficulty: "trivial",
+        difficultyP: 1,
+        runtime: ctx.runtime,
+        autoRouteEnabled: toggles.autoRoute,
+      });
+      return { kind: "proceed", planReadOnly: false, decision: closed.lastDecision, policy };
     }
 
-    // 1A: If an ephemeral worker is retained in awaiting_fix (or stuck verifying), route reply cleanly.
-    if (
-      (snap.phase === "awaiting_fix" || snap.phase === "verifying") &&
-      snap.isolatedTask?.workerThreadId &&
-      (SLASH_VERIFY_RE.test(trimmed) || !NO_EDIT_OR_EXPLAIN_RE.test(trimmed))
-    ) {
-      const prevCard = snap.isolatedTask;
-      const workerId = prevCard.workerThreadId;
+    if (SLASH_VERIFY_RE.test(ctx.trimmed)) {
+      const updated = await this.reverifyIsolated(ctx.botId, ctx.threadId);
+      return {
+        kind: "handled_by_worker",
+        planReadOnly: false,
+        workerThreadId: workerId,
+        decision: updated.lastDecision,
+        policy: snap.lastTurnPolicy,
+      };
+    }
 
-      if (SLASH_VERIFY_RE.test(trimmed)) {
-        const updated = await this.reverifyIsolated(input.botId, input.threadId);
-        return {
+    return null;
+  }
+
+  private async handlePreJudgeRetainedWorker(
+    ctx: BeforeTurnContext,
+    snap: ThreadLifecycleSnapshot,
+  ): Promise<{ outcome: BeforeTurnOutcome | null; snap: ThreadLifecycleSnapshot }> {
+    const inRetainedPhase = snap.phase === "awaiting_fix" || snap.phase === "verifying";
+    if (!inRetainedPhase || !snap.isolatedTask?.workerThreadId) {
+      return { outcome: null, snap };
+    }
+    const isVerify = SLASH_VERIFY_RE.test(ctx.trimmed);
+    if (!isVerify && NO_EDIT_OR_EXPLAIN_RE.test(ctx.trimmed)) {
+      return { outcome: null, snap };
+    }
+
+    const prevCard = snap.isolatedTask;
+    if (isVerify) {
+      const updated = await this.reverifyIsolated(ctx.botId, ctx.threadId);
+      return {
+        outcome: {
           kind: "handled_by_worker",
           planReadOnly: false,
-          workerThreadId: workerId,
+          workerThreadId: prevCard.workerThreadId,
           decision: updated.lastDecision,
           policy: snap.lastTurnPolicy,
-        };
-      }
+        },
+        snap,
+      };
+    }
 
-      this.bumpVerifyGen(input.threadId);
-      const decision: SessionLifecycleDecision = {
-        at: now,
-        layer: "layer0",
-        provider: "state_machine",
-        latencyMs: 0,
-        intentClarity: "clear_actionable",
-        clarityP: 1,
-        topicShiftP: 0,
-        action: "resume_isolated",
-      };
-      const updatedCard: IsolatedTaskCardState = {
-        ...prevCard,
-        status: "running",
-        blockerSummary: undefined,
-        verificationRound: 0,
-        updatedAt: now,
-      };
-      this.deps.store.patchThread(input.threadId, {
-        phase: "executing_isolated",
-        isolatedTask: updatedCard,
-        lastDecision: decision,
-      });
-      this.deps.judge.emitDecisionInspector(input.threadId, decision);
-      this.emitState(input.threadId);
-      const resumed = await this.deps.sendToWorker({
-        botId: input.botId,
-        workerThreadId: workerId,
-        text: input.text,
-        policy: snap.lastTurnPolicy,
-      });
-      if (resumed) {
-        this.deps.store.recordMetric("isolatedResumedCount", 1);
-        return {
+    return this.resumeRetainedWorker(ctx, snap, prevCard);
+  }
+
+  private async resumeRetainedWorker(
+    ctx: BeforeTurnContext,
+    snap: ThreadLifecycleSnapshot,
+    prevCard: IsolatedTaskCardState,
+  ): Promise<{ outcome: BeforeTurnOutcome | null; snap: ThreadLifecycleSnapshot }> {
+    const workerId = prevCard.workerThreadId;
+    this.bumpVerifyGen(ctx.threadId);
+    const decision: SessionLifecycleDecision = {
+      at: ctx.now,
+      layer: "layer0",
+      provider: "state_machine",
+      latencyMs: 0,
+      intentClarity: "clear_actionable",
+      clarityP: 1,
+      topicShiftP: 0,
+      action: "resume_isolated",
+    };
+    const updatedCard: IsolatedTaskCardState = {
+      ...prevCard,
+      status: "running",
+      blockerSummary: undefined,
+      verificationRound: 0,
+      updatedAt: ctx.now,
+    };
+    this.deps.store.patchThread(ctx.threadId, {
+      phase: "executing_isolated",
+      isolatedTask: updatedCard,
+      lastDecision: decision,
+    });
+    this.deps.judge.emitDecisionInspector(ctx.threadId, decision);
+    this.emitState(ctx.threadId);
+    const resumed = await this.deps.sendToWorker({
+      botId: ctx.botId,
+      workerThreadId: workerId,
+      text: ctx.text,
+      policy: snap.lastTurnPolicy,
+    });
+    if (resumed) {
+      this.deps.store.recordMetric("isolatedResumedCount", 1);
+      return {
+        outcome: {
           kind: "handled_by_worker",
           planReadOnly: false,
           workerThreadId: workerId,
           decision,
           policy: snap.lastTurnPolicy,
-        };
-      }
-      // Worker vanished externally; recover cleanly back to direct mode before judging the turn.
-      snap = this.deps.store.patchThread(input.threadId, { phase: "direct", isolatedTask: null });
-      this.emitState(input.threadId);
+        },
+        snap,
+      };
     }
+    // Worker vanished externally; recover cleanly back to direct mode before judging the turn.
+    const nextSnap = this.deps.store.patchThread(ctx.threadId, { phase: "direct", isolatedTask: null });
+    this.emitState(ctx.threadId);
+    return { outcome: null, snap: nextSnap };
+  }
 
-    const rawExchanges = this.deps.getRecentExchanges(input.threadId);
-    const recentExchanges = stripAbandonedExchanges(rawExchanges, snap.abandonedTriggerTexts, justAbandoned);
-    const usage = this.deps.getContextUsagePct(input.botId, input.threadId);
-    const { hasWorkspaceDiff, workspaceState, hasExistingProject } = this.resolveWorkspaceState(input.botId, input.threadId);
+  private async judgeAndRouteBeforeTurn(
+    ctx: BeforeTurnContext,
+    preJudgeSnap: ThreadLifecycleSnapshot,
+    initialToggles: SessionLifecycleToggles,
+    justAbandoned: boolean,
+  ): Promise<BeforeTurnOutcome> {
+    const rawExchanges = this.deps.getRecentExchanges(ctx.threadId);
+    const recentExchanges = stripAbandonedExchanges(rawExchanges, preJudgeSnap.abandonedTriggerTexts, justAbandoned);
+    const usage = this.deps.getContextUsagePct(ctx.botId, ctx.threadId);
+    const { hasWorkspaceDiff, workspaceState, hasExistingProject } = this.resolveWorkspaceState(ctx.botId, ctx.threadId);
     const clarifyingProtocol = buildClarifyingProtocol(workspaceState);
+    const runtimePayload = buildPreTurnRuntimeInput(ctx.runtime, initialToggles.autoRoute);
     const judged = await this.deps.judge.decidePreTurn({
-      botId: input.botId,
-      threadId: input.threadId,
-      message: input.text,
-      phase: snap.phase,
-      clarifyingRounds: snap.clarifyingRounds,
-      turnsSinceFreshOrCompact: snap.turnsSinceFreshOrCompact,
+      botId: ctx.botId,
+      threadId: ctx.threadId,
+      message: ctx.text,
+      phase: preJudgeSnap.phase,
+      clarifyingRounds: preJudgeSnap.clarifyingRounds,
+      turnsSinceFreshOrCompact: preJudgeSnap.turnsSinceFreshOrCompact,
       contextUsagePct: usage.pct,
       hasWorkspaceDiff,
       ...(hasExistingProject !== undefined ? { hasExistingProject } : {}),
-      hasIsolatedExecutionActive: snap.phase === "executing_isolated",
+      hasIsolatedExecutionActive: preJudgeSnap.phase === "executing_isolated",
       recentExchanges: justAbandoned ? [] : recentExchanges,
-      ...(runtime
-        ? {
-            runtime: {
-              driverKind: runtime.driverKind,
-              model: runtime.model,
-              ...(runtime.effort ? { effort: runtime.effort } : {}),
-              ...(runtime.variant ? { variant: runtime.variant } : {}),
-              pinnedEffort: runtime.pinnedEffort ?? Boolean(runtime.effort || runtime.variant),
-              pinnedModel: runtime.pinnedModel ?? runtime.threadPinnedModel ?? false,
-              ...(runtime.contextTokens !== undefined ? { contextTokens: runtime.contextTokens } : {}),
-              ...(runtime.windowTokens !== undefined ? { windowTokens: runtime.windowTokens } : {}),
-              autoRoute: toggles.autoRoute,
-            },
-          }
-        : {}),
+      ...(runtimePayload ? { runtime: runtimePayload } : {}),
     });
 
-    if (!this.deps.store.isBotEnabled(input.botId)) {
+    if (!this.deps.store.isBotEnabled(ctx.botId)) {
       return { kind: "proceed", planReadOnly: false };
     }
-    toggles = this.deps.store.getToggles();
-    const postJudgeGuard = this.guardActiveExecutingIsolated(input.threadId, runtime);
+    const postJudgeGuard = this.guardActiveExecutingIsolated(ctx.threadId, ctx.runtime);
     if (postJudgeGuard) return postJudgeGuard;
-    snap = this.deps.store.getThread(input.threadId);
 
-    const isShortAnaphora = trimmed.length < 18 && SHORT_FOLLOWUP_RE.test(trimmed);
+    const judgedCtx: JudgedBeforeTurnContext = {
+      ...ctx,
+      snap: this.deps.store.getThread(ctx.threadId),
+      toggles: this.deps.store.getToggles(),
+      judged,
+      recentExchanges,
+      usage,
+      hasWorkspaceDiff,
+      hasExistingProject,
+      clarifyingProtocol,
+      isShortAnaphora: ctx.trimmed.length < 18 && SHORT_FOLLOWUP_RE.test(ctx.trimmed),
+    };
+    return this.routeJudgedBeforeTurn(judgedCtx);
+  }
 
-    if ((snap.phase === "awaiting_fix" || snap.phase === "verifying") && NO_EDIT_OR_EXPLAIN_RE.test(trimmed)) {
+  private async routeJudgedBeforeTurn(ctx: JudgedBeforeTurnContext): Promise<BeforeTurnOutcome> {
+    if ((ctx.snap.phase === "awaiting_fix" || ctx.snap.phase === "verifying") && NO_EDIT_OR_EXPLAIN_RE.test(ctx.trimmed)) {
       return this.proceedReadOnlyGuard({
-        threadId: input.threadId,
-        phase: snap.phase,
-        judged,
-        runtime,
-        autoRouteEnabled: toggles.autoRoute,
-        hasExistingProject,
-        now,
+        threadId: ctx.threadId,
+        phase: ctx.snap.phase,
+        judged: ctx.judged,
+        runtime: ctx.runtime,
+        autoRouteEnabled: ctx.toggles.autoRoute,
+        hasExistingProject: ctx.hasExistingProject,
+        now: ctx.now,
       });
     }
 
-    // If awaiting_acceptance receives read-only/no-edit planning, rework feedback, or an unrelated topic shift:
-    if (snap.phase === "awaiting_acceptance" && snap.isolatedTask?.workerThreadId) {
-      const card = snap.isolatedTask;
-      const workerId = card.workerThreadId;
-      if (NO_EDIT_OR_EXPLAIN_RE.test(trimmed)) {
-        if (toggles.clarify && (judged.intentClarity === "ambiguous_needs_plan" || PLAN_INTENT_RE.test(trimmed))) {
-          snap = this.acceptIsolated(input.botId, input.threadId);
-          return this.enterClarifyingPhase({
-            threadId: input.threadId,
-            text: input.text,
-            savedAtTurn: snap.turnsSinceFreshOrCompact,
-            volatileInstruction: clarifyingProtocol,
-            judged,
-            runtime,
-            autoRouteEnabled: toggles.autoRoute,
-            hasExistingProject,
-            now,
-          });
-        }
-        return this.proceedReadOnlyGuard({
-          threadId: input.threadId,
-          phase: snap.phase,
-          judged,
-          runtime,
-          autoRouteEnabled: toggles.autoRoute,
-          hasExistingProject,
-          now,
-        });
-      }
-      if (!isShortAnaphora && judged.topicShiftP >= thresholds.topicShiftMinConfidence) {
-        // User clearly moved on to another task -> accept & close out the awaiting session quietly, then continue to auto_fresh.
-        snap = this.acceptIsolated(input.botId, input.threadId);
-      } else {
-        // User supplied acceptance revision feedback -> 0ms rework on the retained worker.
-        this.bumpVerifyGen(input.threadId);
-        const reworkDecision = this.makeDecision({
-          now,
-          judged,
-          action: "verify_rework",
-          policy: snap.lastTurnPolicy,
-          verificationTier: card.verificationTier ?? "full_signoff",
-        });
-        const runningCard: IsolatedTaskCardState = {
-          ...card,
-          status: "running",
-          blockerSummary: undefined,
-          verificationRound: 0,
-          updatedAt: now,
-        };
-        this.deps.store.patchThread(input.threadId, {
-          phase: "executing_isolated",
-          isolatedTask: runningCard,
-          lastDecision: reworkDecision,
-        });
-        this.deps.store.recordMetric("isolatedResumedCount", 1);
-        this.deps.store.recordMetric("verifyUserReworkCount", 1);
-        this.deps.judge.emitDecisionInspector(input.threadId, reworkDecision);
-        this.emitState(input.threadId);
-        this.emitIsolatedTelemetry({
-          botId: input.botId,
-          mainThreadId: input.threadId,
-          snap,
-          outcome: "rejected_rework",
-          phase: "awaiting_acceptance",
-          action: "verify_rework",
-          now,
-        });
+    const postAccept = await this.handlePostJudgeAwaitingAcceptance(ctx);
+    if (postAccept.outcome) return postAccept.outcome;
+    const activeCtx = postAccept.snap === ctx.snap ? ctx : { ...ctx, snap: postAccept.snap };
 
-        const reworkText = [
-          "[User Acceptance Feedback — Revise Deliverable]",
-          "Address the user's feedback directly in the existing workspace files, verify syntax and behavior, and return an updated summary.",
-          "",
-          input.text,
-        ].join("\n");
-        const resumed = await this.deps.sendToWorker({
-          botId: input.botId,
-          workerThreadId: workerId,
-          text: reworkText,
-          policy: snap.lastTurnPolicy,
-        });
-        if (resumed) {
-          return {
-            kind: "handled_by_worker",
-            planReadOnly: false,
-            workerThreadId: workerId,
-            decision: reworkDecision,
-            policy: snap.lastTurnPolicy,
-          };
-        }
-        snap = this.deps.store.patchThread(input.threadId, { phase: "direct", isolatedTask: null });
-        this.emitState(input.threadId);
-      }
+    const verifyOutcome = await this.handleDirectSlashVerify(activeCtx);
+    if (verifyOutcome) return verifyOutcome;
+
+    const isPlanConfirmed = isClarifyingPlanConfirmed(
+      activeCtx.snap,
+      activeCtx.text,
+      activeCtx.judged,
+      activeCtx.thresholds,
+    );
+
+    const autoFreshOutcome = await this.maybeHandleAutoFresh(activeCtx, isPlanConfirmed);
+    if (autoFreshOutcome) return autoFreshOutcome;
+
+    if (activeCtx.snap.phase === "clarifying") {
+      return this.handleClarifyingPhase(activeCtx, isPlanConfirmed);
     }
 
-    // Explicit `/verify` in direct mode: run L1 deterministic checks on cwd & perform read-only audit in main thread.
-    if (snap.phase === "direct" && SLASH_VERIFY_RE.test(trimmed)) {
-      const cwd = this.deps.getWorkspaceDir?.(input.botId, input.threadId);
-      const userReqs = snap.planAnchor?.userRequirements?.length
-        ? snap.planAnchor.userRequirements
-        : recentExchanges
+    return this.handleDirectOrFallbackTurn(activeCtx);
+  }
+
+  private async handlePostJudgeAwaitingAcceptance(
+    ctx: JudgedBeforeTurnContext,
+  ): Promise<{ outcome: BeforeTurnOutcome | null; snap: ThreadLifecycleSnapshot }> {
+    if (ctx.snap.phase !== "awaiting_acceptance" || !ctx.snap.isolatedTask?.workerThreadId) {
+      return { outcome: null, snap: ctx.snap };
+    }
+    if (NO_EDIT_OR_EXPLAIN_RE.test(ctx.trimmed)) {
+      return { outcome: this.handleAwaitingAcceptanceReadOnly(ctx), snap: ctx.snap };
+    }
+    if (!ctx.isShortAnaphora && ctx.judged.topicShiftP >= ctx.thresholds.topicShiftMinConfidence) {
+      // User clearly moved on to another task -> accept & close out the awaiting session quietly, then continue to auto_fresh.
+      return { outcome: null, snap: this.acceptIsolated(ctx.botId, ctx.threadId) };
+    }
+    return this.sendAcceptanceReworkToWorker(ctx, ctx.snap.isolatedTask);
+  }
+
+  private handleAwaitingAcceptanceReadOnly(ctx: JudgedBeforeTurnContext): BeforeTurnOutcome {
+    const needsClarify =
+      ctx.toggles.clarify &&
+      (ctx.judged.intentClarity === "ambiguous_needs_plan" || PLAN_INTENT_RE.test(ctx.trimmed));
+    if (needsClarify) {
+      const acceptedSnap = this.acceptIsolated(ctx.botId, ctx.threadId);
+      return this.enterClarifyingPhase({
+        threadId: ctx.threadId,
+        text: ctx.text,
+        savedAtTurn: acceptedSnap.turnsSinceFreshOrCompact,
+        volatileInstruction: ctx.clarifyingProtocol,
+        judged: ctx.judged,
+        runtime: ctx.runtime,
+        autoRouteEnabled: ctx.toggles.autoRoute,
+        hasExistingProject: ctx.hasExistingProject,
+        now: ctx.now,
+      });
+    }
+    return this.proceedReadOnlyGuard({
+      threadId: ctx.threadId,
+      phase: ctx.snap.phase,
+      judged: ctx.judged,
+      runtime: ctx.runtime,
+      autoRouteEnabled: ctx.toggles.autoRoute,
+      hasExistingProject: ctx.hasExistingProject,
+      now: ctx.now,
+    });
+  }
+
+  private async sendAcceptanceReworkToWorker(
+    ctx: JudgedBeforeTurnContext,
+    card: IsolatedTaskCardState,
+  ): Promise<{ outcome: BeforeTurnOutcome | null; snap: ThreadLifecycleSnapshot }> {
+    const workerId = card.workerThreadId;
+    this.bumpVerifyGen(ctx.threadId);
+    const reworkDecision = this.makeDecision({
+      now: ctx.now,
+      judged: ctx.judged,
+      action: "verify_rework",
+      policy: ctx.snap.lastTurnPolicy,
+      verificationTier: card.verificationTier ?? "full_signoff",
+    });
+    const runningCard: IsolatedTaskCardState = {
+      ...card,
+      status: "running",
+      blockerSummary: undefined,
+      verificationRound: 0,
+      updatedAt: ctx.now,
+    };
+    this.deps.store.patchThread(ctx.threadId, {
+      phase: "executing_isolated",
+      isolatedTask: runningCard,
+      lastDecision: reworkDecision,
+    });
+    this.deps.store.recordMetric("isolatedResumedCount", 1);
+    this.deps.store.recordMetric("verifyUserReworkCount", 1);
+    this.deps.judge.emitDecisionInspector(ctx.threadId, reworkDecision);
+    this.emitState(ctx.threadId);
+    this.emitIsolatedTelemetry({
+      botId: ctx.botId,
+      mainThreadId: ctx.threadId,
+      snap: ctx.snap,
+      outcome: "rejected_rework",
+      phase: "awaiting_acceptance",
+      action: "verify_rework",
+      now: ctx.now,
+    });
+
+    const reworkText = [
+      "[User Acceptance Feedback — Revise Deliverable]",
+      "Address the user's feedback directly in the existing workspace files, verify syntax and behavior, and return an updated summary.",
+      "",
+      ctx.text,
+    ].join("\n");
+    const resumed = await this.deps.sendToWorker({
+      botId: ctx.botId,
+      workerThreadId: workerId,
+      text: reworkText,
+      policy: ctx.snap.lastTurnPolicy,
+    });
+    if (resumed) {
+      return {
+        outcome: {
+          kind: "handled_by_worker",
+          planReadOnly: false,
+          workerThreadId: workerId,
+          decision: reworkDecision,
+          policy: ctx.snap.lastTurnPolicy,
+        },
+        snap: ctx.snap,
+      };
+    }
+    const nextSnap = this.deps.store.patchThread(ctx.threadId, { phase: "direct", isolatedTask: null });
+    this.emitState(ctx.threadId);
+    return { outcome: null, snap: nextSnap };
+  }
+
+  private async handleDirectSlashVerify(ctx: JudgedBeforeTurnContext): Promise<BeforeTurnOutcome | null> {
+    if (ctx.snap.phase !== "direct" || !SLASH_VERIFY_RE.test(ctx.trimmed)) return null;
+    const cwd = this.deps.getWorkspaceDir?.(ctx.botId, ctx.threadId);
+    const anchorReqs = ctx.snap.planAnchor?.userRequirements;
+    const userReqs =
+      anchorReqs && anchorReqs.length > 0
+        ? anchorReqs
+        : ctx.recentExchanges
             .filter((e) => e.role === "user")
             .slice(-4)
             .map((e) => e.text);
-      const criteria = snap.planAnchor?.acceptanceCriteria ?? extractAcceptanceCriteria(snap.planAnchor?.planText ?? "", userReqs);
-      const l1 = await runL1DeterministicChecks({
-        cwd,
-        replyText: `${input.text}\n${recentExchanges
-          .slice(-2)
-          .map((e) => e.text)
-          .join("\n")}`,
-        tier: "full_signoff",
-        acceptanceCriteria: criteria,
-        userRequirements: userReqs,
-        requireDiff: false,
-      });
-      const verifyInstruction = [
-        "Read-only verification mode (/verify) is active for this turn. Do NOT modify workspace files.",
-        "Review the workspace deliverables against recent requirements and report a concise verification verdict, checks passed, and any concrete gaps.",
-        `L1 deterministic check snapshot: ${JSON.stringify(l1.checks)}`,
-      ].join(" ");
-      const policy = this.buildPolicy({
-        phase: "direct",
-        planReadOnly: true,
-        volatileInstruction: verifyInstruction,
-        scope: "intra_thread",
-        judged,
-        runtime,
-        autoRouteEnabled: toggles.autoRoute,
-        hasExistingProject,
-      });
-      const decision = this.makeDecision({
-        now,
-        judged,
-        action: "manual_verify",
-        policy,
-        verificationTier: "full_signoff",
-      });
-      this.deps.store.patchThread(input.threadId, { lastDecision: decision, lastTurnPolicy: policy });
-      this.deps.judge.emitDecisionInspector(input.threadId, decision);
-      return {
-        kind: "proceed",
-        planReadOnly: true,
-        volatileInstruction: verifyInstruction,
-        decision,
-        policy,
-      };
-    }
-
-    const hasExplicitExecuteCommand =
-      snap.phase === "clarifying" &&
-      !NO_EDIT_OR_EXPLAIN_RE.test(input.text) &&
-      judged.clarifyAction !== "exit_to_direct" &&
-      judged.topicShiftP < thresholds.topicShiftMinConfidence &&
-      EXPLICIT_EXECUTE_COMMAND_RE.test(input.text);
-
-    const isPlanConfirmed =
-      hasExplicitExecuteCommand ||
-      (snap.phase === "clarifying" && snap.clarifyingRounds <= 1
-        ? judged.planConfirmedP >= 0.8 ||
-          (judged.clarifyAction === "confirm_and_execute" &&
-            judged.planConfirmedP >= 0.65 &&
-            judged.needsIsolatedExecP >= ISOLATED_EXEC_MIN_CONFIDENCE)
-        : judged.planConfirmedP >= thresholds.planConfirmMinConfidence ||
-          (judged.clarifyAction === "confirm_and_execute" && judged.planConfirmedP >= 0.55));
-
-    // Stage 4 (2A): High-confidence topic shift triggers in-window Start fresh when idle or when abandoning an unconfirmed clarifying session.
-    const inAbandonableClarify = snap.phase === "clarifying" && !isPlanConfirmed;
-    const isConfirmingAnchoredPlan =
-      snap.phase === "direct" &&
-      Boolean(snap.planAnchor?.planText.trim()) &&
-      snap.turnsSinceFreshOrCompact - (snap.planAnchor?.savedAtTurn ?? 0) <= 3 &&
-      PLAN_REFERENCE_RE.test(input.text);
-    if (
-      toggles.autoFresh &&
-      (snap.phase === "direct" || inAbandonableClarify) &&
-      snap.turnsSinceFreshOrCompact >= 1 &&
-      recentExchanges.length >= 2 &&
-      !isShortAnaphora &&
-      !isConfirmingAnchoredPlan &&
-      judged.topicShiftP >= thresholds.topicShiftMinConfidence
-    ) {
-      const priorSummary = buildPriorContextSummary(recentExchanges);
-      const divider = this.deps.startFresh(input.botId, input.threadId);
-      if (divider) {
-        const banner: AutoFreshBannerMeta = {
-          threadId: input.threadId,
-          dividerMessageId: divider.id,
-          originalUserText: input.text,
-          priorSummary,
-          createdAt: now,
-        };
-        const preservedAnchor = snap.planAnchor?.planText.trim() ? { ...snap.planAnchor, savedAtTurn: 0 } : null;
-        const freshJudge =
-          snap.phase === "clarifying" &&
-          judged.intentClarity === "ambiguous_needs_plan" &&
-          judged.clarityP >= thresholds.clarifyMinConfidence
-            ? await this.deps.judge.decidePreTurn({
-                botId: input.botId,
-                threadId: input.threadId,
-                message: input.text,
-                phase: "direct",
-                clarifyingRounds: 0,
-                turnsSinceFreshOrCompact: 0,
-                contextUsagePct: 0,
-                hasWorkspaceDiff,
-                ...(hasExistingProject !== undefined ? { hasExistingProject } : {}),
-                hasIsolatedExecutionActive: false,
-                recentExchanges: [],
-              })
-            : judged;
-
-        const postFreshGuard = this.guardActiveExecutingIsolated(input.threadId, runtime);
-        if (postFreshGuard) return postFreshGuard;
-
-        const willEnterClarifying =
-          toggles.clarify &&
-          freshJudge.intentClarity === "ambiguous_needs_plan" &&
-          freshJudge.clarityP >= thresholds.clarifyMinConfidence;
-
-        const freshPolicy = this.buildPolicy({
-          phase: willEnterClarifying ? "clarifying" : "direct",
-          planReadOnly: willEnterClarifying,
-          ...(willEnterClarifying ? { volatileInstruction: clarifyingProtocol } : {}),
-          scope: "fresh_turn",
-          judged: freshJudge,
-          runtime,
-          autoRouteEnabled: toggles.autoRoute,
-          hasExistingProject,
-        });
-        const decision = this.makeDecision({ now, judged, action: "auto_fresh", policy: freshPolicy });
-
-        this.deps.store.patchThread(input.threadId, {
-          phase: "direct",
-          clarifyingRounds: 0,
-          turnsSinceFreshOrCompact: 0,
-          autoFresh: banner,
-          lastDecision: decision,
-          lastTurnPolicy: freshPolicy,
-          planAnchor: preservedAnchor,
-          abandonedTriggerTexts: [],
-        });
-        this.deps.store.recordMetric("autoFreshTotalCount", 1);
-        this.deps.judge.emitDecisionInspector(input.threadId, decision);
-        this.emitState(input.threadId);
-
-        if (willEnterClarifying) {
-          this.deps.store.patchThread(input.threadId, {
-            phase: "clarifying",
-            clarifyingRounds: 1,
-            planAnchor: {
-              userRequirements: [cleanExchangeText(input.text, 280)],
-              planText: "",
-              savedAtTurn: 0,
-              updatedAt: now,
-            },
-          });
-          this.deps.store.recordMetric("clarifyTotalCount", 1);
-          this.emitState(input.threadId);
-          return {
-            kind: "proceed",
-            planReadOnly: true,
-            volatileInstruction: clarifyingProtocol,
-            autoFreshDividerId: divider.id,
-            decision,
-            policy: freshPolicy,
-          };
-        }
-        const { verificationTier: freshTier } = this.resolveTierContext({
-          verifyEnabled: toggles.verify,
-          text: input.text,
-          recentExchanges: [],
-          planAnchor: null,
-          judged: freshJudge,
-        });
-        const allowFreshIsolated =
-          freshTier === "full_signoff" ||
-          freshJudge.forceVerify === true ||
-          freshJudge.taskDifficulty === "deep_reasoning";
-        if (
-          toggles.isolatedExec &&
-          freshJudge.intentClarity === "clear_actionable" &&
-          freshJudge.needsIsolatedExecP >= ISOLATED_EXEC_MIN_CONFIDENCE &&
-          allowFreshIsolated &&
-          !NO_EDIT_OR_EXPLAIN_RE.test(input.text)
-        ) {
-          const spawnedOutcome = await this.trySpawnIsolated({
-            botId: input.botId,
-            threadId: input.threadId,
-            text: input.text,
-            recentExchanges: [],
-            planAnchor: null,
-            judged: freshJudge,
-            runtime,
-            autoRouteEnabled: toggles.autoRoute,
-            now,
-            prevPhase: "direct",
-            prevClarifyingRounds: 0,
-            autoFreshDividerId: divider.id,
-            hasExistingProject,
-          });
-          if (spawnedOutcome) {
-            this.deps.store.patchThread(input.threadId, { planAnchor: null });
-            this.emitState(input.threadId);
-            return spawnedOutcome;
-          }
-        }
-        return {
-          kind: "proceed",
-          planReadOnly: false,
-          autoFreshDividerId: divider.id,
-          decision,
-          policy: freshPolicy,
-        };
-      }
-    }
-
-    // Stage 2 (1B + 2 + 1A): In clarifying phase, check if user confirmed the plan.
-    if (snap.phase === "clarifying") {
-      if (isPlanConfirmed) {
-        const meets1BGate =
-          snap.clarifyingRounds >= thresholds.isolatedMinClarifyingRounds ||
-          snap.turnsSinceFreshOrCompact >= thresholds.isolatedMinTurns ||
-          (usage.pct !== null && usage.pct >= thresholds.isolatedMinContextPct);
-
-        if (toggles.isolatedExec && (judged.needsIsolatedExecP >= ISOLATED_EXEC_MIN_CONFIDENCE || meets1BGate)) {
-          const spawnedOutcome = await this.trySpawnIsolated({
-            botId: input.botId,
-            threadId: input.threadId,
-            text: input.text,
-            recentExchanges,
-            planAnchor: this.resolvePlanAnchorForSpawn(snap, "clarifying", judged.topicShiftP, input.text),
-            judged,
-            runtime,
-            autoRouteEnabled: toggles.autoRoute,
-            now,
-            prevPhase: "clarifying",
-            prevClarifyingRounds: snap.clarifyingRounds,
-            hasExistingProject,
-          });
-          if (spawnedOutcome) return spawnedOutcome;
-        }
-
-        const policy = this.buildPolicy({
-          phase: "direct",
-          planReadOnly: false,
-          scope: "intra_thread",
-          judged,
-          runtime,
-          autoRouteEnabled: toggles.autoRoute,
-          hasExistingProject,
-        });
-        const decision = this.makeDecision({ now, judged, action: "exit_clarifying_direct", policy });
-        this.deps.store.patchThread(input.threadId, {
-          phase: "direct",
-          clarifyingRounds: 0,
-          lastDecision: decision,
-          lastTurnPolicy: policy,
-        });
-        this.deps.judge.emitDecisionInspector(input.threadId, decision);
-        this.emitState(input.threadId);
-        return { kind: "proceed", planReadOnly: false, decision, policy };
-      }
-
-      const shouldExitClarifying =
-        judged.clarifyAction === "exit_to_direct" ||
-        (judged.clarifyAction !== undefined &&
-          typeof judged.clarifyExitP === "number" &&
-          judged.clarifyExitP >= 0.25 &&
-          (judged.clarifyContinueP ?? 0) < 0.5) ||
-        (judged.clarifyAction === undefined &&
-          (judged.topicShiftP >= 0.65 ||
-            (judged.intentClarity !== "ambiguous_needs_plan" && judged.clarityP >= 0.75 && judged.topicShiftP >= 0.4)));
-      if (shouldExitClarifying) {
-        const policy = this.buildPolicy({
-          phase: "direct",
-          planReadOnly: false,
-          scope: "intra_thread",
-          judged,
-          runtime,
-          autoRouteEnabled: toggles.autoRoute,
-          hasExistingProject,
-        });
-        const decision = this.makeDecision({ now, judged, action: "exit_clarifying_direct", policy });
-        this.deps.store.patchThread(input.threadId, {
-          phase: "direct",
-          clarifyingRounds: 0,
-          lastDecision: decision,
-          lastTurnPolicy: policy,
-        });
-        this.deps.judge.emitDecisionInspector(input.threadId, decision);
-        this.emitState(input.threadId);
-        return { kind: "proceed", planReadOnly: false, decision, policy };
-      }
-
-      // Continue clarifying in read-only plan mode.
-      const policy = this.buildPolicy({
-        phase: "clarifying",
-        planReadOnly: true,
-        volatileInstruction: clarifyingProtocol,
-        scope: "intra_thread",
-        judged,
-        runtime,
-        autoRouteEnabled: toggles.autoRoute,
-        hasExistingProject,
-      });
-      const decision = this.makeDecision({ now, judged, action: "stay_clarifying", policy });
-      const cleanedReq = cleanExchangeText(input.text, 280);
-      const prevReqs = snap.planAnchor?.userRequirements ?? [];
-      const nextReqs =
-        cleanedReq && prevReqs[prevReqs.length - 1] !== cleanedReq ? [...prevReqs, cleanedReq].slice(-6) : prevReqs;
-      this.deps.store.patchThread(input.threadId, {
-        phase: "clarifying",
-        clarifyingRounds: snap.clarifyingRounds + 1,
-        planAnchor: {
-          userRequirements: nextReqs,
-          planText: snap.planAnchor?.planText ?? "",
-          ...(snap.planAnchor?.acceptanceCriteria ? { acceptanceCriteria: snap.planAnchor.acceptanceCriteria } : {}),
-          savedAtTurn: snap.turnsSinceFreshOrCompact,
-          updatedAt: now,
-        },
-        lastDecision: decision,
-        lastTurnPolicy: policy,
-      });
-      this.deps.judge.emitDecisionInspector(input.threadId, decision);
-      this.emitState(input.threadId);
-      return {
-        kind: "proceed",
-        planReadOnly: true,
-        volatileInstruction: clarifyingProtocol,
-        decision,
-        policy,
-      };
-    }
-
-    // Stage 1: Enter read-only clarifying mode only on broad/underspecified goals from direct mode.
-    if (
-      snap.phase === "direct" &&
-      toggles.clarify &&
-      judged.intentClarity === "ambiguous_needs_plan" &&
-      judged.clarityP >= thresholds.clarifyMinConfidence
-    ) {
-      return this.enterClarifyingPhase({
-        threadId: input.threadId,
-        text: input.text,
-        savedAtTurn: snap.turnsSinceFreshOrCompact,
-        volatileInstruction: clarifyingProtocol,
-        judged,
-        runtime,
-        autoRouteEnabled: toggles.autoRoute,
-        hasExistingProject,
-        now,
-      });
-    }
-
-    const planAnchor = this.resolvePlanAnchorForSpawn(snap, "direct", judged.topicShiftP, input.text);
-    const { activePolicy, verificationTier: directVerificationTier } = this.resolveTierContext({
-      verifyEnabled: toggles.verify,
-      text: input.text,
-      recentExchanges,
-      planAnchor,
-      judged,
+    const criteria =
+      ctx.snap.planAnchor?.acceptanceCriteria ??
+      extractAcceptanceCriteria(ctx.snap.planAnchor?.planText ?? "", userReqs);
+    const l1 = await runL1DeterministicChecks({
+      cwd,
+      replyText: `${ctx.text}\n${ctx.recentExchanges
+        .slice(-2)
+        .map((e) => e.text)
+        .join("\n")}`,
+      tier: "full_signoff",
+      acceptanceCriteria: criteria,
+      userRequirements: userReqs,
+      requireDiff: false,
     });
-    const guardrail = runtime?.driverKind
-      ? activePolicy.engineGuardrails.find((g) => g.driverKind === runtime.driverKind)
-      : undefined;
-    const isFreshEmptyDirectTurn =
-      snap.turnsSinceFreshOrCompact === 0 &&
-      recentExchanges.length === 0 &&
-      !planAnchor &&
-      (usage.pct ?? 0) < thresholds.isolatedMinContextPct;
-    const isHighSignalIsolatedTurn =
-      directVerificationTier === "full_signoff" ||
-      judged.forceVerify === true ||
-      judged.taskDifficulty === "deep_reasoning";
-    const preferInlineForCache =
-      guardrail?.preferInlineCheckpointBelowPct !== undefined &&
-      !planAnchor &&
-      !isHighSignalIsolatedTurn &&
-      (usage.pct ?? 0) < guardrail.preferInlineCheckpointBelowPct;
-    const allowDirectIsolated =
-      isHighSignalIsolatedTurn || (!isFreshEmptyDirectTurn && !preferInlineForCache);
+    const verifyInstruction = [
+      "Read-only verification mode (/verify) is active for this turn. Do NOT modify workspace files.",
+      "Review the workspace deliverables against recent requirements and report a concise verification verdict, checks passed, and any concrete gaps.",
+      `L1 deterministic check snapshot: ${JSON.stringify(l1.checks)}`,
+    ].join(" ");
+    const policy = this.buildPolicy({
+      phase: "direct",
+      planReadOnly: true,
+      volatileInstruction: verifyInstruction,
+      scope: "intra_thread",
+      judged: ctx.judged,
+      runtime: ctx.runtime,
+      autoRouteEnabled: ctx.toggles.autoRoute,
+      hasExistingProject: ctx.hasExistingProject,
+    });
+    const decision = this.makeDecision({
+      now: ctx.now,
+      judged: ctx.judged,
+      action: "manual_verify",
+      policy,
+      verificationTier: "full_signoff",
+    });
+    this.deps.store.patchThread(ctx.threadId, { lastDecision: decision, lastTurnPolicy: policy });
+    this.deps.judge.emitDecisionInspector(ctx.threadId, decision);
+    return {
+      kind: "proceed",
+      planReadOnly: true,
+      volatileInstruction: verifyInstruction,
+      decision,
+      policy,
+    };
+  }
 
-    // Current-turn isolated execution from direct mode (after abandon/stop, after side-topic, or direct multi-step task).
+  private shouldTriggerAutoFresh(ctx: JudgedBeforeTurnContext, isPlanConfirmed: boolean): boolean {
+    if (!ctx.toggles.autoFresh) return false;
+    const inAbandonableClarify = ctx.snap.phase === "clarifying" && !isPlanConfirmed;
+    if (ctx.snap.phase !== "direct" && !inAbandonableClarify) return false;
+    if (ctx.snap.turnsSinceFreshOrCompact < 1 || ctx.recentExchanges.length < 2) return false;
+    if (ctx.isShortAnaphora || isConfirmingRecentPlanAnchor(ctx.snap, ctx.text)) return false;
+    return ctx.judged.topicShiftP >= ctx.thresholds.topicShiftMinConfidence;
+  }
+
+  private async resolveFreshTurnJudge(ctx: JudgedBeforeTurnContext): Promise<PreTurnJudgeResult> {
+    const needsRejudge =
+      ctx.snap.phase === "clarifying" &&
+      ctx.judged.intentClarity === "ambiguous_needs_plan" &&
+      ctx.judged.clarityP >= ctx.thresholds.clarifyMinConfidence;
+    if (!needsRejudge) return ctx.judged;
+    return this.deps.judge.decidePreTurn({
+      botId: ctx.botId,
+      threadId: ctx.threadId,
+      message: ctx.text,
+      phase: "direct",
+      clarifyingRounds: 0,
+      turnsSinceFreshOrCompact: 0,
+      contextUsagePct: 0,
+      hasWorkspaceDiff: ctx.hasWorkspaceDiff,
+      ...(ctx.hasExistingProject !== undefined ? { hasExistingProject: ctx.hasExistingProject } : {}),
+      hasIsolatedExecutionActive: false,
+      recentExchanges: [],
+    });
+  }
+
+  private async maybeSpawnAfterAutoFresh(
+    ctx: JudgedBeforeTurnContext,
+    freshJudge: PreTurnJudgeResult,
+    dividerId: string,
+  ): Promise<BeforeTurnOutcome | null> {
+    const { verificationTier: freshTier } = this.resolveTierContext({
+      verifyEnabled: ctx.toggles.verify,
+      text: ctx.text,
+      recentExchanges: [],
+      planAnchor: null,
+      judged: freshJudge,
+    });
+    const allowFreshIsolated =
+      freshTier === "full_signoff" ||
+      freshJudge.forceVerify === true ||
+      freshJudge.taskDifficulty === "deep_reasoning";
     if (
-      snap.phase === "direct" &&
-      toggles.isolatedExec &&
-      judged.intentClarity === "clear_actionable" &&
-      judged.needsIsolatedExecP >= ISOLATED_EXEC_MIN_CONFIDENCE &&
-      allowDirectIsolated &&
-      !NO_EDIT_OR_EXPLAIN_RE.test(input.text)
+      !ctx.toggles.isolatedExec ||
+      freshJudge.intentClarity !== "clear_actionable" ||
+      freshJudge.needsIsolatedExecP < ISOLATED_EXEC_MIN_CONFIDENCE ||
+      !allowFreshIsolated ||
+      NO_EDIT_OR_EXPLAIN_RE.test(ctx.text)
     ) {
+      return null;
+    }
+    const spawnedOutcome = await this.trySpawnIsolated({
+      botId: ctx.botId,
+      threadId: ctx.threadId,
+      text: ctx.text,
+      recentExchanges: [],
+      planAnchor: null,
+      judged: freshJudge,
+      runtime: ctx.runtime,
+      autoRouteEnabled: ctx.toggles.autoRoute,
+      now: ctx.now,
+      prevPhase: "direct",
+      prevClarifyingRounds: 0,
+      autoFreshDividerId: dividerId,
+      hasExistingProject: ctx.hasExistingProject,
+    });
+    if (!spawnedOutcome) return null;
+    this.deps.store.patchThread(ctx.threadId, { planAnchor: null });
+    this.emitState(ctx.threadId);
+    return spawnedOutcome;
+  }
+
+  private async maybeHandleAutoFresh(
+    ctx: JudgedBeforeTurnContext,
+    isPlanConfirmed: boolean,
+  ): Promise<BeforeTurnOutcome | null> {
+    if (!this.shouldTriggerAutoFresh(ctx, isPlanConfirmed)) return null;
+    const priorSummary = buildPriorContextSummary(ctx.recentExchanges);
+    const divider = this.deps.startFresh(ctx.botId, ctx.threadId);
+    if (!divider) return null;
+
+    const banner: AutoFreshBannerMeta = {
+      threadId: ctx.threadId,
+      dividerMessageId: divider.id,
+      originalUserText: ctx.text,
+      priorSummary,
+      createdAt: ctx.now,
+    };
+    const preservedAnchor = ctx.snap.planAnchor?.planText.trim()
+      ? { ...ctx.snap.planAnchor, savedAtTurn: 0 }
+      : null;
+    const freshJudge = await this.resolveFreshTurnJudge(ctx);
+    const postFreshGuard = this.guardActiveExecutingIsolated(ctx.threadId, ctx.runtime);
+    if (postFreshGuard) return postFreshGuard;
+
+    const willEnterClarifying =
+      ctx.toggles.clarify &&
+      freshJudge.intentClarity === "ambiguous_needs_plan" &&
+      freshJudge.clarityP >= ctx.thresholds.clarifyMinConfidence;
+
+    const freshPolicy = this.buildPolicy({
+      phase: willEnterClarifying ? "clarifying" : "direct",
+      planReadOnly: willEnterClarifying,
+      ...(willEnterClarifying ? { volatileInstruction: ctx.clarifyingProtocol } : {}),
+      scope: "fresh_turn",
+      judged: freshJudge,
+      runtime: ctx.runtime,
+      autoRouteEnabled: ctx.toggles.autoRoute,
+      hasExistingProject: ctx.hasExistingProject,
+    });
+    const decision = this.makeDecision({ now: ctx.now, judged: ctx.judged, action: "auto_fresh", policy: freshPolicy });
+
+    this.deps.store.patchThread(ctx.threadId, {
+      phase: "direct",
+      clarifyingRounds: 0,
+      turnsSinceFreshOrCompact: 0,
+      autoFresh: banner,
+      lastDecision: decision,
+      lastTurnPolicy: freshPolicy,
+      planAnchor: preservedAnchor,
+      abandonedTriggerTexts: [],
+    });
+    this.deps.store.recordMetric("autoFreshTotalCount", 1);
+    this.deps.judge.emitDecisionInspector(ctx.threadId, decision);
+    this.emitState(ctx.threadId);
+
+    if (willEnterClarifying) {
+      this.deps.store.patchThread(ctx.threadId, {
+        phase: "clarifying",
+        clarifyingRounds: 1,
+        planAnchor: {
+          userRequirements: [cleanExchangeText(ctx.text, 280)],
+          planText: "",
+          savedAtTurn: 0,
+          updatedAt: ctx.now,
+        },
+      });
+      this.deps.store.recordMetric("clarifyTotalCount", 1);
+      this.emitState(ctx.threadId);
+      return {
+        kind: "proceed",
+        planReadOnly: true,
+        volatileInstruction: ctx.clarifyingProtocol,
+        autoFreshDividerId: divider.id,
+        decision,
+        policy: freshPolicy,
+      };
+    }
+
+    const spawnedOutcome = await this.maybeSpawnAfterAutoFresh(ctx, freshJudge, divider.id);
+    if (spawnedOutcome) return spawnedOutcome;
+    return {
+      kind: "proceed",
+      planReadOnly: false,
+      autoFreshDividerId: divider.id,
+      decision,
+      policy: freshPolicy,
+    };
+  }
+
+  private exitClarifyingToDirect(ctx: JudgedBeforeTurnContext): BeforeTurnOutcome {
+    const policy = this.buildPolicy({
+      phase: "direct",
+      planReadOnly: false,
+      scope: "intra_thread",
+      judged: ctx.judged,
+      runtime: ctx.runtime,
+      autoRouteEnabled: ctx.toggles.autoRoute,
+      hasExistingProject: ctx.hasExistingProject,
+    });
+    const decision = this.makeDecision({
+      now: ctx.now,
+      judged: ctx.judged,
+      action: "exit_clarifying_direct",
+      policy,
+    });
+    this.deps.store.patchThread(ctx.threadId, {
+      phase: "direct",
+      clarifyingRounds: 0,
+      lastDecision: decision,
+      lastTurnPolicy: policy,
+    });
+    this.deps.judge.emitDecisionInspector(ctx.threadId, decision);
+    this.emitState(ctx.threadId);
+    return { kind: "proceed", planReadOnly: false, decision, policy };
+  }
+
+  private async handleConfirmedClarifying(ctx: JudgedBeforeTurnContext): Promise<BeforeTurnOutcome> {
+    const meets1BGate =
+      ctx.snap.clarifyingRounds >= ctx.thresholds.isolatedMinClarifyingRounds ||
+      ctx.snap.turnsSinceFreshOrCompact >= ctx.thresholds.isolatedMinTurns ||
+      (ctx.usage.pct !== null && ctx.usage.pct >= ctx.thresholds.isolatedMinContextPct);
+
+    if (ctx.toggles.isolatedExec && (ctx.judged.needsIsolatedExecP >= ISOLATED_EXEC_MIN_CONFIDENCE || meets1BGate)) {
       const spawnedOutcome = await this.trySpawnIsolated({
-        botId: input.botId,
-        threadId: input.threadId,
-        text: input.text,
-        recentExchanges,
-        planAnchor,
-        judged,
-        runtime,
-        autoRouteEnabled: toggles.autoRoute,
-        now,
-        prevPhase: "direct",
-        prevClarifyingRounds: 0,
-        hasExistingProject,
+        botId: ctx.botId,
+        threadId: ctx.threadId,
+        text: ctx.text,
+        recentExchanges: ctx.recentExchanges,
+        planAnchor: this.resolvePlanAnchorForSpawn(ctx.snap, "clarifying", ctx.judged.topicShiftP, ctx.text),
+        judged: ctx.judged,
+        runtime: ctx.runtime,
+        autoRouteEnabled: ctx.toggles.autoRoute,
+        now: ctx.now,
+        prevPhase: "clarifying",
+        prevClarifyingRounds: ctx.snap.clarifyingRounds,
+        hasExistingProject: ctx.hasExistingProject,
       });
       if (spawnedOutcome) return spawnedOutcome;
     }
 
+    return this.exitClarifyingToDirect(ctx);
+  }
+
+  private stayClarifyingPhase(ctx: JudgedBeforeTurnContext): BeforeTurnOutcome {
+    const policy = this.buildPolicy({
+      phase: "clarifying",
+      planReadOnly: true,
+      volatileInstruction: ctx.clarifyingProtocol,
+      scope: "intra_thread",
+      judged: ctx.judged,
+      runtime: ctx.runtime,
+      autoRouteEnabled: ctx.toggles.autoRoute,
+      hasExistingProject: ctx.hasExistingProject,
+    });
+    const decision = this.makeDecision({ now: ctx.now, judged: ctx.judged, action: "stay_clarifying", policy });
+    const cleanedReq = cleanExchangeText(ctx.text, 280);
+    const prevReqs = ctx.snap.planAnchor?.userRequirements ?? [];
+    const nextReqs =
+      cleanedReq && prevReqs[prevReqs.length - 1] !== cleanedReq ? [...prevReqs, cleanedReq].slice(-6) : prevReqs;
+    this.deps.store.patchThread(ctx.threadId, {
+      phase: "clarifying",
+      clarifyingRounds: ctx.snap.clarifyingRounds + 1,
+      planAnchor: {
+        userRequirements: nextReqs,
+        planText: ctx.snap.planAnchor?.planText ?? "",
+        ...(ctx.snap.planAnchor?.acceptanceCriteria ? { acceptanceCriteria: ctx.snap.planAnchor.acceptanceCriteria } : {}),
+        savedAtTurn: ctx.snap.turnsSinceFreshOrCompact,
+        updatedAt: ctx.now,
+      },
+      lastDecision: decision,
+      lastTurnPolicy: policy,
+    });
+    this.deps.judge.emitDecisionInspector(ctx.threadId, decision);
+    this.emitState(ctx.threadId);
+    return {
+      kind: "proceed",
+      planReadOnly: true,
+      volatileInstruction: ctx.clarifyingProtocol,
+      decision,
+      policy,
+    };
+  }
+
+  private async handleClarifyingPhase(
+    ctx: JudgedBeforeTurnContext,
+    isPlanConfirmed: boolean,
+  ): Promise<BeforeTurnOutcome> {
+    if (isPlanConfirmed) return this.handleConfirmedClarifying(ctx);
+    if (shouldExitClarifyingToDirect(ctx.judged)) return this.exitClarifyingToDirect(ctx);
+    return this.stayClarifyingPhase(ctx);
+  }
+
+  private async maybeSpawnFromDirect(ctx: JudgedBeforeTurnContext): Promise<BeforeTurnOutcome | null> {
+    if (!ctx.toggles.isolatedExec || ctx.judged.intentClarity !== "clear_actionable") return null;
+    if (ctx.judged.needsIsolatedExecP < ISOLATED_EXEC_MIN_CONFIDENCE || NO_EDIT_OR_EXPLAIN_RE.test(ctx.text)) {
+      return null;
+    }
+
+    const planAnchor = this.resolvePlanAnchorForSpawn(ctx.snap, "direct", ctx.judged.topicShiftP, ctx.text);
+    const { activePolicy, verificationTier: directVerificationTier } = this.resolveTierContext({
+      verifyEnabled: ctx.toggles.verify,
+      text: ctx.text,
+      recentExchanges: ctx.recentExchanges,
+      planAnchor,
+      judged: ctx.judged,
+    });
+    const guardrail = ctx.runtime?.driverKind
+      ? activePolicy.engineGuardrails.find((g) => g.driverKind === ctx.runtime?.driverKind)
+      : undefined;
+    const isFreshEmptyDirectTurn =
+      ctx.snap.turnsSinceFreshOrCompact === 0 &&
+      ctx.recentExchanges.length === 0 &&
+      !planAnchor &&
+      (ctx.usage.pct ?? 0) < ctx.thresholds.isolatedMinContextPct;
+    const isHighSignalIsolatedTurn =
+      directVerificationTier === "full_signoff" ||
+      ctx.judged.forceVerify === true ||
+      ctx.judged.taskDifficulty === "deep_reasoning";
+    const preferInlineForCache =
+      guardrail?.preferInlineCheckpointBelowPct !== undefined &&
+      !planAnchor &&
+      !isHighSignalIsolatedTurn &&
+      (ctx.usage.pct ?? 0) < guardrail.preferInlineCheckpointBelowPct;
+    const allowDirectIsolated =
+      isHighSignalIsolatedTurn || (!isFreshEmptyDirectTurn && !preferInlineForCache);
+    if (!allowDirectIsolated) return null;
+
+    return this.trySpawnIsolated({
+      botId: ctx.botId,
+      threadId: ctx.threadId,
+      text: ctx.text,
+      recentExchanges: ctx.recentExchanges,
+      planAnchor,
+      judged: ctx.judged,
+      runtime: ctx.runtime,
+      autoRouteEnabled: ctx.toggles.autoRoute,
+      now: ctx.now,
+      prevPhase: "direct",
+      prevClarifyingRounds: 0,
+      hasExistingProject: ctx.hasExistingProject,
+    });
+  }
+
+  private async handleDirectOrFallbackTurn(ctx: JudgedBeforeTurnContext): Promise<BeforeTurnOutcome> {
+    if (
+      ctx.snap.phase === "direct" &&
+      ctx.toggles.clarify &&
+      ctx.judged.intentClarity === "ambiguous_needs_plan" &&
+      ctx.judged.clarityP >= ctx.thresholds.clarifyMinConfidence
+    ) {
+      return this.enterClarifyingPhase({
+        threadId: ctx.threadId,
+        text: ctx.text,
+        savedAtTurn: ctx.snap.turnsSinceFreshOrCompact,
+        volatileInstruction: ctx.clarifyingProtocol,
+        judged: ctx.judged,
+        runtime: ctx.runtime,
+        autoRouteEnabled: ctx.toggles.autoRoute,
+        hasExistingProject: ctx.hasExistingProject,
+        now: ctx.now,
+      });
+    }
+
+    if (ctx.snap.phase === "direct") {
+      const spawnedOutcome = await this.maybeSpawnFromDirect(ctx);
+      if (spawnedOutcome) return spawnedOutcome;
+    }
+
     // Standard direct turn: preserve prompt cache by only tuning effort/variant intra-thread (or tier if turn 0).
-    const directScope = snap.turnsSinceFreshOrCompact === 0 && recentExchanges.length === 0 ? "fresh_turn" : "intra_thread";
+    const directScope =
+      ctx.snap.turnsSinceFreshOrCompact === 0 && ctx.recentExchanges.length === 0 ? "fresh_turn" : "intra_thread";
     const policy = this.buildPolicy({
       phase: "direct",
       planReadOnly: false,
       scope: directScope,
-      judged,
-      runtime,
-      autoRouteEnabled: toggles.autoRoute,
-      hasExistingProject,
+      judged: ctx.judged,
+      runtime: ctx.runtime,
+      autoRouteEnabled: ctx.toggles.autoRoute,
+      hasExistingProject: ctx.hasExistingProject,
     });
-    const decision = this.makeDecision({ now, judged, action: "passthrough", policy });
-    this.deps.store.patchThread(input.threadId, { lastDecision: decision, lastTurnPolicy: policy });
-    this.deps.judge.emitDecisionInspector(input.threadId, decision);
+    const decision = this.makeDecision({ now: ctx.now, judged: ctx.judged, action: "passthrough", policy });
+    this.deps.store.patchThread(ctx.threadId, { lastDecision: decision, lastTurnPolicy: policy });
+    this.deps.judge.emitDecisionInspector(ctx.threadId, decision);
     return { kind: "proceed", planReadOnly: false, decision, policy };
   }
 

@@ -3039,6 +3039,53 @@ describe("Isolated worker hardening (interrupt propagation, host APIs, concurren
     return "direct";
   }
 
+  function makeMinimalEngine(options?: { now?: () => number }) {
+    const dir = makeTempDir();
+    const store = new SessionLifecycleStore(dir);
+    const interrupted: string[] = [];
+    const deleted: string[] = [];
+    const engine = new SessionLifecycleEngine({
+      store,
+      judge: new SessionLifecycleJudgeClient({ gatewayBaseUrl: () => null, gatewayToken: () => null }),
+      getRecentExchanges: () => [],
+      getContextUsagePct: () => ({ pct: 10 }),
+      hasWorkspaceDiff: () => false,
+      startFresh: () => null,
+      spawnEphemeralWorker: async () => null,
+      sendToWorker: async () => true,
+      deleteWorkerTask: (_botId, workerThreadId) => deleted.push(workerThreadId),
+      appendMainNotice: () => {},
+      scheduleWarmCompact: () => {},
+      interruptWorker: async (_botId, workerThreadId) => {
+        interrupted.push(workerThreadId);
+      },
+      replayWithPriorContext: async () => {},
+      broadcastState: () => {},
+      ...(options?.now ? { now: options.now } : {}),
+    });
+    return { store, engine, interrupted, deleted };
+  }
+
+  function seedIsolatedCard(
+    store: SessionLifecycleStore,
+    threadId: string,
+    workerThreadId: string,
+    status: IsolatedTaskStatus,
+    brief = "Task",
+  ) {
+    store.patchThread(threadId, {
+      phase: phaseForStatus(status),
+      isolatedTask: {
+        mainThreadId: threadId,
+        workerThreadId,
+        brief,
+        status,
+        recentSteps: [],
+        updatedAt: 1,
+      },
+    });
+  }
+
   it("unconditionally interrupts all non-terminal workers in stopIsolated, abandonIsolated, and onManualFreshStart while skipping terminal states", async () => {
     const nonTerminalStatuses: IsolatedTaskStatus[] = [
       "running",
@@ -3050,58 +3097,17 @@ describe("Isolated worker hardening (interrupt propagation, host APIs, concurren
     const terminalStatuses: IsolatedTaskStatus[] = ["completed", "abandoned"];
 
     for (const status of nonTerminalStatuses) {
-      const dir = makeTempDir();
-      const store = new SessionLifecycleStore(dir);
-      const interrupted: string[] = [];
-      const deleted: string[] = [];
-      const engine = new SessionLifecycleEngine({
-        store,
-        judge: new SessionLifecycleJudgeClient({ gatewayBaseUrl: () => null, gatewayToken: () => null }),
-        getRecentExchanges: () => [],
-        getContextUsagePct: () => ({ pct: 10 }),
-        hasWorkspaceDiff: () => false,
-        startFresh: () => null,
-        spawnEphemeralWorker: async () => null,
-        sendToWorker: async () => true,
-        deleteWorkerTask: (_botId, workerThreadId) => deleted.push(workerThreadId),
-        appendMainNotice: () => {},
-        scheduleWarmCompact: () => {},
-        interruptWorker: async (_botId, workerThreadId) => {
-          interrupted.push(workerThreadId);
-        },
-        replayWithPriorContext: async () => {},
-        broadcastState: () => {},
-      });
+      const { store, engine, interrupted, deleted } = makeMinimalEngine();
 
       const workerId = `w-stop-${status}`;
-      store.patchThread("th-stop", {
-        phase: phaseForStatus(status),
-        isolatedTask: {
-          mainThreadId: "th-stop",
-          workerThreadId: workerId,
-          brief: "Task",
-          status,
-          recentSteps: [],
-          updatedAt: 1,
-        },
-      });
+      seedIsolatedCard(store, "th-stop", workerId, status);
       const stopped = await engine.stopIsolated("b1", "th-stop");
       expect(interrupted).toEqual([workerId]);
       expect(stopped.phase).toBe("awaiting_fix");
       expect(stopped.isolatedTask?.status).toBe("stopped");
 
       const abandonWorkerId = `w-abandon-${status}`;
-      store.patchThread("th-abandon", {
-        phase: phaseForStatus(status),
-        isolatedTask: {
-          mainThreadId: "th-abandon",
-          workerThreadId: abandonWorkerId,
-          brief: "Task",
-          status,
-          recentSteps: [],
-          updatedAt: 1,
-        },
-      });
+      seedIsolatedCard(store, "th-abandon", abandonWorkerId, status);
       const abandoned = engine.abandonIsolated("b1", "th-abandon");
       await Promise.resolve();
       expect(interrupted).toEqual([workerId, abandonWorkerId]);
@@ -3110,17 +3116,7 @@ describe("Isolated worker hardening (interrupt propagation, host APIs, concurren
       expect(abandoned.isolatedTask?.status).toBe("abandoned");
 
       const freshWorkerId = `w-fresh-${status}`;
-      store.patchThread("th-fresh", {
-        phase: phaseForStatus(status),
-        isolatedTask: {
-          mainThreadId: "th-fresh",
-          workerThreadId: freshWorkerId,
-          brief: "Task",
-          status,
-          recentSteps: [],
-          updatedAt: 1,
-        },
-      });
+      seedIsolatedCard(store, "th-fresh", freshWorkerId, status);
       const freshed = engine.onManualFreshStart("th-fresh", "b1");
       await Promise.resolve();
       expect(interrupted).toEqual([workerId, abandonWorkerId, freshWorkerId]);
@@ -3130,41 +3126,10 @@ describe("Isolated worker hardening (interrupt propagation, host APIs, concurren
     }
 
     for (const status of terminalStatuses) {
-      const dir = makeTempDir();
-      const store = new SessionLifecycleStore(dir);
-      const interrupted: string[] = [];
-      const deleted: string[] = [];
-      const engine = new SessionLifecycleEngine({
-        store,
-        judge: new SessionLifecycleJudgeClient({ gatewayBaseUrl: () => null, gatewayToken: () => null }),
-        getRecentExchanges: () => [],
-        getContextUsagePct: () => ({ pct: 10 }),
-        hasWorkspaceDiff: () => false,
-        startFresh: () => null,
-        spawnEphemeralWorker: async () => null,
-        sendToWorker: async () => true,
-        deleteWorkerTask: (_botId, workerThreadId) => deleted.push(workerThreadId),
-        appendMainNotice: () => {},
-        scheduleWarmCompact: () => {},
-        interruptWorker: async (_botId, workerThreadId) => {
-          interrupted.push(workerThreadId);
-        },
-        replayWithPriorContext: async () => {},
-        broadcastState: () => {},
-      });
+      const { store, engine, interrupted, deleted } = makeMinimalEngine();
 
       for (const tid of ["th-t-stop", "th-t-abandon", "th-t-fresh"]) {
-        store.patchThread(tid, {
-          phase: "direct",
-          isolatedTask: {
-            mainThreadId: tid,
-            workerThreadId: `w-${tid}`,
-            brief: "Done",
-            status,
-            recentSteps: [],
-            updatedAt: 1,
-          },
-        });
+        seedIsolatedCard(store, tid, `w-${tid}`, status, "Done");
       }
       const stopSnap = await engine.stopIsolated("b1", "th-t-stop");
       expect(stopSnap.phase).toBe("direct");
@@ -3184,40 +3149,13 @@ describe("Isolated worker hardening (interrupt propagation, host APIs, concurren
     }
 
     // sweepStaleWorkers also interrupts stale non-terminal workers before deletion.
-    const staleDir = makeTempDir();
-    const staleStore = new SessionLifecycleStore(staleDir);
-    const staleInterrupted: string[] = [];
-    const staleDeleted: string[] = [];
-    const staleEngine = new SessionLifecycleEngine({
+    const {
       store: staleStore,
-      judge: new SessionLifecycleJudgeClient({ gatewayBaseUrl: () => null, gatewayToken: () => null }),
-      getRecentExchanges: () => [],
-      getContextUsagePct: () => ({ pct: 10 }),
-      hasWorkspaceDiff: () => false,
-      startFresh: () => null,
-      spawnEphemeralWorker: async () => null,
-      sendToWorker: async () => true,
-      deleteWorkerTask: (_botId, workerThreadId) => staleDeleted.push(workerThreadId),
-      appendMainNotice: () => {},
-      scheduleWarmCompact: () => {},
-      interruptWorker: async (_botId, workerThreadId) => {
-        staleInterrupted.push(workerThreadId);
-      },
-      replayWithPriorContext: async () => {},
-      broadcastState: () => {},
-      now: () => 100_000_000,
-    });
-    staleStore.patchThread("th-stale", {
-      phase: "awaiting_fix",
-      isolatedTask: {
-        mainThreadId: "th-stale",
-        workerThreadId: "w-stale-1",
-        brief: "Stale",
-        status: "awaiting_fix",
-        recentSteps: [],
-        updatedAt: 1,
-      },
-    });
+      engine: staleEngine,
+      interrupted: staleInterrupted,
+      deleted: staleDeleted,
+    } = makeMinimalEngine({ now: () => 100_000_000 });
+    seedIsolatedCard(staleStore, "th-stale", "w-stale-1", "awaiting_fix", "Stale");
     staleEngine.sweepStaleWorkers(() => "b1");
     await Promise.resolve();
     expect(staleInterrupted).toEqual(["w-stale-1"]);
