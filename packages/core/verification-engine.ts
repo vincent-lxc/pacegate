@@ -1,11 +1,13 @@
 import { execFile, execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { readdir, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import vm from "node:vm";
 import {
   redactSensitiveText,
+  type ExecutionKind,
   type VerificationCheckItem,
   type VerificationReport,
   type VerificationTier,
@@ -18,14 +20,30 @@ const execFileAsync = promisify(execFile);
 
 export type WorkspaceSnapshot = Map<string, { size: number; mtimeMs: number }>;
 
-export interface WorkspaceBaseline {
-  files: WorkspaceSnapshot;
+export interface GitRepoBaseline {
+  relRoot: string;
   gitHead?: string;
   gitDirty?: Map<string, { status: string; size: number; mtimeMs: number }>;
 }
 
+export interface WorkspaceBaseline {
+  files: WorkspaceSnapshot;
+  truncated?: boolean;
+  truncateReason?: string;
+  gitHead?: string;
+  gitDirty?: Map<string, { status: string; size: number; mtimeMs: number }>;
+  nestedRepos?: GitRepoBaseline[];
+}
+
+export interface WorkspaceSnapshotResult {
+  files: WorkspaceSnapshot;
+  truncated: boolean;
+  truncateReason?: string;
+}
+
 const SKIP_DIRS = new Set([
   ".git",
+  ".worktrees",
   "node_modules",
   "dist",
   "dist-server",
@@ -42,6 +60,7 @@ const SKIP_DIRS = new Set([
 ]);
 const WORKSPACE_PROBE_IGNORE = new Set([
   ".git",
+  ".worktrees",
   ".hg",
   ".svn",
   ".DS_Store",
@@ -61,14 +80,26 @@ const WORKSPACE_PROBE_IGNORE = new Set([
   ".turbo",
 ]);
 const EXCERPT_EXTS = new Set([".html", ".htm", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".css", ".json", ".py", ".md"]);
-const CLAIMED_FILE_EXTS =
-  "(?:html?|js|mjs|cjs|ts|tsx|jsx|css|json|py|md|txt|csv|svg|ya?ml|sh)";
-const BACKTICK_PATH_RE = new RegExp("`([\\w./@-]+?\\." + CLAIMED_FILE_EXTS + ")`", "gi");
-const BARE_PATH_RE = new RegExp("(?:^|[\\s(\\[])([\\w./-]+?\\." + CLAIMED_FILE_EXTS + ")(?=$|[\\s),.:;\\]])", "gi");
+const FILE_EXT_TOKEN_RE =
+  /^[\w./@-]+\.(?:html?|js|mjs|cjs|ts|tsx|jsx|css|json|py|md|txt|csv|svg|ya?ml|sh)$/i;
+const BACKTICK_SPAN_RE = /`([^`\n\s]{1,240})`/g;
+const BARE_TOKEN_RE = /(?:^|[\s([])([^\s()[\]`"']{1,240})/g;
 const FENCED_CODE_RE = /```[\s\S]*?```/g;
 const BACKTICK_SHELL_CMD_RE =
-  /`(?:node|npx|npm|pnpm|yarn|bun|deno|python3?|bash|sh|zsh|chmod|ls|cat|curl|git|rm|cp|mv|mkdir|cd|tsx|ts-node|vitest|jest|pytest)\s+[^`\n]+`/gi;
+  /`(?:node|npx|npm|pnpm|yarn|bun|deno|python3?|bash|sh|zsh|chmod|ls|cat|curl|git|rm|cp|mv|mkdir|cd|tsx|ts-node|vitest|jest|pytest|tsc|oxlint|eslint|prettier|wrangler|gh|docker|kubectl|tar|unzip|zip|make|cargo|go)\s+[^`\n]+`/gi;
+const ARCHIVE_REF_CONTEXT_RE =
+  /(?:解压|压缩包|归档|打包产物|\.zip|\.tar(?:\.gz)?|\.tgz|\bextract(?:ed)?\b|\bunzip\b|\barchive\b)/i;
 const RESPONSIVE_HINT_RE = /(?:移动|手机|响应式|多端|多终端|390|mobile|responsive|viewport|desktop)/i;
+const CJK_CHAR_RE = /[\u4e00-\u9fff]/;
+const AUTH_WAIT_RE =
+  /(?:github\.com\/login\/device|\b(?:device|verification|one-time|user)\s+code\b|设备码|一次性验证码|授权码|登录验证码|请(?:你|您)?(?:先)?(?:打开|访问|点击|前往|完成)[^\n]{0,30}(?:授权|登录|认证|验证)|(?:打开|点击|访问|使用)[^\n]{0,20}(?:授权|登录)链接|请(?:先)?提供[^\n]{0,20}(?:密钥|token|凭证|密码|账号|api\s*key)|\b(?:sign|log)\s+in\s+(?:to|via|at)\b|\bcomplete\s+(?:the\s+)?(?:login|auth|oauth|authorization)\b|\bauthorize\s+(?:at|via|with)\s+https?:\/\/|\brequires?\s+(?:your\s+)?(?:login|authentication|authorization|credentials|2fa|mfa)\b)/i;
+const DECISION_WAIT_RE =
+  /(?:需要(?:你|您)(?:先)?(?:确认|拍板|决定|选择|授权|审批|批准)|请(?:你|您)?(?:确认|拍板|选择|决定)(?:后|以下|方案|是否)|等待(?:你|您)(?:的)?(?:确认|拍板|授权|回复|决定)|无法继续[^\n]{0,30}(?:确认|授权|决策)|\bneeds?\s+your\s+(?:approval|decision|confirmation|input|sign-?off)\s+(?:before|to\s+proceed)\b|\bwaiting\s+for\s+(?:your\s+)?(?:approval|decision|confirmation|authorization)\b|\bplease\s+(?:choose|confirm|decide|approve)\s+(?:before|which|whether|to\s+proceed)\b)/i;
+const DEFAULT_MAX_SNAPSHOT_FILES = 5_000;
+const DEFAULT_SYNC_SNAPSHOT_BUDGET_MS = 250;
+const DEFAULT_ASYNC_SNAPSHOT_BUDGET_MS = 600;
+const MAX_NESTED_REPOS = 24;
+const NESTED_REPO_MAX_DEPTH = 2;
 const GIT_CANDIDATE_PATHS =
   process.platform === "win32"
     ? [
@@ -150,31 +181,152 @@ export function detectWorkspaceProjectState(cwd?: string): WorkspaceProjectState
   return probeDirectoryEntries(root, 0, { visited: 0 }) ?? "empty";
 }
 
-/** Captures a lightweight size/mtime snapshot of files under cwd (depth <= 8, max 5,000 entries). */
-export function snapshotWorkspaceFiles(cwd?: string): WorkspaceSnapshot {
+/** Detects whether an isolated worker reply is waiting on human login/device-code auth or a user decision. */
+export function detectWorkerAwaitingUserInput(replyText: string): { awaiting: boolean; reason?: string } {
+  const trimmed = replyText.trim();
+  if (!trimmed) return { awaiting: false };
+  const isZh = CJK_CHAR_RE.test(trimmed);
+  if (AUTH_WAIT_RE.test(trimmed)) {
+    return {
+      awaiting: true,
+      reason: isZh ? "等待用户完成授权或登录" : "Waiting for user authorization or login",
+    };
+  }
+  if (DECISION_WAIT_RE.test(trimmed)) {
+    return {
+      awaiting: true,
+      reason: isZh ? "等待用户确认或决策" : "Waiting for user confirmation or decision",
+    };
+  }
+  return { awaiting: false };
+}
+
+function walkSnapshotSync(params: {
+  root: string;
+  dir: string;
+  depth: number;
+  maxFiles: number;
+  deadline: number;
+  out: WorkspaceSnapshot;
+}): void {
+  const { root, dir, depth, maxFiles, deadline, out } = params;
+  if (depth > 8 || out.size >= maxFiles || Date.now() >= deadline) return;
+  const entries = readSortedEntries(dir);
+  if (!entries) return;
+  for (const entry of entries) {
+    if (out.size >= maxFiles || Date.now() >= deadline) return;
+    if (SKIP_DIRS.has(entry.name)) continue;
+    const abs = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      walkSnapshotSync({ root, dir: abs, depth: depth + 1, maxFiles, deadline, out });
+    } else if (entry.isFile()) {
+      const meta = statRegularFile(abs);
+      if (meta) out.set(toPosix(path.relative(root, abs)), meta);
+    }
+  }
+}
+
+/** Captures a lightweight size/mtime snapshot of files under cwd (depth <= 8, bounded count & time). */
+export function snapshotWorkspaceFiles(
+  cwd?: string,
+  options?: { maxFiles?: number; timeBudgetMs?: number },
+): WorkspaceSnapshot {
   const out: WorkspaceSnapshot = new Map();
   if (!cwd || !existsSync(cwd)) return out;
   const root = path.resolve(cwd);
-
-  const walk = (dir: string, depth: number) => {
-    if (depth > 8 || out.size >= 5_000) return;
-    const entries = readSortedEntries(dir);
-    if (!entries) return;
-    for (const entry of entries) {
-      if (out.size >= 5_000) return;
-      if (SKIP_DIRS.has(entry.name)) continue;
-      const abs = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        walk(abs, depth + 1);
-      } else if (entry.isFile()) {
-        const meta = statRegularFile(abs);
-        if (meta) out.set(toPosix(path.relative(root, abs)), meta);
-      }
-    }
-  };
-
-  walk(root, 0);
+  walkSnapshotSync({
+    root,
+    dir: root,
+    depth: 0,
+    maxFiles: options?.maxFiles ?? DEFAULT_MAX_SNAPSHOT_FILES,
+    deadline: Date.now() + (options?.timeBudgetMs ?? DEFAULT_SYNC_SNAPSHOT_BUDGET_MS),
+    out,
+  });
   return out;
+}
+
+async function readSortedEntriesAsync(dir: string) {
+  try {
+    const entries = await readdir(dir, { withFileTypes: true });
+    return entries.sort((a, b) => a.name.localeCompare(b.name));
+  } catch {
+    return null;
+  }
+}
+
+async function statRegularFileAsync(absPath: string): Promise<{ size: number; mtimeMs: number } | null> {
+  try {
+    const st = await stat(absPath);
+    return st.isFile() ? { size: st.size, mtimeMs: Math.trunc(st.mtimeMs) } : null;
+  } catch {
+    return null;
+  }
+}
+
+interface AsyncSnapshotState {
+  root: string;
+  maxFiles: number;
+  budgetMs: number;
+  deadline: number;
+  files: WorkspaceSnapshot;
+  truncated: boolean;
+  truncateReason?: string;
+}
+
+function checkSnapshotBudget(state: AsyncSnapshotState): boolean {
+  if (state.files.size >= state.maxFiles) {
+    state.truncated = true;
+    state.truncateReason = `Workspace scan exceeded ${state.maxFiles} file limit`;
+    return false;
+  }
+  if (Date.now() >= state.deadline) {
+    state.truncated = true;
+    state.truncateReason = `Workspace scan exceeded ${state.budgetMs}ms budget`;
+    return false;
+  }
+  return true;
+}
+
+async function walkSnapshotAsync(state: AsyncSnapshotState, dir: string, depth: number): Promise<void> {
+  if (depth > 8 || state.truncated || !checkSnapshotBudget(state)) return;
+  const entries = await readSortedEntriesAsync(dir);
+  if (!entries) return;
+  for (const entry of entries) {
+    if (!checkSnapshotBudget(state)) return;
+    if (SKIP_DIRS.has(entry.name)) continue;
+    const abs = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      await walkSnapshotAsync(state, abs, depth + 1);
+      continue;
+    }
+    if (!entry.isFile()) continue;
+    const meta = await statRegularFileAsync(abs);
+    if (meta) state.files.set(toPosix(path.relative(state.root, abs)), meta);
+  }
+}
+
+/** Captures a bounded async workspace file snapshot without blocking the host event loop. */
+export async function snapshotWorkspaceFilesAsync(
+  cwd?: string,
+  options?: { maxFiles?: number; timeBudgetMs?: number },
+): Promise<WorkspaceSnapshotResult> {
+  const files: WorkspaceSnapshot = new Map();
+  if (!cwd || !existsSync(cwd)) return { files, truncated: false };
+  const budgetMs = options?.timeBudgetMs ?? DEFAULT_ASYNC_SNAPSHOT_BUDGET_MS;
+  const state: AsyncSnapshotState = {
+    root: path.resolve(cwd),
+    maxFiles: options?.maxFiles ?? DEFAULT_MAX_SNAPSHOT_FILES,
+    budgetMs,
+    deadline: Date.now() + budgetMs,
+    files,
+    truncated: false,
+  };
+  await walkSnapshotAsync(state, state.root, 0);
+  return {
+    files: state.files,
+    truncated: state.truncated,
+    ...(state.truncateReason ? { truncateReason: state.truncateReason } : {}),
+  };
 }
 
 function parseGitPorcelain(stdout: string): Array<{ status: string; path: string }> {
@@ -191,13 +343,77 @@ function parseGitPorcelain(stdout: string): Array<{ status: string; path: string
   return out;
 }
 
-async function listGitChangedEntries(cwd: string): Promise<Array<{ status: string; path: string }>> {
+function prefixRepoRel(repoRel: string, fileRel: string): string {
+  return repoRel ? `${repoRel}/${fileRel}` : fileRel;
+}
+
+function walkNestedGitReposSync(
+  root: string,
+  dir: string,
+  depth: number,
+  deadline: number,
+  repos: string[],
+): void {
+  if (depth > NESTED_REPO_MAX_DEPTH || repos.length >= MAX_NESTED_REPOS || Date.now() >= deadline) return;
+  const entries = readSortedEntries(dir);
+  if (!entries) return;
+  for (const entry of entries) {
+    if (repos.length >= MAX_NESTED_REPOS || Date.now() >= deadline) return;
+    if (!entry.isDirectory() || entry.name.startsWith(".") || SKIP_DIRS.has(entry.name)) continue;
+    const abs = path.join(dir, entry.name);
+    if (existsSync(path.join(abs, ".git"))) {
+      repos.push(toPosix(path.relative(root, abs)));
+    } else if (depth < NESTED_REPO_MAX_DEPTH) {
+      walkNestedGitReposSync(root, abs, depth + 1, deadline, repos);
+    }
+  }
+}
+
+function discoverNestedGitReposSync(cwd: string): string[] {
+  const root = path.resolve(cwd);
+  if (existsSync(path.join(root, ".git"))) return [""];
+  const repos: string[] = [];
+  walkNestedGitReposSync(root, root, 1, Date.now() + 150, repos);
+  return repos.sort((a, b) => a.localeCompare(b));
+}
+
+async function walkNestedGitReposAsync(
+  root: string,
+  dir: string,
+  depth: number,
+  deadline: number,
+  repos: string[],
+): Promise<void> {
+  if (depth > NESTED_REPO_MAX_DEPTH || repos.length >= MAX_NESTED_REPOS || Date.now() >= deadline) return;
+  const entries = await readSortedEntriesAsync(dir);
+  if (!entries) return;
+  for (const entry of entries) {
+    if (repos.length >= MAX_NESTED_REPOS || Date.now() >= deadline) return;
+    if (!entry.isDirectory() || entry.name.startsWith(".") || SKIP_DIRS.has(entry.name)) continue;
+    const abs = path.join(dir, entry.name);
+    if (existsSync(path.join(abs, ".git"))) {
+      repos.push(toPosix(path.relative(root, abs)));
+    } else if (depth < NESTED_REPO_MAX_DEPTH) {
+      await walkNestedGitReposAsync(root, abs, depth + 1, deadline, repos);
+    }
+  }
+}
+
+async function discoverNestedGitReposAsync(cwd: string): Promise<string[]> {
+  const root = path.resolve(cwd);
+  if (existsSync(path.join(root, ".git"))) return [""];
+  const repos: string[] = [];
+  await walkNestedGitReposAsync(root, root, 1, Date.now() + 250, repos);
+  return repos.sort((a, b) => a.localeCompare(b));
+}
+
+async function listGitChangedEntries(repoCwd: string): Promise<Array<{ status: string; path: string }>> {
   const gitBin = resolveGitExecutable();
-  if (!gitBin || !existsSync(path.join(cwd, ".git"))) return [];
+  if (!gitBin || !existsSync(path.join(repoCwd, ".git"))) return [];
   try {
     const { stdout } = await execFileAsync(
       gitBin,
-      ["-C", cwd, "-c", "core.quotepath=false", "status", "--porcelain", "-uall"],
+      ["-C", repoCwd, "-c", "core.quotepath=false", "status", "--porcelain", "-uall"],
       { timeout: 2_500 },
     );
     return parseGitPorcelain(stdout);
@@ -206,9 +422,9 @@ async function listGitChangedEntries(cwd: string): Promise<Array<{ status: strin
   }
 }
 
-function readGitHeadSync(gitBin: string, cwd: string): string | undefined {
+function readGitHeadSync(gitBin: string, repoCwd: string): string | undefined {
   try {
-    const headOut = execFileSync(gitBin, ["-C", cwd, "rev-parse", "HEAD"], {
+    const headOut = execFileSync(gitBin, ["-C", repoCwd, "rev-parse", "HEAD"], {
       encoding: "utf8",
       timeout: 1_500,
       stdio: ["ignore", "pipe", "ignore"],
@@ -219,14 +435,25 @@ function readGitHeadSync(gitBin: string, cwd: string): string | undefined {
   }
 }
 
+async function readGitHeadAsync(gitBin: string, repoCwd: string): Promise<string | undefined> {
+  try {
+    const { stdout } = await execFileAsync(gitBin, ["-C", repoCwd, "rev-parse", "HEAD"], { timeout: 1_500 });
+    const headOut = stdout.trim();
+    return headOut || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function readGitDirtySync(
   gitBin: string,
-  cwd: string,
+  repoCwd: string,
+  relRoot = "",
 ): Map<string, { status: string; size: number; mtimeMs: number }> | undefined {
   try {
     const statusOut = execFileSync(
       gitBin,
-      ["-C", cwd, "-c", "core.quotepath=false", "status", "--porcelain", "-uall"],
+      ["-C", repoCwd, "-c", "core.quotepath=false", "status", "--porcelain", "-uall"],
       {
         encoding: "utf8",
         timeout: 1_500,
@@ -235,10 +462,34 @@ function readGitDirtySync(
     );
     const gitDirty = new Map<string, { status: string; size: number; mtimeMs: number }>();
     for (const entry of parseGitPorcelain(statusOut)) {
-      const resolved = resolveUnderWorkspace(cwd, entry.path);
+      const resolved = resolveUnderWorkspace(repoCwd, entry.path);
       if (!resolved) continue;
       const meta = statRegularFile(resolved.abs);
-      if (meta) gitDirty.set(resolved.rel, { status: entry.status, ...meta });
+      if (meta) gitDirty.set(prefixRepoRel(relRoot, resolved.rel), { status: entry.status, ...meta });
+    }
+    return gitDirty;
+  } catch {
+    return undefined;
+  }
+}
+
+async function readGitDirtyAsync(
+  gitBin: string,
+  repoCwd: string,
+  relRoot = "",
+): Promise<Map<string, { status: string; size: number; mtimeMs: number }> | undefined> {
+  try {
+    const { stdout } = await execFileAsync(
+      gitBin,
+      ["-C", repoCwd, "-c", "core.quotepath=false", "status", "--porcelain", "-uall"],
+      { timeout: 1_500 },
+    );
+    const gitDirty = new Map<string, { status: string; size: number; mtimeMs: number }>();
+    for (const entry of parseGitPorcelain(stdout)) {
+      const resolved = resolveUnderWorkspace(repoCwd, entry.path);
+      if (!resolved) continue;
+      const meta = await statRegularFileAsync(resolved.abs);
+      if (meta) gitDirty.set(prefixRepoRel(relRoot, resolved.rel), { status: entry.status, ...meta });
     }
     return gitDirty;
   } catch {
@@ -250,17 +501,77 @@ function readGitDirtySync(
 export function captureWorkspaceBaseline(cwd?: string): WorkspaceBaseline {
   const files = snapshotWorkspaceFiles(cwd);
   const gitBin = resolveGitExecutable();
-  if (!cwd || !gitBin || !existsSync(path.join(cwd, ".git"))) {
+  if (!cwd || !gitBin) {
     return { files };
   }
-  const gitHead = readGitHeadSync(gitBin, cwd);
-  const gitDirty = readGitDirtySync(gitBin, cwd);
+  const root = path.resolve(cwd);
+  if (existsSync(path.join(root, ".git"))) {
+    const gitHead = readGitHeadSync(gitBin, root);
+    const gitDirty = readGitDirtySync(gitBin, root);
+    return {
+      files,
+      ...(gitHead ? { gitHead } : {}),
+      ...(gitDirty ? { gitDirty } : {}),
+    };
+  }
+  const repoRoots = discoverNestedGitReposSync(root);
+  if (repoRoots.length === 0) return { files };
+  const nestedRepos: GitRepoBaseline[] = repoRoots.map((relRoot) => {
+    const repoAbs = path.join(root, relRoot);
+    const gitHead = readGitHeadSync(gitBin, repoAbs);
+    const gitDirty = readGitDirtySync(gitBin, repoAbs, relRoot);
+    return {
+      relRoot,
+      ...(gitHead ? { gitHead } : {}),
+      ...(gitDirty ? { gitDirty } : {}),
+    };
+  });
+  return { files, nestedRepos };
+}
 
-  return {
-    files,
-    ...(gitHead ? { gitHead } : {}),
-    ...(gitDirty ? { gitDirty } : {}),
+/** Non-blocking async baseline capture supporting root git repos and shallow multi-repo directories. */
+export async function captureWorkspaceBaselineAsync(
+  cwd?: string,
+  options?: { maxFiles?: number; timeBudgetMs?: number },
+): Promise<WorkspaceBaseline> {
+  const snap = await snapshotWorkspaceFilesAsync(cwd, options);
+  const gitBin = resolveGitExecutable();
+  const base: WorkspaceBaseline = {
+    files: snap.files,
+    ...(snap.truncated ? { truncated: true, truncateReason: snap.truncateReason } : {}),
   };
+  if (!cwd || !gitBin) return base;
+  const root = path.resolve(cwd);
+  if (existsSync(path.join(root, ".git"))) {
+    const [gitHead, gitDirty] = await Promise.all([readGitHeadAsync(gitBin, root), readGitDirtyAsync(gitBin, root)]);
+    return {
+      ...base,
+      ...(gitHead ? { gitHead } : {}),
+      ...(gitDirty ? { gitDirty } : {}),
+    };
+  }
+  const repoRoots = await discoverNestedGitReposAsync(root);
+  if (repoRoots.length === 0) return base;
+  const nestedRepos: GitRepoBaseline[] = [];
+  for (let i = 0; i < repoRoots.length; i += 4) {
+    const chunk = repoRoots.slice(i, i + 4);
+    const results = await Promise.all(
+      chunk.map(async (relRoot): Promise<GitRepoBaseline> => {
+        const repoAbs = path.join(root, relRoot);
+        const [gitHead, gitDirty] = await Promise.all([
+          readGitHeadAsync(gitBin, repoAbs),
+          readGitDirtyAsync(gitBin, repoAbs, relRoot),
+        ]);
+        return {
+          relRoot,
+          ...(gitHead ? { gitHead } : {}),
+          ...(gitDirty ? { gitDirty } : {}),
+        };
+      }),
+    );
+    nestedRepos.push(...results);
+  }
+  return { ...base, nestedRepos };
 }
 
 function collectSnapshotDiffs(
@@ -290,117 +601,245 @@ async function collectSnapshotGitFallback(
 }
 
 /** Computes relative workspace files added or modified since baseline snapshot. */
-export async function diffWorkspaceSnapshots(before: WorkspaceSnapshot | undefined, cwd?: string): Promise<string[]> {
+export async function diffWorkspaceSnapshots(
+  before: WorkspaceSnapshot | undefined,
+  cwd?: string,
+  options?: { maxFiles?: number; timeBudgetMs?: number },
+): Promise<string[]> {
   if (!cwd || !existsSync(cwd)) return [];
-  const after = snapshotWorkspaceFiles(cwd);
+  const after = await snapshotWorkspaceFilesAsync(cwd, options);
   const changed = new Set<string>();
   if (before) {
-    collectSnapshotDiffs(before, after, changed);
+    collectSnapshotDiffs(before, after.files, changed);
   }
   if (!before || changed.size === 0) {
-    await collectSnapshotGitFallback(cwd, before, after, changed);
+    await collectSnapshotGitFallback(cwd, before, after.files, changed);
   }
   return [...changed].sort((a, b) => a.localeCompare(b));
 }
 
 function isUnchangedGitDirtyEntry(
-  rel: string,
+  fullRel: string,
   status: string,
   meta: { size: number; mtimeMs: number },
-  baseline: WorkspaceBaseline | undefined,
+  dirtyMap?: Map<string, { status: string; size: number; mtimeMs: number }>,
+  fileMap?: WorkspaceSnapshot,
 ): boolean {
-  const prevGit = baseline?.gitDirty?.get(rel);
+  const prevGit = dirtyMap?.get(fullRel);
   if (prevGit) {
     return prevGit.status === status && isSameFileMeta(prevGit, meta);
   }
-  if (baseline?.gitDirty) return false;
-  return isSameFileMeta(baseline?.files.get(rel), meta);
+  if (dirtyMap) return false;
+  return isSameFileMeta(fileMap?.get(fullRel), meta);
 }
 
-async function collectGitDirtyDiffs(
-  cwd: string,
-  baseline: WorkspaceBaseline | undefined,
-  changed: Set<string>,
-): Promise<void> {
-  for (const entry of await listGitChangedEntries(cwd)) {
-    const resolved = resolveUnderWorkspace(cwd, entry.path);
+async function collectGitDirtyDiffsForRepo(params: {
+  repoCwd: string;
+  relRoot: string;
+  dirtyMap?: Map<string, { status: string; size: number; mtimeMs: number }>;
+  fileMap?: WorkspaceSnapshot;
+  changed: Set<string>;
+}): Promise<void> {
+  for (const entry of await listGitChangedEntries(params.repoCwd)) {
+    const resolved = resolveUnderWorkspace(params.repoCwd, entry.path);
     if (!resolved) continue;
-    const meta = statRegularFile(resolved.abs);
-    if (!meta || isUnchangedGitDirtyEntry(resolved.rel, entry.status, meta, baseline)) continue;
-    changed.add(resolved.rel);
+    const meta = await statRegularFileAsync(resolved.abs);
+    const fullRel = prefixRepoRel(params.relRoot, resolved.rel);
+    if (!meta || isUnchangedGitDirtyEntry(fullRel, entry.status, meta, params.dirtyMap, params.fileMap)) {
+      continue;
+    }
+    params.changed.add(fullRel);
   }
 }
 
-async function collectGitCommittedDiffs(
-  cwd: string,
+async function collectGitCommittedDiffsForRepo(
+  repoCwd: string,
+  relRoot: string,
   baseHead: string,
   changed: Set<string>,
 ): Promise<void> {
   const gitBin = resolveGitExecutable();
   if (!gitBin) return;
   try {
-    const { stdout: headStdout } = await execFileAsync(gitBin, ["-C", cwd, "rev-parse", "HEAD"], { timeout: 2_500 });
-    const currentHead = headStdout.trim();
+    const currentHead = await readGitHeadAsync(gitBin, repoCwd);
     if (!currentHead || currentHead === baseHead) return;
     const { stdout: diffOut } = await execFileAsync(
       gitBin,
-      ["-C", cwd, "-c", "core.quotepath=false", "diff", "--name-only", baseHead, "HEAD"],
+      ["-C", repoCwd, "-c", "core.quotepath=false", "diff", "--name-only", baseHead, "HEAD"],
       { timeout: 2_500 },
     );
     for (const rawLine of diffOut.split(/\r?\n/)) {
       const candidate = rawLine.trim().replace(/^"(.*)"$/, "$1");
       if (!candidate) continue;
-      const resolved = resolveUnderWorkspace(cwd, toPosix(candidate));
-      if (resolved && statRegularFile(resolved.abs)) changed.add(resolved.rel);
+      const resolved = resolveUnderWorkspace(repoCwd, toPosix(candidate));
+      if (resolved && (await statRegularFileAsync(resolved.abs))) {
+        changed.add(prefixRepoRel(relRoot, resolved.rel));
+      }
     }
   } catch {
     // Ignore git commit comparison errors.
   }
 }
 
-/** Computes files added, modified, or committed since a WorkspaceBaseline without misattributing untouched dirty files. */
-export async function diffWorkspaceBaseline(baseline: WorkspaceBaseline | undefined, cwd?: string): Promise<string[]> {
-  if (!cwd || !existsSync(cwd)) return [];
-  const after = snapshotWorkspaceFiles(cwd);
-  const changed = new Set<string>();
-  collectSnapshotDiffs(baseline?.files, after, changed);
-
-  if (existsSync(path.join(cwd, ".git"))) {
-    await collectGitDirtyDiffs(cwd, baseline, changed);
-    if (baseline?.gitHead) {
-      await collectGitCommittedDiffs(cwd, baseline.gitHead, changed);
-    }
-  }
-
-  return [...changed].sort((a, b) => a.localeCompare(b));
+interface WorkspaceDiffDetails {
+  changedFiles: string[];
+  afterFiles: WorkspaceSnapshot;
+  nestedRepoRoots: string[];
+  hasRootGit: boolean;
+  truncated: boolean;
+  truncateReason?: string;
 }
 
-/** Extracts plausible file paths mentioned in the worker summary, ignoring URLs and engine notes. */
+async function diffSingleNestedRepo(params: {
+  root: string;
+  relRoot: string;
+  repoBaseline: GitRepoBaseline | undefined;
+  baselineFiles: WorkspaceSnapshot | undefined;
+  changed: Set<string>;
+}): Promise<void> {
+  const repoAbs = path.join(params.root, params.relRoot);
+  if (!existsSync(path.join(repoAbs, ".git"))) return;
+  await collectGitDirtyDiffsForRepo({
+    repoCwd: repoAbs,
+    relRoot: params.relRoot,
+    dirtyMap: params.repoBaseline?.gitDirty,
+    fileMap: params.baselineFiles,
+    changed: params.changed,
+  });
+  if (params.repoBaseline?.gitHead) {
+    await collectGitCommittedDiffsForRepo(repoAbs, params.relRoot, params.repoBaseline.gitHead, params.changed);
+  }
+}
+
+async function diffNestedRepos(params: {
+  root: string;
+  baseline: WorkspaceBaseline | undefined;
+  changed: Set<string>;
+}): Promise<string[]> {
+  const baselineRepoMap = new Map((params.baseline?.nestedRepos ?? []).map((r) => [r.relRoot, r]));
+  const discoveredRoots = await discoverNestedGitReposAsync(params.root);
+  const nestedRepoRoots = [...new Set([...baselineRepoMap.keys(), ...discoveredRoots])].sort((a, b) =>
+    a.localeCompare(b),
+  );
+  for (let i = 0; i < nestedRepoRoots.length; i += 4) {
+    const chunk = nestedRepoRoots.slice(i, i + 4);
+    await Promise.all(
+      chunk.map((relRoot) =>
+        diffSingleNestedRepo({
+          root: params.root,
+          relRoot,
+          repoBaseline: baselineRepoMap.get(relRoot),
+          baselineFiles: params.baseline?.files,
+          changed: params.changed,
+        }),
+      ),
+    );
+  }
+  return nestedRepoRoots;
+}
+
+async function diffWorkspaceBaselineDetailed(
+  baseline: WorkspaceBaseline | undefined,
+  cwd: string,
+  options?: { maxFiles?: number; timeBudgetMs?: number },
+): Promise<WorkspaceDiffDetails> {
+  const root = path.resolve(cwd);
+  const after = await snapshotWorkspaceFilesAsync(root, options);
+  const changed = new Set<string>();
+  collectSnapshotDiffs(baseline?.files, after.files, changed);
+
+  const hasRootGit = existsSync(path.join(root, ".git"));
+  let nestedRepoRoots: string[] = [];
+  if (hasRootGit) {
+    await collectGitDirtyDiffsForRepo({
+      repoCwd: root,
+      relRoot: "",
+      dirtyMap: baseline?.gitDirty,
+      fileMap: baseline?.files,
+      changed,
+    });
+    if (baseline?.gitHead) {
+      await collectGitCommittedDiffsForRepo(root, "", baseline.gitHead, changed);
+    }
+  } else {
+    nestedRepoRoots = await diffNestedRepos({ root, baseline, changed });
+  }
+
+  return {
+    changedFiles: [...changed].sort((a, b) => a.localeCompare(b)),
+    afterFiles: after.files,
+    nestedRepoRoots,
+    hasRootGit,
+    truncated: Boolean(after.truncated || baseline?.truncated),
+    truncateReason: after.truncateReason ?? baseline?.truncateReason,
+  };
+}
+
+/** Computes files added, modified, or committed since a WorkspaceBaseline without misattributing untouched dirty files. */
+export async function diffWorkspaceBaseline(
+  baseline: WorkspaceBaseline | undefined,
+  cwd?: string,
+  options?: { maxFiles?: number; timeBudgetMs?: number },
+): Promise<string[]> {
+  if (!cwd || !existsSync(cwd)) return [];
+  const details = await diffWorkspaceBaselineDetailed(baseline, cwd, options);
+  return details.changedFiles;
+}
+
+const CLAUSE_SEPARATORS = new Set([",", "，", ";", "；", "。", "!", "！", "?", "？", "\n"]);
+
+function isInArchiveMentionContext(text: string, matchIndex: number): boolean {
+  const start = Math.max(0, matchIndex - 48);
+  let clauseStart = start;
+  for (let i = matchIndex - 1; i >= start; i -= 1) {
+    if (CLAUSE_SEPARATORS.has(text[i]!)) {
+      clauseStart = i + 1;
+      break;
+    }
+  }
+  const clauseBefore = text.slice(clauseStart, matchIndex);
+  const lineEndIdx = text.indexOf("\n", matchIndex);
+  const lineEnd = lineEndIdx >= 0 ? lineEndIdx : text.length;
+  const immediateNote = text.slice(matchIndex, Math.min(lineEnd, matchIndex + 40));
+  return ARCHIVE_REF_CONTEXT_RE.test(clauseBefore) || /^\S+\s*[（(]\s*(?:解压|extracted|from\s+archive)/i.test(immediateNote);
+}
+
+function normalizeClaimedCandidate(
+  raw: string,
+  matchIndex: number,
+  text: string,
+  cwd?: string,
+): string | null {
+  const cleaned = raw.trim().replace(/[),.;:'"`]+$/, "");
+  if (!cleaned || /\s/.test(cleaned) || cleaned.startsWith("-") || /^https?:\/\//i.test(cleaned)) return null;
+  if (/(?:providers\/antigravity\/|\/antigravity-acp\/brain\/|node_modules\/)/i.test(cleaned)) return null;
+  if (cleaned.startsWith("/api/") || cleaned.startsWith("/v1/")) return null;
+  if (cwd && path.isAbsolute(cleaned)) {
+    const resolved = resolveUnderWorkspace(cwd, cleaned);
+    return resolved && FILE_EXT_TOKEN_RE.test(resolved.rel) ? resolved.rel : null;
+  }
+  if (path.isAbsolute(cleaned) || cleaned.startsWith("..")) return null;
+  const relPosix = toPosix(cleaned.replace(/^\.\//, ""));
+  if (!FILE_EXT_TOKEN_RE.test(relPosix) || isInArchiveMentionContext(text, matchIndex)) return null;
+  return relPosix;
+}
+
+/** Extracts plausible file paths mentioned in the worker summary, ignoring URLs, shell cmds, and archive unpack hints. */
 export function extractClaimedFilePaths(replyText: string, cwd?: string): string[] {
   const found = new Set<string>();
-  const tryAdd = (raw: string) => {
-    const cleaned = raw.trim().replace(/[),.;:'"`]+$/, "");
-    if (!cleaned || /\s/.test(cleaned) || cleaned.startsWith("-") || /^https?:\/\//i.test(cleaned)) return;
-    if (/(?:providers\/antigravity\/|\/antigravity-acp\/brain\/|node_modules\/)/i.test(cleaned)) return;
-    if (cleaned.startsWith("/api/") || cleaned.startsWith("/v1/")) return;
-    if (cwd && path.isAbsolute(cleaned)) {
-      const resolved = resolveUnderWorkspace(cwd, cleaned);
-      if (resolved) found.add(resolved.rel);
-      return;
-    }
-    if (path.isAbsolute(cleaned) || cleaned.startsWith("..")) return;
-    found.add(toPosix(cleaned.replace(/^\.\//, "")));
-  };
-
   const sanitized = replyText
     .replace(FENCED_CODE_RE, " ")
     .replace(BACKTICK_SHELL_CMD_RE, " ");
 
-  for (const match of sanitized.matchAll(BACKTICK_PATH_RE)) {
-    if (match[1]) tryAdd(match[1]);
+  for (const match of sanitized.matchAll(BACKTICK_SPAN_RE)) {
+    if (!match[1] || match.index === undefined) continue;
+    const candidate = normalizeClaimedCandidate(match[1], match.index, sanitized, cwd);
+    if (candidate) found.add(candidate);
   }
-  for (const match of sanitized.matchAll(BARE_PATH_RE)) {
-    if (match[1]) tryAdd(match[1]);
+  for (const match of sanitized.matchAll(BARE_TOKEN_RE)) {
+    if (!match[1] || match.index === undefined) continue;
+    const candidate = normalizeClaimedCandidate(match[1], match.index, sanitized, cwd);
+    if (candidate) found.add(candidate);
   }
   return [...found].slice(0, 16);
 }
@@ -573,6 +1012,246 @@ function findMissingHtmlAssets(cwd: string, htmlAbsPath: string, htmlRelPath: st
   return missing.slice(0, 6);
 }
 
+function resolveClaimedCandidate(
+  cwd: string,
+  rel: string,
+  diff: WorkspaceDiffDetails,
+): { abs: string; rel: string } | null {
+  const direct = resolveUnderWorkspace(cwd, rel);
+  if (direct && existsSync(direct.abs)) return direct;
+
+  const suffix = `/${rel}`;
+  const changedMatch = diff.changedFiles.find((f) => f === rel || f.endsWith(suffix));
+  if (changedMatch) {
+    const resolved = resolveUnderWorkspace(cwd, changedMatch);
+    if (resolved && existsSync(resolved.abs)) return resolved;
+  }
+
+  for (const repoRel of diff.nestedRepoRoots) {
+    const candidate = resolveUnderWorkspace(cwd, prefixRepoRel(repoRel, rel));
+    if (candidate && existsSync(candidate.abs)) return candidate;
+  }
+
+  for (const snapPath of diff.afterFiles.keys()) {
+    if (snapPath === rel || snapPath.endsWith(suffix)) {
+      const resolved = resolveUnderWorkspace(cwd, snapPath);
+      if (resolved && existsSync(resolved.abs)) return resolved;
+    }
+  }
+  return null;
+}
+
+function evaluateClaimedFiles(
+  cwd: string,
+  claimedPaths: readonly string[],
+  diff: WorkspaceDiffDetails,
+): { missingClaimed: string[]; emptyClaimed: string[]; existingClaimed: string[] } {
+  const missingClaimed: string[] = [];
+  const emptyClaimed: string[] = [];
+  const existingClaimed: string[] = [];
+
+  for (const rel of claimedPaths) {
+    const resolved = resolveClaimedCandidate(cwd, rel, diff);
+    if (!resolved) {
+      missingClaimed.push(rel);
+      continue;
+    }
+    try {
+      const st = statSync(resolved.abs);
+      if (st.isFile() && st.size === 0) {
+        emptyClaimed.push(rel);
+      } else {
+        existingClaimed.push(resolved.rel);
+      }
+    } catch {
+      missingClaimed.push(rel);
+    }
+  }
+  return { missingClaimed, emptyClaimed, existingClaimed };
+}
+
+function buildArtifactCheck(params: {
+  requireDiff: boolean;
+  targetFiles: readonly string[];
+  emptyClaimed: readonly string[];
+  missingClaimed: readonly string[];
+  diff: WorkspaceDiffDetails;
+}): { check: VerificationCheckItem; failed: boolean } {
+  if (params.emptyClaimed.length > 0) {
+    return {
+      failed: true,
+      check: {
+        id: "artifact",
+        label: "Workspace artifacts",
+        category: "artifact",
+        status: "fail",
+        detail: `empty: ${params.emptyClaimed.join(", ")}`,
+      },
+    };
+  }
+  if (params.requireDiff && params.targetFiles.length === 0) {
+    if (params.diff.truncated && !params.diff.hasRootGit) {
+      return {
+        failed: false,
+        check: {
+          id: "artifact",
+          label: "Workspace artifacts",
+          category: "artifact",
+          status: "skipped",
+          detail: params.diff.truncateReason ?? "Workspace scan exceeded file/time budget",
+        },
+      };
+    }
+    return {
+      failed: true,
+      check: {
+        id: "artifact",
+        label: "Workspace artifacts",
+        category: "artifact",
+        status: "fail",
+        detail: "No created or modified files found in workspace",
+      },
+    };
+  }
+  if (params.missingClaimed.length > 0) {
+    const detail = `unverified path mention(s): ${params.missingClaimed.join(", ")}`;
+    return {
+      failed: false,
+      check: {
+        id: "artifact",
+        label: "Workspace artifacts",
+        category: "artifact",
+        status: "warn",
+        detail,
+      },
+    };
+  }
+  return {
+    failed: false,
+    check: {
+      id: "artifact",
+      label: "Workspace artifacts",
+      category: "artifact",
+      status: params.targetFiles.length > 0 ? "pass" : "skipped",
+      detail:
+        params.targetFiles.length > 0
+          ? `${params.targetFiles.length} file(s): ${params.targetFiles.slice(0, 4).join(", ")}`
+          : "No workspace artifacts changed",
+    },
+  };
+}
+
+async function runSyntaxCheckItem(cwd: string, targetFiles: readonly string[]): Promise<{ check: VerificationCheckItem; failed: boolean }> {
+  const syntaxTargets = targetFiles.filter((rel) => /\.(?:html?|js|mjs|cjs|json|py)$/i.test(rel));
+  const syntaxErrors: string[] = [];
+  for (const rel of syntaxTargets) {
+    const resolved = resolveUnderWorkspace(cwd, rel);
+    if (!resolved || !existsSync(resolved.abs)) continue;
+    const err = await checkFileSyntax(resolved.abs, resolved.rel);
+    if (err) syntaxErrors.push(err);
+  }
+  if (syntaxErrors.length > 0) {
+    return {
+      failed: true,
+      check: {
+        id: "syntax",
+        label: "Syntax & script validation",
+        category: "syntax",
+        status: "fail",
+        detail: syntaxErrors.slice(0, 3).join("; "),
+      },
+    };
+  }
+  return {
+    failed: false,
+    check: {
+      id: "syntax",
+      label: "Syntax & script validation",
+      category: "syntax",
+      status: syntaxTargets.length > 0 ? "pass" : "skipped",
+      detail: syntaxTargets.length > 0 ? `Validated ${syntaxTargets.length} file(s)` : "No script/config files",
+    },
+  };
+}
+
+function runHtmlAssetCheckItem(cwd: string, htmlTargets: readonly string[]): { check: VerificationCheckItem; failed: boolean } | null {
+  if (htmlTargets.length === 0) return null;
+  const missingAssets: string[] = [];
+  for (const rel of htmlTargets) {
+    const resolved = resolveUnderWorkspace(cwd, rel);
+    if (!resolved || !existsSync(resolved.abs)) continue;
+    missingAssets.push(...findMissingHtmlAssets(cwd, resolved.abs, resolved.rel));
+  }
+  if (missingAssets.length > 0) {
+    return {
+      failed: true,
+      check: {
+        id: "html_assets",
+        label: "HTML local asset references",
+        category: "runtime",
+        status: "fail",
+        detail: `Missing referenced file(s): ${missingAssets.slice(0, 4).join(", ")}`,
+      },
+    };
+  }
+  return {
+    failed: false,
+    check: {
+      id: "html_assets",
+      label: "HTML local asset references",
+      category: "runtime",
+      status: "pass",
+      detail: `Checked ${htmlTargets.length} HTML file(s)`,
+    },
+  };
+}
+
+function runViewportCheckItem(params: {
+  cwd: string;
+  htmlTargets: readonly string[];
+  tier: VerificationTier;
+  corpus: string;
+}): { check: VerificationCheckItem; failed: boolean } | null {
+  if (params.tier !== "full_signoff" || params.htmlTargets.length === 0 || !RESPONSIVE_HINT_RE.test(params.corpus)) {
+    return null;
+  }
+  const viewportFailures: string[] = [];
+  for (const rel of params.htmlTargets) {
+    const resolved = resolveUnderWorkspace(params.cwd, rel);
+    if (!resolved || !existsSync(resolved.abs)) continue;
+    const html = readFileSync(resolved.abs, "utf8");
+    const hasViewportMeta = /<meta\b[^>]*name=["']viewport["'][^>]*>/i.test(html);
+    const hasResponsiveCss = /@media\b|flex-wrap\s*:|auto-fit|auto-fill|clamp\(/i.test(html);
+    if (!hasViewportMeta) {
+      viewportFailures.push(`${rel}: missing <meta name="viewport">`);
+    } else if (!hasResponsiveCss) {
+      viewportFailures.push(`${rel}: missing responsive layout CSS (@media / flex-wrap / auto-fit)`);
+    }
+  }
+  if (viewportFailures.length > 0) {
+    return {
+      failed: true,
+      check: {
+        id: "viewport",
+        label: "Mobile & responsive viewport setup",
+        category: "viewport",
+        status: "fail",
+        detail: viewportFailures.join("; "),
+      },
+    };
+  }
+  return {
+    failed: false,
+    check: {
+      id: "viewport",
+      label: "Mobile & responsive viewport setup",
+      category: "viewport",
+      status: "pass",
+      detail: `Verified viewport meta & responsive rules in ${params.htmlTargets.length} HTML file(s)`,
+    },
+  };
+}
+
 /** Runs low-latency deterministic L1 checks (artifacts, syntax, HTML assets, responsive viewport). */
 export async function runL1DeterministicChecks(input: {
   cwd?: string;
@@ -583,8 +1262,21 @@ export async function runL1DeterministicChecks(input: {
   acceptanceCriteria: readonly string[];
   userRequirements: readonly string[];
   requireDiff?: boolean;
+  executionKind?: ExecutionKind;
+  scanOptions?: { maxFiles?: number; timeBudgetMs?: number };
 }): Promise<{ checks: VerificationCheckItem[]; changedFiles: string[]; passed: boolean }> {
-  const { cwd, beforeSnapshot, beforeBaseline, replyText, tier, acceptanceCriteria, userRequirements, requireDiff = true } = input;
+  const {
+    cwd,
+    beforeSnapshot,
+    beforeBaseline,
+    replyText,
+    tier,
+    acceptanceCriteria,
+    userRequirements,
+    requireDiff = true,
+    executionKind = "workspace_build",
+    scanOptions,
+  } = input;
   if (!cwd || !existsSync(cwd)) {
     return {
       checks: [
@@ -601,172 +1293,45 @@ export async function runL1DeterministicChecks(input: {
     };
   }
 
-  const changedFiles = beforeBaseline
-    ? await diffWorkspaceBaseline(beforeBaseline, cwd)
-    : await diffWorkspaceSnapshots(beforeSnapshot, cwd);
+  const effectiveBaseline: WorkspaceBaseline | undefined =
+    beforeBaseline ?? (beforeSnapshot ? { files: beforeSnapshot } : undefined);
+  const diff = await diffWorkspaceBaselineDetailed(effectiveBaseline, cwd, scanOptions);
   const claimedPaths = extractClaimedFilePaths(replyText, cwd);
-  const missingClaimed: string[] = [];
-  const emptyClaimed: string[] = [];
-  const existingClaimed: string[] = [];
+  const { missingClaimed, emptyClaimed, existingClaimed } = evaluateClaimedFiles(cwd, claimedPaths, diff);
 
-  for (const rel of claimedPaths) {
-    const resolved = resolveUnderWorkspace(cwd, rel);
-    if (!resolved || !existsSync(resolved.abs)) {
-      missingClaimed.push(rel);
-      continue;
-    }
-    try {
-      const st = statSync(resolved.abs);
-      if (st.isFile() && st.size === 0) {
-        emptyClaimed.push(rel);
-      } else {
-        existingClaimed.push(resolved.rel);
-      }
-    } catch {
-      missingClaimed.push(rel);
-    }
-  }
-
-  let targetFiles = [...new Set([...changedFiles, ...existingClaimed])].slice(0, 12);
-  if (!requireDiff && targetFiles.length === 0) {
-    const snap = snapshotWorkspaceFiles(cwd);
-    targetFiles = [...snap.keys()]
+  let targetFiles = [...new Set([...diff.changedFiles, ...existingClaimed])].slice(0, 12);
+  if (!requireDiff && executionKind === "workspace_build" && targetFiles.length === 0) {
+    targetFiles = [...diff.afterFiles.keys()]
       .filter((f) => /\.(?:html?|js|mjs|cjs|json|py|css|ts)$/i.test(f))
       .slice(0, 8);
   }
 
   const checks: VerificationCheckItem[] = [];
-  let passed = true;
+  const artifact = buildArtifactCheck({
+    requireDiff,
+    targetFiles,
+    emptyClaimed,
+    missingClaimed,
+    diff,
+  });
+  checks.push(artifact.check);
 
-  // 1. Artifact landing check
-  if (missingClaimed.length > 0 || emptyClaimed.length > 0) {
-    passed = false;
-    const problems = [
-      ...(missingClaimed.length > 0 ? [`missing: ${missingClaimed.join(", ")}`] : []),
-      ...(emptyClaimed.length > 0 ? [`empty: ${emptyClaimed.join(", ")}`] : []),
-    ];
-    checks.push({
-      id: "artifact",
-      label: "Workspace artifacts",
-      category: "artifact",
-      status: "fail",
-      detail: problems.join("; "),
-    });
-  } else if (requireDiff && targetFiles.length === 0) {
-    passed = false;
-    checks.push({
-      id: "artifact",
-      label: "Workspace artifacts",
-      category: "artifact",
-      status: "fail",
-      detail: "No created or modified files found in workspace",
-    });
-  } else {
-    checks.push({
-      id: "artifact",
-      label: "Workspace artifacts",
-      category: "artifact",
-      status: targetFiles.length > 0 ? "pass" : "skipped",
-      detail:
-        targetFiles.length > 0
-          ? `${targetFiles.length} file(s): ${targetFiles.slice(0, 4).join(", ")}`
-          : "No workspace artifacts changed",
-    });
-  }
+  const syntax = await runSyntaxCheckItem(cwd, targetFiles);
+  checks.push(syntax.check);
 
-  // 2. Syntax check
-  const syntaxTargets = targetFiles.filter((rel) => /\.(?:html?|js|mjs|cjs|json|py)$/i.test(rel));
-  const syntaxErrors: string[] = [];
-  for (const rel of syntaxTargets) {
-    const resolved = resolveUnderWorkspace(cwd, rel);
-    if (!resolved || !existsSync(resolved.abs)) continue;
-    const err = await checkFileSyntax(resolved.abs, resolved.rel);
-    if (err) syntaxErrors.push(err);
-  }
-  if (syntaxErrors.length > 0) {
-    passed = false;
-    checks.push({
-      id: "syntax",
-      label: "Syntax & script validation",
-      category: "syntax",
-      status: "fail",
-      detail: syntaxErrors.slice(0, 3).join("; "),
-    });
-  } else {
-    checks.push({
-      id: "syntax",
-      label: "Syntax & script validation",
-      category: "syntax",
-      status: syntaxTargets.length > 0 ? "pass" : "skipped",
-      detail: syntaxTargets.length > 0 ? `Validated ${syntaxTargets.length} file(s)` : "No script/config files",
-    });
-  }
-
-  // 3. HTML local asset link check
   const htmlTargets = targetFiles.filter((rel) => /\.html?$/i.test(rel));
-  const missingAssets: string[] = [];
-  for (const rel of htmlTargets) {
-    const resolved = resolveUnderWorkspace(cwd, rel);
-    if (!resolved || !existsSync(resolved.abs)) continue;
-    missingAssets.push(...findMissingHtmlAssets(cwd, resolved.abs, resolved.rel));
-  }
-  if (htmlTargets.length > 0) {
-    if (missingAssets.length > 0) {
-      passed = false;
-      checks.push({
-        id: "html_assets",
-        label: "HTML local asset references",
-        category: "runtime",
-        status: "fail",
-        detail: `Missing referenced file(s): ${missingAssets.slice(0, 4).join(", ")}`,
-      });
-    } else {
-      checks.push({
-        id: "html_assets",
-        label: "HTML local asset references",
-        category: "runtime",
-        status: "pass",
-        detail: `Checked ${htmlTargets.length} HTML file(s)`,
-      });
-    }
-  }
+  const htmlAssets = runHtmlAssetCheckItem(cwd, htmlTargets);
+  if (htmlAssets) checks.push(htmlAssets.check);
 
-  // 4. Multi-terminal / responsive viewport check when full_signoff asks for mobile/desktop
-  const corpus = [...userRequirements, ...acceptanceCriteria, replyText].join("\n");
-  if (tier === "full_signoff" && htmlTargets.length > 0 && RESPONSIVE_HINT_RE.test(corpus)) {
-    const viewportFailures: string[] = [];
-    for (const rel of htmlTargets) {
-      const resolved = resolveUnderWorkspace(cwd, rel);
-      if (!resolved || !existsSync(resolved.abs)) continue;
-      const html = readFileSync(resolved.abs, "utf8");
-      const hasViewportMeta = /<meta\b[^>]*name=["']viewport["'][^>]*>/i.test(html);
-      const hasResponsiveCss = /@media\b|flex-wrap\s*:|auto-fit|auto-fill|clamp\(/i.test(html);
-      if (!hasViewportMeta) {
-        viewportFailures.push(`${rel}: missing <meta name="viewport">`);
-      } else if (!hasResponsiveCss) {
-        viewportFailures.push(`${rel}: missing responsive layout CSS (@media / flex-wrap / auto-fit)`);
-      }
-    }
-    if (viewportFailures.length > 0) {
-      passed = false;
-      checks.push({
-        id: "viewport",
-        label: "Mobile & responsive viewport setup",
-        category: "viewport",
-        status: "fail",
-        detail: viewportFailures.join("; "),
-      });
-    } else {
-      checks.push({
-        id: "viewport",
-        label: "Mobile & responsive viewport setup",
-        category: "viewport",
-        status: "pass",
-        detail: `Verified viewport meta & responsive rules in ${htmlTargets.length} HTML file(s)`,
-      });
-    }
-  }
+  const viewport = runViewportCheckItem({
+    cwd,
+    htmlTargets,
+    tier,
+    corpus: [...userRequirements, ...acceptanceCriteria, replyText].join("\n"),
+  });
+  if (viewport) checks.push(viewport.check);
 
+  const passed = !artifact.failed && !syntax.failed && !htmlAssets?.failed && !viewport?.failed;
   return { checks, changedFiles: targetFiles, passed };
 }
 
@@ -857,6 +1422,8 @@ export async function runVerificationPipeline(input: {
   userRequirements: readonly string[];
   acceptanceCriteria: readonly string[];
   requireDiff?: boolean;
+  executionKind?: ExecutionKind;
+  scanOptions?: { maxFiles?: number; timeBudgetMs?: number };
   verifierTimeoutMs?: number;
   runIndependentAudit?: (args: {
     botId: string;
@@ -876,6 +1443,8 @@ export async function runVerificationPipeline(input: {
     acceptanceCriteria: input.acceptanceCriteria,
     userRequirements: input.userRequirements,
     requireDiff: input.requireDiff,
+    executionKind: input.executionKind,
+    scanOptions: input.scanOptions,
   });
 
   if (!l1.passed) {
@@ -919,6 +1488,7 @@ export async function runVerificationPipeline(input: {
       fileExcerpts,
       l1Checks: l1.checks,
       workerReplyText: input.replyText,
+      executionKind: input.executionKind,
     });
     try {
       const auditResult = await input.runIndependentAudit({

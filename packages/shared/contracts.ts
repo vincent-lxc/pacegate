@@ -1,10 +1,11 @@
 import { z } from "zod";
-import type { AutoRouteDecision, TaskDifficulty, TurnExecutionPolicy, VerificationTier } from "./policy-schema.ts";
+import type { AutoRouteDecision, ExecutionKind, TaskDifficulty, TurnExecutionPolicy, VerificationTier } from "./policy-schema.ts";
 
 export {
   AutoRouteDecisionSchema,
   DifficultyEffortRuleSchema,
   EFFORT_LEVELS,
+  EXECUTION_KINDS,
   EngineGuardrailSchema,
   HarnessPolicyBundleSchema,
   HarnessTelemetryEventSchema,
@@ -20,6 +21,7 @@ export type {
   AutoRouteDecision,
   DifficultyEffortRule,
   EngineGuardrail,
+  ExecutionKind,
   HarnessEffortLevel,
   HarnessPolicyBundle,
   HarnessTelemetryEvent,
@@ -111,6 +113,8 @@ export interface SessionLifecycleDecision {
   needsIsolatedExecP?: number;
   taskDifficulty?: TaskDifficulty;
   taskDifficultyP?: number;
+  executionKind?: ExecutionKind;
+  executionKindP?: number;
   verificationTier?: VerificationTier;
   verificationTierP?: number;
   policyVersion?: string;
@@ -179,6 +183,8 @@ export interface IsolatedTaskCardState {
   workerThreadId: string;
   brief: string;
   triggerText?: string;
+  executionKind?: ExecutionKind;
+  startedAt?: number;
   status: IsolatedTaskStatus;
   checklist?: string | null;
   recentSteps: string[];
@@ -296,6 +302,7 @@ export interface HarnessHostAdapter {
   getRecentExchanges(threadId: string): Array<{ role: "user" | "assistant"; text: string }>;
   hasWorkspaceDiff(botId: string, threadId: string): boolean;
   getWorkspaceDir?(botId: string, threadId: string): string | undefined;
+  isWorkerAlive?(botId: string, workerThreadId: string): boolean;
   runIndependentAudit?(input: {
     botId: string;
     threadId: string;
@@ -372,6 +379,17 @@ export interface FeatureEvalRegistration {
 
 const SENSITIVE_FIELD_RE =
   /(?:api[_-]?key|secret|token|password|passphrase|authorization|cookie|private[_-]?key)/i;
+const STRICT_SENSITIVE_FIELD_RE =
+  /(?:api[_-]?key|secret|password|passphrase|authorization|cookie|private[_-]?key)/i;
+const TOKEN_COUNT_FIELD_RE =
+  /(?:^tokens$|tokens$|(?:context|window|input|output|total|prompt|completion|reasoning|cached?|budget|max)[_-]?tokens?$)/i;
+
+function shouldRedactField(key: string, value: unknown): boolean {
+  if (STRICT_SENSITIVE_FIELD_RE.test(key)) return true;
+  if (!SENSITIVE_FIELD_RE.test(key)) return false;
+  const isSafeNumericStat = (typeof value === "number" && Number.isFinite(value)) || value === null;
+  return !(isSafeNumericStat && TOKEN_COUNT_FIELD_RE.test(key));
+}
 
 /** Strips credential-like tokens and env secret assignments before any evaluation payload leaves the host. */
 export function redactSensitiveText(raw: string): string {
@@ -402,7 +420,7 @@ export function redactSensitivePayload<T>(value: T, depth = 0): T {
   if (typeof value === "object") {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = SENSITIVE_FIELD_RE.test(k) ? "[REDACTED]" : redactSensitivePayload(v, depth + 1);
+      out[k] = shouldRedactField(k, v) ? "[REDACTED]" : redactSensitivePayload(v, depth + 1);
     }
     return out as T;
   }

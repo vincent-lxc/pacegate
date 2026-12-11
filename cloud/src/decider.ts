@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { ExecutionKind } from "../../packages/shared/contracts.ts";
 import { DEFAULT_HARNESS_POLICY } from "../../packages/shared/default-policy.ts";
 import { evaluateTurnExecutionPolicy } from "../../packages/shared/policy-eval.ts";
 import type { HarnessPolicyBundle, TaskDifficulty, TurnExecutionPolicy } from "../../packages/shared/policy-schema.ts";
@@ -501,6 +502,31 @@ function isDifficulty(v: unknown): v is TaskDifficulty {
   return v === "trivial" || v === "standard" || v === "complex" || v === "deep_reasoning";
 }
 
+function isExecutionKind(v: unknown): v is ExecutionKind {
+  return v === "workspace_build" || v === "research_or_audit" || v === "interactive_or_coordination";
+}
+
+function resolveDifficultyFromAnswers(answers: Record<string, unknown>): {
+  difficulty: TaskDifficulty;
+  difficultyP: number;
+} {
+  const diffRaw = answers.taskDifficulty as { choice?: unknown; probabilities?: Record<string, unknown> } | undefined;
+  const isoRaw = answers.needsIsolatedExec as { noul?: unknown } | undefined;
+  const clarityRaw = answers.intentClarity as { choice?: unknown } | undefined;
+  if (isDifficulty(diffRaw?.choice)) {
+    const diffProbRaw = diffRaw.probabilities?.[diffRaw.choice];
+    const difficultyP = typeof diffProbRaw === "number" && Number.isFinite(diffProbRaw) ? diffProbRaw : 0.72;
+    return { difficulty: diffRaw.choice, difficultyP };
+  }
+  let difficulty: TaskDifficulty = "standard";
+  if (clarityRaw?.choice === "clear_small") {
+    difficulty = "trivial";
+  } else if (typeof isoRaw?.noul === "number" && isoRaw.noul >= 0.7) {
+    difficulty = "complex";
+  }
+  return { difficulty, difficultyP: 0.72 };
+}
+
 /**
  * Edge decision entry point: runs single-shot batched inference and evaluates the active
  * KV/default policy bundle to recommend a TurnExecutionPolicy.
@@ -551,19 +577,11 @@ export async function handleHarnessDecide(
   if (!cascade.ok) return cascade.response;
 
   const answers = (cascade.data.answers ?? {}) as Record<string, unknown>;
-  const diffRaw = answers.taskDifficulty as { choice?: unknown; probabilities?: Record<string, unknown> } | undefined;
   const isoRaw = answers.needsIsolatedExec as { noul?: unknown } | undefined;
   const clarityRaw = answers.intentClarity as { choice?: unknown } | undefined;
-
-  const difficulty: TaskDifficulty = isDifficulty(diffRaw?.choice)
-    ? diffRaw.choice
-    : clarityRaw?.choice === "clear_small"
-      ? "trivial"
-      : typeof isoRaw?.noul === "number" && isoRaw.noul >= 0.7
-        ? "complex"
-        : "standard";
-  const diffProbRaw = isDifficulty(diffRaw?.choice) ? diffRaw.probabilities?.[diffRaw.choice] : undefined;
-  const difficultyP = typeof diffProbRaw === "number" && Number.isFinite(diffProbRaw) ? diffProbRaw : 0.72;
+  const kindRaw = answers.executionKind as { choice?: unknown } | undefined;
+  const executionKind: ExecutionKind = isExecutionKind(kindRaw?.choice) ? kindRaw.choice : "workspace_build";
+  const { difficulty, difficultyP } = resolveDifficultyFromAnswers(answers);
 
   let recommendedPolicy: TurnExecutionPolicy | undefined;
   if (parsed.data.runtime) {
@@ -571,10 +589,12 @@ export async function handleHarnessDecide(
     const stateObj = isPlainObject(parsed.data.state) ? parsed.data.state : undefined;
     const hasExistingProject =
       typeof stateObj?.hasExistingProject === "boolean" ? stateObj.hasExistingProject : undefined;
-    const scope: "intra_thread" | "isolated_worker" =
-      typeof isoRaw?.noul === "number" && isoRaw.noul >= 0.65 && clarityRaw?.choice === "clear_actionable"
-        ? "isolated_worker"
-        : "intra_thread";
+    const isActionableIso =
+      executionKind !== "interactive_or_coordination" &&
+      typeof isoRaw?.noul === "number" &&
+      isoRaw.noul >= 0.78 &&
+      clarityRaw?.choice === "clear_actionable";
+    const scope: "intra_thread" | "isolated_worker" = isActionableIso ? "isolated_worker" : "intra_thread";
     const profile = policy.models.find((m) => m.id === rt.model.replace(/\+priority$/i, ""));
     recommendedPolicy = evaluateTurnExecutionPolicy({
       policy: policy ?? fallbackPolicy,
@@ -593,6 +613,7 @@ export async function handleHarnessDecide(
       offeredVariants: profile?.variants,
       supportsModelVariants: Boolean(profile?.variants?.length),
       ...(hasExistingProject !== undefined ? { hasExistingProject } : {}),
+      ...(executionKind !== "workspace_build" ? { executionKind } : {}),
     });
   }
 

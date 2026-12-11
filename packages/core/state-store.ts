@@ -176,6 +176,17 @@ export class SessionLifecycleStore {
     return this.patchThread(threadId, { autoFresh: banner });
   }
 
+  listActiveRunningOrVerifyingThreadIds(): string[] {
+    const out: string[] = [];
+    for (const snap of Object.values(this.data.threads)) {
+      const status = snap.isolatedTask?.status;
+      if (snap.isolatedTask?.workerThreadId && (status === "running" || status === "verifying")) {
+        out.push(snap.threadId);
+      }
+    }
+    return out;
+  }
+
   listStaleWorkers(now = Date.now(), maxAgeMs = STALE_WORKER_MS): Array<{ mainThreadId: string; workerThreadId: string }> {
     const stale: Array<{ mainThreadId: string; workerThreadId: string }> = [];
     for (const snap of Object.values(this.data.threads)) {

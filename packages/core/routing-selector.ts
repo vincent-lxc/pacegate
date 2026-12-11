@@ -1,4 +1,5 @@
 import type {
+  ExecutionKind,
   HarnessPolicyBundle,
   HarnessThreadRuntimeContext,
   LifecyclePhase,
@@ -19,6 +20,7 @@ export interface SelectTurnPolicyInput {
   runtime?: HarnessThreadRuntimeContext;
   autoRouteEnabled: boolean;
   hasExistingProject?: boolean;
+  executionKind?: ExecutionKind;
 }
 
 /**
@@ -59,5 +61,6 @@ export function selectTurnExecutionPolicy(input: SelectTurnPolicyInput): TurnExe
     supportsModelVariants: runtime.supportsModelVariants,
     catalogModels: runtime.catalogModels,
     ...(input.hasExistingProject !== undefined ? { hasExistingProject: input.hasExistingProject } : {}),
+    ...(input.executionKind !== undefined ? { executionKind: input.executionKind } : {}),
   });
 }

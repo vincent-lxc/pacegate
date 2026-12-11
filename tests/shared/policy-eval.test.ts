@@ -4,11 +4,73 @@ import { DEFAULT_HARNESS_POLICY } from "../../packages/shared/default-policy.ts"
 import { evaluateTurnExecutionPolicy } from "../../packages/shared/policy-eval.ts";
 
 describe("shared contracts and dual-axis policy evaluation", () => {
-  it("redacts tokens, secrets, and private keys before leaving the host", () => {
+  it("redacts tokens, secrets, and private keys while preserving numeric token stats", () => {
     expect(redactSensitiveText("Authorization: Bearer super_secret_token_123456")).toContain("Bearer [REDACTED]");
     expect(redactSensitiveText("STRIPE_KEY=sk_test_1234567890abcdef")).toContain("[REDACTED");
-    const redacted = redactSensitivePayload({ apiKey: "secret", safe: "ok" });
-    expect(redacted).toEqual({ apiKey: "[REDACTED]", safe: "ok" });
+    const redacted = redactSensitivePayload({
+      apiKey: "secret",
+      authToken: "pg_live_secret_value",
+      token: 12345,
+      contextTokens: 42_000,
+      windowTokens: 200_000,
+      inputTokens: 12_000,
+      outputTokens: 640,
+      cacheReadInputTokens: 9_600,
+      completionTokens: null,
+      promptTokens: "sk-leaked-string-in-count-field",
+      safe: "ok",
+    });
+    expect(redacted).toEqual({
+      apiKey: "[REDACTED]",
+      authToken: "[REDACTED]",
+      token: "[REDACTED]",
+      contextTokens: 42_000,
+      windowTokens: 200_000,
+      inputTokens: 12_000,
+      outputTokens: 640,
+      cacheReadInputTokens: 9_600,
+      completionTokens: null,
+      promptTokens: "[REDACTED]",
+      safe: "ok",
+    });
+  });
+
+  it("boosts effort and isolated tier for non-trivial research_or_audit turns", () => {
+    const researchIntra = evaluateTurnExecutionPolicy({
+      policy: DEFAULT_HARNESS_POLICY,
+      phase: "direct",
+      planReadOnly: false,
+      scope: "intra_thread",
+      difficulty: "standard",
+      difficultyP: 0.85,
+      driverKind: "codex",
+      currentModel: "gpt-4.1",
+      pinnedEffort: false,
+      offeredEffortLevels: ["low", "medium", "high", "xhigh"],
+      executionKind: "research_or_audit",
+    });
+    expect(researchIntra.effortOverride).toBe("medium");
+
+    const researchIsolated = evaluateTurnExecutionPolicy({
+      policy: DEFAULT_HARNESS_POLICY,
+      phase: "executing_isolated",
+      planReadOnly: false,
+      scope: "isolated_worker",
+      difficulty: "complex",
+      difficultyP: 0.88,
+      driverKind: "codex",
+      currentModel: "gpt-4.1",
+      offeredEffortLevels: ["low", "medium", "high", "xhigh"],
+      catalogModels: [
+        { id: "gpt-5", provider: "openai", effortLevels: ["low", "medium", "high", "xhigh"] },
+        { id: "gpt-4.1", provider: "openai", effortLevels: ["low", "medium", "high"] },
+        { id: "gpt-5-mini", provider: "openai", effortLevels: ["low", "medium", "high"] },
+      ],
+      executionKind: "research_or_audit",
+    });
+    expect(researchIsolated.modelOverride?.model).toBe("gpt-5");
+    expect(researchIsolated.modelOverride?.tier).toBe("flagship");
+    expect(researchIsolated.effortOverride).toBe("high");
   });
 
   it("keeps active thread model fixed to protect Prompt Cache while tuning intra-thread Codex effort", () => {

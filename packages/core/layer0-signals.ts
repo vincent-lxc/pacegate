@@ -1,4 +1,5 @@
 import type {
+  ExecutionKind,
   IntentClarity,
   LifecyclePhase,
   TaskDifficulty,
@@ -14,6 +15,7 @@ export interface Layer0PreTurnDecision {
   needsIsolatedExecP: number;
   taskDifficulty: TaskDifficulty;
   taskDifficultyP: number;
+  executionKind?: ExecutionKind;
   verificationTier?: VerificationTier;
   verificationTierP?: number;
   forceVerify?: boolean;
@@ -42,10 +44,10 @@ export const ACCEPT_SIGNOFF_RE =
   /^(?:确认验收|验收通过|确认收口|通过验收|满意(?:[，,\s]*(?:收口|结束|完成))?|可以了(?:[，,\s]*(?:验收|收口|结束))|lgtm|accept(?:ed)?(?:\s+and\s+close)?|sign\s*off|approve(?:d)?(?:\s+and\s+close)?)[!！.。?？\s]*$/i;
 
 export const FULL_SIGNOFF_HINT_RE =
-  /(?:多角色|角色权限|权限系统|管理员.*(?:用户|员工|成员)|(?:用户|员工).*管理员|租户|多端|多终端|桌面.*(?:手机|移动)|(?:手机|移动).*桌面|390px|完整方案|整套方案|准备上线|上线|正式发布|最终版|定稿|全链路|完整验收|端到端|e2e|production[- ]?ready|multi-?role|multi-?terminal|desktop\s+and\s+mobile|mobile\s+and\s+desktop|sign[- ]?off|full\s+release|acceptance\s+audit)/i;
+  /(?:多角色|角色权限|权限系统|管理员[^\n]{0,40}(?:用户|员工|成员)|(?:用户|员工)[^\n]{0,40}管理员|租户|多端|多终端|桌面[^\n]{0,40}(?:手机|移动)|(?:手机|移动)[^\n]{0,40}桌面|390px|完整方案|整套方案|准备上线|正式上线|上线版本|上线验收|正式发布|最终版|定稿|完整验收|(?:端到端|e2e|全链路)\s*(?:完整)?(?:验收|签收)|production[- ]?ready|multi-?role|multi-?terminal|desktop\s+and\s+mobile|mobile\s+and\s+desktop|sign[- ]?off|full\s+release|acceptance\s+audit)/i;
 
-const EXPLICIT_FULL_SCOPE_RE =
-  /(?:多角色|多端|多终端|桌面.*(?:手机|移动)|(?:手机|移动).*桌面|390px|完整方案|整套方案|上线|正式发布|最终版|定稿|全链路|production[- ]?ready|multi-?role|multi-?terminal|full\s+release)/i;
+export const EXPLICIT_FULL_SCOPE_RE =
+  /(?:多角色|多端|多终端|桌面[^\n]{0,40}(?:手机|移动)|(?:手机|移动)[^\n]{0,40}桌面|390px|完整方案|整套方案|准备上线|正式上线|上线版本|正式发布|最终版|定稿|完整验收|production[- ]?ready|multi-?role|multi-?terminal|full\s+release)/i;
 
 const DEEP_REASONING_HINT_RE =
   /(?:root[- ]?cause|race\s+condition|concurrency|deadlock|security\s+audit|architecture|multi-?tenant|multi-?role|排查根因|并发|竞态|死锁|安全审计|架构设计|多租户|多角色)/i;
@@ -86,6 +88,7 @@ export function evaluateLayer0PreTurn(message: string, phase: LifecyclePhase): L
       needsIsolatedExecP: 0,
       taskDifficulty: "complex",
       taskDifficultyP: 0.9,
+      executionKind: "research_or_audit",
       verificationTier: "full_signoff",
       verificationTierP: 1,
       forceVerify: true,
@@ -131,6 +134,7 @@ export function evaluateLayer0PreTurn(message: string, phase: LifecyclePhase): L
       needsIsolatedExecP: 0,
       taskDifficulty: "trivial",
       taskDifficultyP: 0.98,
+      executionKind: "interactive_or_coordination",
       verificationTier: "none",
       verificationTierP: 1,
     };
@@ -145,6 +149,7 @@ export function evaluateLayer0PreTurn(message: string, phase: LifecyclePhase): L
       needsIsolatedExecP: 0,
       taskDifficulty: "trivial",
       taskDifficultyP: 0.98,
+      executionKind: "interactive_or_coordination",
       verificationTier: "none",
       verificationTierP: 1,
     };
@@ -190,11 +195,15 @@ export function resolveVerificationTier(input: {
   cloudTier?: VerificationTier;
   cloudTierP?: number;
   taskDifficulty: TaskDifficulty;
+  executionKind?: ExecutionKind;
 }): VerificationTier {
   if (!input.verifyEnabled || input.verificationPolicy?.enabled === false) {
     return "none";
   }
   if (input.forceVerify) return "full_signoff";
+  if (input.executionKind === "interactive_or_coordination") {
+    return "none";
+  }
 
   const minConf = input.verificationPolicy?.fullSignoffMinConfidence ?? 0.55;
   const userCorpus = [input.message, ...(input.planRequirements ?? [])].join("\n");

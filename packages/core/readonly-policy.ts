@@ -1,5 +1,6 @@
 import {
   redactSensitiveText,
+  type ExecutionKind,
   type VerificationCheckItem,
   type VerificationReport,
   type VerificationTier,
@@ -74,6 +75,26 @@ export function cleanExchangeText(raw: string, maxChars: number): string {
   return cleaned.length > maxChars ? `${cleaned.slice(0, maxChars)}…` : cleaned;
 }
 
+/** Preserves full task text up to maxChars (default 8,000), keeping head+tail with explicit notice if exceeded. */
+export function cleanTaskRequestText(raw: string, maxChars = 8_000): string {
+  const normalized = redactSensitiveText(raw)
+    .replace(ATTACHED_TAG_RE, "[attachment]")
+    .replaceAll("\r\n", "\n")
+    .split("\n")
+    .map((line) => line.trimEnd())
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  if (normalized.length <= maxChars) return normalized;
+  const budget = Math.max(200, maxChars - 80);
+  const headLen = Math.floor(budget * 0.6);
+  const tailLen = budget - headLen;
+  const head = normalized.slice(0, headLen).trimEnd();
+  const tail = normalized.slice(-tailLen).trimStart();
+  const omitted = Math.max(0, normalized.length - head.length - tail.length);
+  return `${head}\n\n[...truncated ${omitted} chars of original request...]\n\n${tail}`;
+}
+
 /** Preserves structured plan layout and short fenced code snippets (<= 600 chars) for isolated execution handoff. */
 export function cleanConfirmedPlanText(raw: string, maxChars = 3_600): string {
   const withBoundedBlocks = redactSensitiveText(raw)
@@ -89,75 +110,136 @@ export function cleanConfirmedPlanText(raw: string, maxChars = 3_600): string {
   return normalized.length > maxChars ? `${normalized.slice(0, maxChars)}…` : normalized;
 }
 
-/** Extracts up to 8 concise acceptance criteria bullets from the clarifying plan and user requirements. */
-export function extractAcceptanceCriteria(planText: string, userRequirements: readonly string[]): string[] {
+const NON_CRITERION_ACK_RE =
+  /^(?:你好|您好|哈喽|嗨|好的|好|可以|行|继续|继续啊|收到|明白|知道了|谢谢|多谢|ok|okay|yes|yep|sure|thanks|thank you|go ahead|proceed|looks good|确认|确认方案|开始执行|开始做|开工)[!！.。?？\s]*$/i;
+const NON_CRITERION_ASK_RE =
+  /(?:给我(?:发|下|一下)?[^\n]{0,20}(?:链接|授权|地址)|(?:授权|登录)链接|帮我看(?:下|一下)?(?:状态|进度)|现在进度|为什么|怎么办|can\s+you\s+(?:send|give)|give\s+me\s+the\s+link)/i;
+const SHORT_GREETING_ONLY_RE =
+  /^(?:你好|您好|哈喽|嗨|hi|hello|hey|好的|好|收到|明白|ok|okay|thanks|thank you)[,，!！.。?？\s]*$/i;
+const ASSISTANT_INTRO_PREFIX_RE = /^(?:你好|您好|哈喽|嗨|hi|hello|hey)[,，!！\s]+(?:我是|i'?m\s+)/i;
+
+function isGreetingOrIntroExchange(cleaned: string): boolean {
+  if (SHORT_GREETING_ONLY_RE.test(cleaned)) return true;
+  return cleaned.length <= 80 && ASSISTANT_INTRO_PREFIX_RE.test(cleaned);
+}
+
+function normalizeCriterionCandidate(raw: string): string {
+  return cleanExchangeText(
+    raw.replace(/^\[\s?[xX ]?\]\s*/, "").replace(/\*{1,2}([^*]+)\*{1,2}/g, "$1"),
+    160,
+  );
+}
+
+function isConversationalNonCriterion(raw: string): boolean {
+  const cleaned = cleanExchangeText(raw, 280);
+  if (!cleaned || cleaned.length < 4 || cleaned.length > 240) return true;
+  if (/[?？]\s*$/.test(cleaned)) return true;
+  return NON_CRITERION_ACK_RE.test(cleaned) || NON_CRITERION_ASK_RE.test(cleaned);
+}
+
+function buildExcludedCriterionSet(excludeTexts?: readonly string[]): Set<string> {
+  const out = new Set<string>();
+  for (const raw of excludeTexts ?? []) {
+    if (!raw) continue;
+    const norm = normalizeCriterionCandidate(raw);
+    if (norm) out.add(norm);
+    const full = cleanExchangeText(raw, 400);
+    if (full) out.add(full);
+  }
+  return out;
+}
+
+const CRITERIA_ANY_HEADING_RE = /^\s*(?:#{1,4}\s+\S|\*{2}[^*\n]{2,60}\*{2}\s*[:：]?\s*$)/;
+const CRITERIA_BULLET_RE = /^\s*(?:[-*•]|\d+[.)、]|\[\s?[xX ]?\])\s+(.+)$/;
+const CRITERIA_LABELED_LINE_RE = /^\s*(?:\*\*[^*\n]{2,32}\*\*|[^:：\n]{2,24})[:：]\s*(.+)$/;
+
+function processCriteriaSectionLine(
+  line: string,
+  extractedCount: number,
+  pushItem: (raw: string) => void,
+): "added" | "continue" | "stop" {
+  const trimmedLine = line.trim();
+  if (!trimmedLine) {
+    return extractedCount > 0 ? "stop" : "continue";
+  }
+  if (CRITERIA_ANY_HEADING_RE.test(line) || /[?？]\s*$/.test(trimmedLine)) {
+    return "stop";
+  }
+  const bm = CRITERIA_BULLET_RE.exec(line);
+  if (bm?.[1]) {
+    pushItem(bm[1]);
+    return "added";
+  }
+  if (CRITERIA_LABELED_LINE_RE.test(trimmedLine) && trimmedLine.length <= 200) {
+    pushItem(trimmedLine);
+    return "added";
+  }
+  return extractedCount > 0 ? "stop" : "continue";
+}
+
+function extractExplicitPlanCriteria(planText: string, pushItem: (raw: string) => void): void {
   const lines = planText.split(/\r?\n/);
   const headingRe =
     /^\s*(?:#{1,4}\s*|\*{2})?(?:验收标准|验收要点|验证清单|验证要点|Acceptance\s+Criteria|Verification\s+Checklist)(?:\s*\/\s*(?:验收标准|Acceptance\s+Criteria|Verification\s+Checklist))?(?:\*{2})?\s*[:：]?\s*$/i;
   const inlineHeadingRe =
     /^\s*(?:#{1,4}\s*|\*{2})?(?:验收标准|验收要点|验证清单|验证要点|Acceptance\s+Criteria|Verification\s+Checklist)(?:\s*\/\s*(?:验收标准|Acceptance\s+Criteria|Verification\s+Checklist))?(?:\*{2})?\s*[:：]\s*(.+)$/i;
-  const anyHeadingRe = /^\s*(?:#{1,4}\s+\S|\*{2}[^*\n]{2,60}\*{2}\s*[:：]?\s*$)/;
-  const bulletRe = /^\s*(?:[-*•]|\d+[.)、]|\[\s?[xX ]?\])\s+(.+)$/;
-  const labeledLineRe = /^\s*(?:\*\*[^*\n]{2,32}\*\*|[^:：\n]{2,24})[:：]\s*(.+)$/;
-
-  const extracted: string[] = [];
-  const seen = new Set<string>();
-  const pushItem = (raw: string) => {
-    const cleaned = cleanExchangeText(
-      raw.replace(/^\[\s?[xX ]?\]\s*/, "").replace(/\*{1,2}([^*]+)\*{1,2}/g, "$1"),
-      160,
-    );
-    if (cleaned.length < 4 || seen.has(cleaned)) return;
-    seen.add(cleaned);
-    extracted.push(cleaned);
-  };
 
   let inCriteriaSection = false;
+  let extractedCount = 0;
   for (const line of lines) {
     const inlineMatch = inlineHeadingRe.exec(line);
     if (inlineMatch) {
       inCriteriaSection = true;
-      if (inlineMatch[1]) pushItem(inlineMatch[1]);
+      if (inlineMatch[1]) {
+        pushItem(inlineMatch[1]);
+        extractedCount += 1;
+      }
       continue;
     }
     if (headingRe.test(line)) {
       inCriteriaSection = true;
       continue;
     }
-    if (inCriteriaSection) {
-      const trimmedLine = line.trim();
-      if (!trimmedLine) {
-        if (extracted.length > 0) inCriteriaSection = false;
-        continue;
-      }
-      if (anyHeadingRe.test(line) || /[?？]\s*$/.test(trimmedLine)) {
-        inCriteriaSection = false;
-        continue;
-      }
-      const bm = bulletRe.exec(line);
-      if (bm?.[1]) {
-        pushItem(bm[1]);
-      } else if (labeledLineRe.test(trimmedLine) && trimmedLine.length <= 200) {
-        pushItem(trimmedLine);
-      } else if (extracted.length > 0) {
-        inCriteriaSection = false;
+    if (!inCriteriaSection) continue;
+    const status = processCriteriaSectionLine(line, extractedCount, pushItem);
+    if (status === "added") extractedCount += 1;
+    else if (status === "stop") inCriteriaSection = false;
+  }
+}
+
+/** Extracts up to 8 concise acceptance criteria bullets from the clarifying plan and user requirements. */
+export function extractAcceptanceCriteria(
+  planText: string,
+  userRequirements: readonly string[],
+  options?: { excludeTexts?: readonly string[] },
+): string[] {
+  const excluded = buildExcludedCriterionSet(options?.excludeTexts);
+  const extracted: string[] = [];
+  const seen = new Set<string>();
+  const pushItem = (raw: string) => {
+    const cleaned = normalizeCriterionCandidate(raw);
+    if (cleaned.length < 4 || seen.has(cleaned) || excluded.has(cleaned)) return;
+    seen.add(cleaned);
+    extracted.push(cleaned);
+  };
+
+  if (planText.trim()) {
+    extractExplicitPlanCriteria(planText, pushItem);
+    if (extracted.length === 0) {
+      for (const line of planText.split(/\r?\n/)) {
+        const bm = /^\s*(?:\d+[.)、]|[-*•])\s+(.+)$/.exec(line);
+        if (bm?.[1]) {
+          pushItem(bm[1]);
+          if (extracted.length >= 6) break;
+        }
       }
     }
-  }
-
-  if (extracted.length === 0) {
-    for (const line of lines) {
-      const bm = /^\s*(?:\d+[.)、]|[-*•])\s+(.+)$/.exec(line);
-      if (bm?.[1]) {
-        pushItem(bm[1]);
-        if (extracted.length >= 6) break;
+    for (const req of userRequirements) {
+      if (extracted.length >= 8) break;
+      if (!isConversationalNonCriterion(req)) {
+        pushItem(req);
       }
     }
-  }
-
-  for (const req of userRequirements) {
-    if (extracted.length >= 8) break;
-    pushItem(req);
   }
 
   return extracted.slice(0, 8);
@@ -185,6 +267,40 @@ export function stripAbandonedExchanges(
   return out;
 }
 
+function buildBriefHeaderLines(executionKind: ExecutionKind, hasExistingProject?: boolean): string[] {
+  if (executionKind === "research_or_audit") {
+    return [
+      "[Isolated Execution Brief — Research & Audit Session]",
+      "Conduct a grounded investigation, design/option analysis, or QA audit without modifying workspace files unless explicitly instructed. Cite verified file paths, command outputs, or evidence sources, compare concrete options and trade-offs when proposing designs, and call out any open decisions or blockers clearly.",
+    ];
+  }
+  if (hasExistingProject === true) {
+    return [
+      "[Isolated Execution Brief — Existing Project Workspace]",
+      "Execute the confirmed plan within the existing repository structure and conventions. Inspect referenced files before editing, preserve unrelated code and any pre-existing uncommitted changes, run relevant checks/tests, and return a concise summary of changed files, verification results, and any remaining risks.",
+    ];
+  }
+  return [
+    "[Isolated Execution Brief — Clean Workspace Session]",
+    "Execute the confirmed plan cleanly, run relevant checks/tests, and return a concise summary of changed files, verification results, and any remaining risks.",
+    "When building a standalone UI, dashboard, or management app without real external backend data, seed a few realistic sample items on first load (with an easy way to clear or reset) unless the user asked for an empty initial state.",
+  ];
+}
+
+function formatRecentBackgroundLines(
+  exchanges: readonly BriefExchange[],
+  cleanLatestNormalized: string,
+): string[] {
+  const lines: string[] = [];
+  for (const entry of exchanges.slice(-4)) {
+    const cleaned = cleanExchangeText(entry.text, 240);
+    if (!cleaned || cleaned === cleanLatestNormalized) continue;
+    if (isGreetingOrIntroExchange(cleaned)) continue;
+    lines.push(`- ${entry.role === "user" ? "User" : "Assistant"}: ${cleaned}`);
+  }
+  return lines.slice(-3);
+}
+
 /** Distills a clean Execution Brief for the ephemeral worker without carrying exploratory noise. */
 export function buildExecutionBrief(input: {
   exchanges: readonly BriefExchange[];
@@ -193,58 +309,61 @@ export function buildExecutionBrief(input: {
   acceptanceCriteria?: readonly string[];
   verificationTier?: VerificationTier;
   hasExistingProject?: boolean;
+  executionKind?: ExecutionKind;
 }): string {
+  const executionKind = input.executionKind ?? "workspace_build";
   const recent = input.exchanges.slice(-6);
-  const cleanLatest = cleanExchangeText(input.latestUserText, 280);
+  const fullLatest = cleanTaskRequestText(input.latestUserText, 8_000);
+  const latestComparable = cleanExchangeText(input.latestUserText, 400);
   const anchoredPlan = input.planAnchor?.planText.trim() ?? "";
-  const confirmedPlan = anchoredPlan || ([...recent].reverse().find((e) => e.role === "assistant")?.text ?? "");
 
-  const rawReqCandidates =
-    anchoredPlan && input.planAnchor && input.planAnchor.userRequirements.length > 0
-      ? input.planAnchor.userRequirements
-      : recent.filter((e) => e.role === "user").map((e) => e.text);
-
-  const seenReqs = new Set<string>();
-  const rawUserPoints: string[] = [];
-  for (const text of rawReqCandidates) {
-    const cleaned = cleanExchangeText(text, 280);
-    if (!cleaned || cleaned === cleanLatest || seenReqs.has(cleaned)) continue;
-    seenReqs.add(cleaned);
-    rawUserPoints.push(cleaned);
-  }
-  const userPoints = rawUserPoints.map((point, idx) => `${idx + 1}. ${point}`);
-  const criteria = (input.acceptanceCriteria?.length
+  const rawCriteria = (input.acceptanceCriteria?.length
     ? input.acceptanceCriteria
     : input.planAnchor?.acceptanceCriteria) ?? [];
+  const excludedSet = buildExcludedCriterionSet([input.latestUserText]);
+  const criteria = rawCriteria.filter((item) => !excludedSet.has(normalizeCriterionCandidate(item)));
 
-  const lines =
-    input.hasExistingProject === true
-      ? [
-          "[Isolated Execution Brief — Existing Project Workspace]",
-          "Execute the confirmed plan within the existing repository structure and conventions. Inspect referenced files before editing, preserve unrelated code and any pre-existing uncommitted changes, run relevant checks/tests, and return a concise summary of changed files, verification results, and any remaining risks.",
-        ]
-      : [
-          "[Isolated Execution Brief — Clean Workspace Session]",
-          "Execute the confirmed plan cleanly, run relevant checks/tests, and return a concise summary of changed files, verification results, and any remaining risks.",
-          "When building a standalone UI, dashboard, or management app without real external backend data, seed a few realistic sample items on first load (with an easy way to clear or reset) unless the user asked for an empty initial state.",
-        ];
+  const lines = buildBriefHeaderLines(executionKind, input.hasExistingProject);
   if (input.verificationTier && input.verificationTier !== "none") {
     lines.push(`[Target Verification Tier: ${input.verificationTier}]`);
   }
-  if (userPoints.length > 0) {
-    lines.push("", "User Requirements & Clarifications:", ...userPoints);
+
+  if (anchoredPlan) {
+    const seenReqs = new Set<string>();
+    const userPoints: string[] = [];
+    for (const text of input.planAnchor?.userRequirements ?? []) {
+      const cleaned = cleanExchangeText(text, 600);
+      if (!cleaned || cleaned === latestComparable || seenReqs.has(cleaned)) continue;
+      seenReqs.add(cleaned);
+      userPoints.push(`${userPoints.length + 1}. ${cleaned}`);
+    }
+    if (userPoints.length > 0) {
+      lines.push("", "User Requirements & Clarifications:", ...userPoints);
+    }
+    lines.push("", "Confirmed Plan:", cleanConfirmedPlanText(anchoredPlan, 3_600));
+    if (criteria.length > 0) {
+      lines.push(
+        "",
+        "Acceptance Criteria (verified automatically after completion):",
+        ...criteria.map((item, idx) => `${idx + 1}. ${item}`),
+      );
+    }
+    lines.push("", "Final Confirmation:", fullLatest);
+  } else {
+    const bgLines = formatRecentBackgroundLines(recent, latestComparable);
+    if (bgLines.length > 0) {
+      lines.push("", "Recent Background Context (reference only, not a confirmed plan):", ...bgLines);
+    }
+    if (criteria.length > 0) {
+      lines.push(
+        "",
+        "Acceptance Criteria (verified automatically after completion):",
+        ...criteria.map((item, idx) => `${idx + 1}. ${item}`),
+      );
+    }
+    lines.push("", "Task Request:", fullLatest);
   }
-  if (confirmedPlan.trim()) {
-    lines.push("", "Confirmed Plan:", cleanConfirmedPlanText(confirmedPlan, 3_600));
-  }
-  if (criteria.length > 0) {
-    lines.push(
-      "",
-      "Acceptance Criteria (verified automatically after completion):",
-      ...criteria.map((item, idx) => `${idx + 1}. ${item}`),
-    );
-  }
-  lines.push("", "Final Confirmation:", cleanExchangeText(input.latestUserText, 600));
+
   const attachmentTags = extractAttachmentTags([
     ...(input.planAnchor?.userRequirements ?? []),
     ...recent.filter((e) => e.role === "user").map((e) => e.text),
@@ -264,6 +383,7 @@ export function buildVerificationAuditPrompt(input: {
   fileExcerpts: ReadonlyArray<{ path: string; excerpt: string }>;
   l1Checks: readonly VerificationCheckItem[];
   workerReplyText: string;
+  executionKind?: ExecutionKind;
 }): string {
   const payload = {
     userRequirements: input.userRequirements.slice(-6).map((r) => cleanExchangeText(r, 240)),
@@ -273,6 +393,18 @@ export function buildVerificationAuditPrompt(input: {
     workerSummary: cleanExchangeText(input.workerReplyText, 1_400),
     fileExcerpts: input.fileExcerpts.slice(0, 8),
   };
+  if (input.executionKind === "research_or_audit") {
+    return [
+      "You are an independent read-only research and QA audit evaluator.",
+      "Verify whether the worker's report completely addresses the user's questions with grounded evidence (verified file paths, command outputs, observations, or explicit citations), covers option comparisons/trade-offs when requested, and clearly surfaces any pending user decisions or external blockers.",
+      "Do NOT mark verdict='fail' simply because no workspace files were edited or created unless the user explicitly requested writing a specific artifact.",
+      "Write summary, check labels, details, and gaps in Simplified Chinese when userRequirements are primarily Chinese; otherwise write in English.",
+      "Never invent files or runtime facts not present in the grounded input.",
+      'Return STRICT JSON ONLY with shape: {"verdict":"pass"|"fail","summary":string,"checks":[{"id":string,"label":string,"category":"requirement"|"role_flow"|"viewport"|"runtime","status":"pass"|"fail"|"warn","detail":string}],"gaps":string[]}',
+      "Input JSON:",
+      JSON.stringify(payload),
+    ].join("\n\n");
+  }
   return [
     "You are an independent read-only software acceptance auditor.",
     "Verify whether the actual changed files and L1 check outputs completely satisfy EVERY user requirement, multi-role workflow, multi-terminal/responsive layout requirement, and acceptance criterion WITHIN THE USER'S REQUESTED ARCHITECTURE.",
@@ -291,6 +423,7 @@ export function buildVerificationAuditPrompt(input: {
 export function buildVerificationReworkPrompt(
   report: VerificationReport,
   acceptanceCriteria: readonly string[],
+  executionKind: ExecutionKind = "workspace_build",
 ): string {
   const failedChecks = report.checks
     .filter((c) => c.status === "fail")
@@ -311,7 +444,9 @@ export function buildVerificationReworkPrompt(
   }
   lines.push(
     "",
-    "Fix ALL failing checks and gaps directly in the existing workspace files, re-run syntax/self checks, and summarize exact fixes and updated files.",
+    executionKind === "research_or_audit"
+      ? "Address ALL identified gaps by adding verified evidence, completing the analysis/comparisons, or clarifying open decisions directly in your report (do not modify workspace files unless explicitly requested)."
+      : "Fix ALL failing checks and gaps directly in the existing workspace files, re-run syntax/self checks, and summarize exact fixes and updated files.",
   );
   return lines.join("\n");
 }
