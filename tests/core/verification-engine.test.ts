@@ -4,9 +4,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { resolveVerificationTier } from "../../packages/core/layer0-signals.ts";
-import { buildVerificationAuditPrompt, extractAcceptanceCriteria } from "../../packages/core/readonly-policy.ts";
+import {
+  buildVerificationAuditPrompt,
+  buildVerificationReworkPrompt,
+  extractAcceptanceCriteria,
+} from "../../packages/core/readonly-policy.ts";
 import {
   captureWorkspaceBaseline,
+  captureWorkspaceBaselineAsync,
+  detectWorkerAwaitingUserInput,
   detectWorkspaceProjectState,
   diffWorkspaceBaseline,
   diffWorkspaceSnapshots,
@@ -377,5 +383,150 @@ describe("Adaptive Verification Engine (L1 deterministic + L2 independent audit)
       "a/b/c/d/e/f/g/h/i/deep.js",
       "src/feature.js",
     ]);
+  });
+
+  it("matches subdirectory/multi-repo claimed paths, ignores archive hints, downgrades missing prose paths to warn, and skips oversized non-git scans", async () => {
+    const cwd = makeWorkspace();
+    const initGitRepo = (repoDir: string) => {
+      mkdirSync(repoDir, { recursive: true });
+      const git = (...args: string[]) => execFileSync("git", ["-C", repoDir, ...args], { encoding: "utf8" });
+      git("init", "--quiet");
+      writeFileSync(join(repoDir, "README.md"), "# Repo\n");
+      git("add", "README.md");
+      git(
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "commit",
+        "--quiet",
+        "-m",
+        "Initial commit",
+      );
+      return git;
+    };
+
+    const repoAlpha = join(cwd, "repo-alpha");
+    const repoBeta = join(cwd, "repo-beta");
+    initGitRepo(repoAlpha);
+    const gitBeta = initGitRepo(repoBeta);
+
+    // Pre-existing worktrees noise and untouched dirty file must be ignored.
+    mkdirSync(join(cwd, "repo-alpha", ".worktrees", "scratch"), { recursive: true });
+    writeFileSync(join(cwd, "repo-alpha", ".worktrees", "scratch", "ignored.ts"), "export const x = 1;\n");
+    writeFileSync(join(repoAlpha, "dirty.txt"), "untouched dirty");
+
+    const baseline = await captureWorkspaceBaselineAsync(cwd);
+    expect(baseline.nestedRepos?.map((r) => r.relRoot)).toEqual(["repo-alpha", "repo-beta"]);
+    expect(await diffWorkspaceBaseline(baseline, cwd)).toEqual([]);
+
+    // Edit file in subdirectory inside repo-beta + commit another file -> both detected cleanly.
+    mkdirSync(join(repoBeta, "config"), { recursive: true });
+    writeFileSync(join(repoBeta, "config", "tsconfig.server.json"), '{"compilerOptions":{"strict":true}}\n');
+    writeFileSync(join(repoBeta, "committed.mjs"), "export const ok = true;\n");
+    gitBeta("add", "committed.mjs");
+    gitBeta(
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.invalid",
+      "-c",
+      "commit.gpgsign=false",
+      "-c",
+      "core.hooksPath=/dev/null",
+      "commit",
+      "--quiet",
+      "-m",
+      "Add committed module",
+    );
+
+    const changed = await diffWorkspaceBaseline(baseline, cwd);
+    expect(changed).toEqual(["repo-beta/committed.mjs", "repo-beta/config/tsconfig.server.json"]);
+
+    // Archive extraction hints ("解压后打开 zh.html") are ignored; bare `tsconfig.server.json` resolves in nested repo;
+    // unverified prose path mention warns without failing L1!
+    const claimed = extractClaimedFilePaths(
+      "已更新 `tsconfig.server.json`，另外请把 archive.zip 解压后打开 zh.html 查看说明，参见 `missing-note.md`。",
+      cwd,
+    );
+    expect(claimed).not.toContain("zh.html");
+    expect(claimed).toContain("tsconfig.server.json");
+
+    const l1 = await runL1DeterministicChecks({
+      cwd,
+      beforeBaseline: baseline,
+      replyText: "已更新 `tsconfig.server.json`，解压后打开 zh.html 查看说明，顺便提及 `notes-draft.md`。",
+      tier: "checkpoint",
+      acceptanceCriteria: [],
+      userRequirements: ["Update server tsconfig"],
+    });
+    expect(l1.passed).toBe(true);
+    expect(l1.changedFiles).toContain("repo-beta/config/tsconfig.server.json");
+    const artifactCheck = l1.checks.find((c) => c.id === "artifact");
+    expect(artifactCheck?.status).toBe("warn");
+    expect(artifactCheck?.detail).toContain("notes-draft.md");
+
+    // Oversized non-git workspace hitting scan budget marks artifact check skipped instead of failing.
+    const bigNonGit = makeWorkspace();
+    for (let i = 0; i < 8; i += 1) {
+      writeFileSync(join(bigNonGit, `file-${i}.txt`), `content-${i}`);
+    }
+    const bigBaseline = await captureWorkspaceBaselineAsync(bigNonGit, { maxFiles: 4 });
+    const bigL1 = await runL1DeterministicChecks({
+      cwd: bigNonGit,
+      beforeBaseline: bigBaseline,
+      replyText: "Completed inspection.",
+      tier: "checkpoint",
+      acceptanceCriteria: [],
+      userRequirements: ["Inspect workspace"],
+      requireDiff: true,
+      scanOptions: { maxFiles: 4 },
+    });
+    expect(bigL1.passed).toBe(true);
+    expect(bigL1.checks.find((c) => c.id === "artifact")?.status).toBe("skipped");
+    expect(bigL1.checks.find((c) => c.id === "artifact")?.detail).toContain("exceeded");
+  });
+
+  it("detects worker auth/decision waits and adapts audit & rework prompts for research_or_audit", () => {
+    expect(
+      detectWorkerAwaitingUserInput("请打开 https://github.com/login/device 并输入设备码 ABCD-1234 完成授权。"),
+    ).toEqual({ awaiting: true, reason: "等待用户完成授权或登录" });
+    expect(
+      detectWorkerAwaitingUserInput("需要你先拍板决定采用方案 A 还是方案 B，确认后我继续。"),
+    ).toEqual({ awaiting: true, reason: "等待用户确认或决策" });
+    expect(detectWorkerAwaitingUserInput("已创建 `index.html` 并验证通过。").awaiting).toBe(false);
+
+    const researchAudit = buildVerificationAuditPrompt({
+      userRequirements: ["对比两种缓存方案并给出推荐"],
+      acceptanceCriteria: [],
+      changedFiles: [],
+      fileExcerpts: [],
+      l1Checks: [],
+      workerReplyText: "已完成调研对比",
+      executionKind: "research_or_audit",
+    });
+    expect(researchAudit).toContain("research and QA audit evaluator");
+    expect(researchAudit).toContain("Do NOT mark verdict='fail' simply because no workspace files were edited");
+
+    const researchRework = buildVerificationReworkPrompt(
+      {
+        tier: "full_signoff",
+        verdict: "fail",
+        round: 1,
+        maxAutoFixRounds: 2,
+        auditorProvider: "codex",
+        summary: "Missing option trade-off evidence",
+        checks: [],
+        gaps: ["Add latency comparison"],
+        evaluatedAt: 100,
+      },
+      [],
+      "research_or_audit",
+    );
+    expect(researchRework).toContain("do not modify workspace files unless explicitly requested");
   });
 });

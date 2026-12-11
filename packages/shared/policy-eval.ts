@@ -1,4 +1,4 @@
-import type { HarnessCatalogModel, LifecyclePhase } from "./contracts.ts";
+import type { ExecutionKind, HarnessCatalogModel, LifecyclePhase } from "./contracts.ts";
 import { DEFAULT_HARNESS_POLICY } from "./default-policy.ts";
 import type {
   AutoRouteDecision,
@@ -29,6 +29,7 @@ export interface PolicyEvaluationInput {
   supportsModelVariants?: boolean;
   catalogModels?: readonly HarnessCatalogModel[];
   hasExistingProject?: boolean;
+  executionKind?: ExecutionKind;
 }
 
 const STANDARD_EFFORTS = ["low", "medium", "high", "xhigh"] as const;
@@ -158,6 +159,80 @@ function resolvePlanReadOnlyEffort(difficulty: TaskDifficulty, hasExistingProjec
   return difficulty === "deep_reasoning" ? "medium" : "low";
 }
 
+function boostEffortOneStep(effort: StandardEffort): StandardEffort {
+  if (effort === "low") return "medium";
+  if (effort === "medium") return "high";
+  return effort;
+}
+
+function resolveEffectiveDifficulty(
+  difficulty: TaskDifficulty,
+  difficultyP: number,
+  minConfidence: number,
+): TaskDifficulty {
+  if (difficulty === "trivial") return "trivial";
+  return difficultyP >= minConfidence ? difficulty : "standard";
+}
+
+function resolveTargetTier(
+  scope: "isolated_worker" | "fresh_turn",
+  activeRule: { isolatedTier: ModelTier; freshStartTier: ModelTier },
+  effectiveDifficulty: TaskDifficulty,
+  executionKind?: ExecutionKind,
+): ModelTier {
+  const baseTier = scope === "isolated_worker" ? activeRule.isolatedTier : activeRule.freshStartTier;
+  if (executionKind !== "research_or_audit" || scope !== "isolated_worker" || effectiveDifficulty === "trivial") {
+    return baseTier;
+  }
+  if (baseTier === "fast") return "balanced";
+  if (effectiveDifficulty === "complex" && baseTier === "balanced") return "flagship";
+  return baseTier;
+}
+
+function resolveWantedEffort(
+  input: Pick<PolicyEvaluationInput, "scope" | "planReadOnly" | "hasExistingProject" | "executionKind">,
+  effectiveDifficulty: TaskDifficulty,
+  activeRule: { isolatedEffort: StandardEffort; intraThreadEffort: StandardEffort },
+): StandardEffort {
+  let base: StandardEffort;
+  if (input.scope === "isolated_worker") {
+    base = activeRule.isolatedEffort;
+  } else if (input.planReadOnly) {
+    base = resolvePlanReadOnlyEffort(effectiveDifficulty, input.hasExistingProject);
+  } else {
+    base = activeRule.intraThreadEffort;
+  }
+  if (input.executionKind === "research_or_audit" && effectiveDifficulty !== "trivial") {
+    return boostEffortOneStep(base);
+  }
+  return base;
+}
+
+function resolveRouteScope(
+  scope: PolicyEvaluationInput["scope"],
+  hasEffortChange: boolean,
+): AutoRouteDecision["scope"] {
+  if (scope === "isolated_worker") return "isolated_worker";
+  if (scope === "fresh_turn") return "fresh_turn";
+  return hasEffortChange ? "intra_thread_effort" : "none";
+}
+
+function resolveRouteReason(params: {
+  modelOverride?: TurnExecutionPolicy["modelOverride"];
+  effortOverride?: TurnExecutionPolicy["effortOverride"];
+  variantOverride?: TurnExecutionPolicy["variantOverride"];
+  routeScope: AutoRouteDecision["scope"];
+  effectiveDifficulty: TaskDifficulty;
+  pinnedEffort?: boolean;
+}): string {
+  if (params.modelOverride) return params.modelOverride.reason;
+  const chosenEffort = params.effortOverride ?? params.variantOverride;
+  if (chosenEffort) {
+    return `${params.routeScope}:${params.effectiveDifficulty}->${chosenEffort}`;
+  }
+  return params.pinnedEffort ? "pinned_by_user" : "keep_default";
+}
+
 /**
  * Pure policy evaluator shared by edge Cloud Worker and local host runtime.
  * Enforces KV-cache preservation inside existing threads while permitting cross-tier
@@ -173,13 +248,8 @@ export function evaluateTurnExecutionPolicy(input: PolicyEvaluationInput): TurnE
     policy.difficultyRules.find((r) => r.difficulty === "standard") ??
     DEFAULT_HARNESS_POLICY.difficultyRules[1]!;
 
-  const confidenceOk = input.difficultyP >= Math.max(rule.minConfidence, policy.thresholds.difficultyMinConfidence);
-  const effectiveDifficulty: TaskDifficulty =
-    input.difficulty === "trivial"
-      ? "trivial"
-      : confidenceOk
-        ? input.difficulty
-        : "standard";
+  const minConfidence = Math.max(rule.minConfidence, policy.thresholds.difficultyMinConfidence);
+  const effectiveDifficulty = resolveEffectiveDifficulty(input.difficulty, input.difficultyP, minConfidence);
 
   const activeRule =
     policy.difficultyRules.find((r) => r.difficulty === effectiveDifficulty) ?? rule;
@@ -209,7 +279,7 @@ export function evaluateTurnExecutionPolicy(input: PolicyEvaluationInput): TurnE
 
   // Axis B: Cross-boundary strong/weak model allocation ONLY on clean worker/fresh sessions.
   if (!input.pinnedModel && (input.scope === "isolated_worker" || input.scope === "fresh_turn")) {
-    const wantedTier = input.scope === "isolated_worker" ? activeRule.isolatedTier : activeRule.freshStartTier;
+    const wantedTier = resolveTargetTier(input.scope, activeRule, effectiveDifficulty, input.executionKind);
     const selected = selectCrossBoundaryModel({
       policy,
       wantedTier,
@@ -232,14 +302,7 @@ export function evaluateTurnExecutionPolicy(input: PolicyEvaluationInput): TurnE
   }
 
   // Axis A: Reasoning effort / variant allocation.
-  let wantedEffort: StandardEffort;
-  if (input.scope === "isolated_worker") {
-    wantedEffort = activeRule.isolatedEffort;
-  } else if (input.planReadOnly) {
-    wantedEffort = resolvePlanReadOnlyEffort(effectiveDifficulty, input.hasExistingProject);
-  } else {
-    wantedEffort = activeRule.intraThreadEffort;
-  }
+  const wantedEffort = resolveWantedEffort(input, effectiveDifficulty, activeRule);
 
   let effortOverride: TurnExecutionPolicy["effortOverride"];
   let variantOverride: TurnExecutionPolicy["variantOverride"];
@@ -252,14 +315,7 @@ export function evaluateTurnExecutionPolicy(input: PolicyEvaluationInput): TurnE
     }
   }
 
-  const routeScope: AutoRouteDecision["scope"] =
-    input.scope === "isolated_worker"
-      ? "isolated_worker"
-      : input.scope === "fresh_turn"
-        ? "fresh_turn"
-        : effortOverride || variantOverride
-          ? "intra_thread_effort"
-          : "none";
+  const routeScope = resolveRouteScope(input.scope, Boolean(effortOverride || variantOverride));
 
   const applied = Boolean(modelOverride || effortOverride || variantOverride);
   const autoRoute: AutoRouteDecision = {
@@ -272,13 +328,14 @@ export function evaluateTurnExecutionPolicy(input: PolicyEvaluationInput): TurnE
     ...(effortOverride ? { targetEffort: effortOverride } : {}),
     ...(variantOverride ? { targetVariant: variantOverride } : {}),
     ...(input.pinnedEffort || input.pinnedModel ? { pinnedByUser: true } : {}),
-    reason: modelOverride
-      ? modelOverride.reason
-      : effortOverride || variantOverride
-        ? `${routeScope}:${effectiveDifficulty}->${effortOverride ?? variantOverride}`
-        : input.pinnedEffort
-          ? "pinned_by_user"
-          : "keep_default",
+    reason: resolveRouteReason({
+      modelOverride,
+      effortOverride,
+      variantOverride,
+      routeScope,
+      effectiveDifficulty,
+      pinnedEffort: input.pinnedEffort,
+    }),
   };
 
   return {

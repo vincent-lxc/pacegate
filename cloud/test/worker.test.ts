@@ -287,4 +287,113 @@ describe("pacegate-cloud Worker", () => {
     const empty = await send(false);
     expect(empty.recommendedPolicy?.effortOverride).toBe("low");
   });
+
+  it("counts verified_pass and accepted telemetry as completed while tracking passed, accepted, and rework", async () => {
+    const kv = mockKvStore(POLICIES_NONE);
+    const worker = createPaceGateCloudWorker();
+    const env = { HARNESS_POLICY_KV: kv } as unknown as Env;
+
+    const sendTelemetry = async (outcome: string, durationMs = 1500) => {
+      const res = await worker.fetch(
+        new Request("https://internal/v1/harness/telemetry", {
+          method: "POST",
+          headers: { "x-harness-user-id": "usr_tel", "content-type": "application/json" },
+          body: JSON.stringify({
+            schemaVersion: 1,
+            at: 1796709600001,
+            policyVersion: "pacegate-default-v1",
+            driverKind: "codex",
+            model: "gpt-4.1",
+            effort: "medium",
+            phase: "verifying",
+            action: "spawn_isolated",
+            difficulty: "complex",
+            outcome,
+            durationMs,
+          }),
+        }),
+        env,
+      );
+      expect(res.status).toBe(202);
+    };
+
+    await sendTelemetry("verified_pass", 2_000);
+    await sendTelemetry("accepted", 3_000);
+    await sendTelemetry("verified_rework", 500);
+    await sendTelemetry("rejected_rework", 400);
+    await sendTelemetry("failed", 100);
+
+    const bucket = await kv.get("harness:telemetry:2026-12-08:codex:gpt-4.1:medium", "json");
+    expect(bucket).toEqual({
+      total: 5,
+      completed: 2,
+      passed: 1,
+      accepted: 1,
+      rework: 2,
+      stopped: 0,
+      abandoned: 0,
+      failed: 1,
+      overthinking: 0,
+      underthinking: 0,
+      totalDurationMs: 6_000,
+    });
+  });
+
+  it("forces intra_thread for interactive_or_coordination and boosts research_or_audit in /v1/harness/decide", async () => {
+    let nextKind: "interactive_or_coordination" | "research_or_audit" = "interactive_or_coordination";
+    const worker = createPaceGateCloudWorker();
+    const env = {
+      AI: {
+        run: vi.fn(async () => ({
+          answers: {
+            intentClarity: { choice: "clear_actionable", probabilities: { clear_actionable: 0.94 } },
+            topicShift: { noul: 0.05 },
+            needsIsolatedExec: { noul: 0.9 },
+            taskDifficulty: { choice: "standard", probabilities: { standard: 0.9 } },
+            executionKind: { choice: nextKind, probabilities: { [nextKind]: 0.92 } },
+          },
+        })),
+      },
+      HARNESS_POLICY_KV: mockKvStore(POLICIES_NONE),
+    } as unknown as Env;
+
+    const callDecide = async () => {
+      const res = await worker.fetch(
+        new Request("https://internal/v1/harness/decide", {
+          method: "POST",
+          headers: { "x-harness-user-id": "usr_kind", "x-harness-plan": "pro", "content-type": "application/json" },
+          body: JSON.stringify({
+            seam: "sessionLifecycle",
+            phase: "direct",
+            state: { currentMessage: "Coordinate rollout or compare designs" },
+            questions: {
+              intentClarity: { type: "choice", instructions: "classify", criteria: { clear_small: "s", clear_actionable: "a" } },
+              topicShift: { type: "noul", instructions: "shift" },
+              needsIsolatedExec: { type: "noul", instructions: "iso" },
+              taskDifficulty: { type: "choice", instructions: "diff", criteria: { standard: "st", complex: "cx" } },
+              executionKind: {
+                type: "choice",
+                instructions: "kind",
+                criteria: { workspace_build: "w", research_or_audit: "r", interactive_or_coordination: "i" },
+              },
+            },
+            runtime: { driverKind: "codex", model: "gpt-4.1", autoRoute: true },
+          }),
+        }),
+        env,
+      );
+      expect(res.status).toBe(200);
+      return (await res.json()) as {
+        recommendedPolicy?: { effortOverride?: string; autoRoute?: { scope: string } };
+      };
+    };
+
+    const coord = await callDecide();
+    expect(coord.recommendedPolicy?.autoRoute?.scope).toBe("intra_thread_effort");
+
+    nextKind = "research_or_audit";
+    const research = await callDecide();
+    expect(research.recommendedPolicy?.autoRoute?.scope).toBe("isolated_worker");
+    expect(research.recommendedPolicy?.effortOverride).toBe("medium");
+  });
 });

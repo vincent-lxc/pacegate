@@ -55,6 +55,7 @@ export interface SessionLifecycleHostDeps {
   getThreadRuntime?: (botId: string, threadId: string) => HarnessThreadRuntimeContext | undefined;
   hasWorkspaceDiff: (botId: string, threadId: string) => boolean;
   getWorkspaceDir?: (botId: string, threadId: string) => string | undefined;
+  isWorkerAlive?: (botId: string, workerThreadId: string) => boolean;
   runIndependentAudit?: (input: {
     botId: string;
     threadId: string;
@@ -175,6 +176,7 @@ export function createSessionLifecycle(deps: SessionLifecycleHostDeps) {
     getThreadRuntime: deps.getThreadRuntime,
     hasWorkspaceDiff: deps.hasWorkspaceDiff,
     getWorkspaceDir: deps.getWorkspaceDir,
+    isWorkerAlive: deps.isWorkerAlive,
     runIndependentAudit: deps.runIndependentAudit,
     startFresh: deps.startFresh,
     spawnEphemeralWorker: deps.spawnEphemeralWorker,
@@ -203,6 +205,7 @@ export function createSessionLifecycle(deps: SessionLifecycleHostDeps) {
     evalClient,
 
     start(): void {
+      engine.reconcileAllDeadWorkers(deps.botIdForMainThread);
       void judge.refreshCapabilities().catch(() => {});
       void evalClient.getAssignments().catch(() => {});
       sweepTimer = setInterval(() => {
@@ -271,11 +274,15 @@ export function createSessionLifecycle(deps: SessionLifecycleHostDeps) {
       if (path === "/api/ext/session-lifecycle/state" && method === "GET") {
         const threadId = url.searchParams.get("threadId")?.trim() || undefined;
         const botId = url.searchParams.get("botId")?.trim() || (threadId ? deps.botIdForMainThread(threadId) : undefined);
+        let snapshot: ThreadLifecycleSnapshot | undefined;
+        if (threadId) {
+          snapshot = botId ? engine.reconcileDeadWorker(botId, threadId) : store.getThread(threadId);
+        }
         return json(res, 200, {
           toggles: store.getToggles(),
           metrics: store.getMetrics(),
           ...(botId ? { botId, botEnabled: store.isBotEnabled(botId) } : {}),
-          ...(threadId ? { snapshot: store.getThread(threadId) } : {}),
+          ...(snapshot ? { snapshot } : {}),
         });
       }
 

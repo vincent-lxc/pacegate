@@ -16,6 +16,13 @@ export type VerificationPolicy = z.infer<typeof VerificationPolicySchema>;
 export const TASK_DIFFICULTIES = ["trivial", "standard", "complex", "deep_reasoning"] as const;
 export type TaskDifficulty = (typeof TASK_DIFFICULTIES)[number];
 
+export const EXECUTION_KINDS = [
+  "workspace_build",
+  "research_or_audit",
+  "interactive_or_coordination",
+] as const;
+export type ExecutionKind = (typeof EXECUTION_KINDS)[number];
+
 export const MODEL_TIERS = ["fast", "balanced", "flagship"] as const;
 export type ModelTier = (typeof MODEL_TIERS)[number];
 

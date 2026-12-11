@@ -2835,7 +2835,7 @@ describe("Signal-Decision Router & PaceGateHostAdapter", () => {
     expect(codexHighCtx.kind).toBe("handled_by_worker");
     expect(codexHighCtx.decision?.action).toBe("spawn_isolated");
 
-    // 4. Post-autoFresh full_signoff still spawns isolated even from 0% fresh context.
+    // 4. full_signoff + complex alone stays inline after auto_fresh, while deep_reasoning isolates from 0% fresh context.
     contextPct = 6;
     driverKind = "antigravityAgent";
     nextWireAnswer = {
@@ -2846,13 +2846,29 @@ describe("Signal-Decision Router & PaceGateHostAdapter", () => {
       verificationTier: { choice: "full_signoff", probabilities: { none: 0.01, checkpoint: 0.1, full_signoff: 0.89 } },
     };
     store.patchThread("t-af-full", { phase: "direct", turnsSinceFreshOrCompact: 2 });
-    const afFull = await engine.beforeUserTurn({
+    const afFullComplex = await engine.beforeUserTurn({
       botId: "b1",
       threadId: "t-af-full",
       text: "搭建多角色审批流，支持桌面和移动端 390px 响应式上线版本",
     });
-    expect(afFull.kind).toBe("handled_by_worker");
-    expect(afFull.decision?.action).toBe("spawn_isolated");
+    expect(afFullComplex.kind).toBe("proceed");
+    expect(afFullComplex.decision?.action).toBe("auto_fresh");
+
+    nextWireAnswer = {
+      intentClarity: { choice: "clear_actionable", probabilities: { clear_small: 0.02, clear_actionable: 0.95, ambiguous_needs_plan: 0.03 } },
+      topicShift: { noul: 0.93 },
+      needsIsolatedExec: { noul: 0.94 },
+      taskDifficulty: { choice: "deep_reasoning", probabilities: { trivial: 0.01, standard: 0.04, complex: 0.15, deep_reasoning: 0.8 } },
+      verificationTier: { choice: "full_signoff", probabilities: { none: 0.01, checkpoint: 0.1, full_signoff: 0.89 } },
+    };
+    store.patchThread("t-af-deep", { phase: "direct", turnsSinceFreshOrCompact: 2 });
+    const afDeep = await engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-af-deep",
+      text: "排查并发网关死锁并重构多角色审批流上线版本",
+    });
+    expect(afDeep.kind).toBe("handled_by_worker");
+    expect(afDeep.decision?.action).toBe("spawn_isolated");
   });
 
   it("supports mid-project read-only inspection, preserves plan code snippets in briefs, and keeps strict no-probe only for empty workspaces", async () => {

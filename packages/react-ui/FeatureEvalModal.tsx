@@ -9,7 +9,7 @@ import type {
 } from "../shared/contracts";
 import { submitFeatureEvalFeedback } from "./api";
 import { tLifecycle, useLifecycleLocale, type LifecycleLocaleKey } from "./i18n";
-import { getFeatureEvalRegistration } from "./registry";
+import { getFeatureEvalRegistration, resolveFeatureEvalQuickTags } from "./registry";
 
 const RATINGS: readonly { value: FeatureEvalRating; key: LifecycleLocaleKey }[] = [
   { value: "good", key: "eval.rating.good" },
@@ -140,9 +140,9 @@ export function FeatureEvalModal({
 }: FeatureEvalModalProps) {
   useLifecycleLocale();
   const registration = getFeatureEvalRegistration(assignment.featureKey);
-  const quickTagKeys = registration?.quickTags ?? [];
 
   const [rating, setRating] = useState<FeatureEvalRating>("good");
+  const quickTagKeys = resolveFeatureEvalQuickTags(registration, rating);
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
   const [comment, setComment] = useState("");
   const [metadataOnly, setMetadataOnly] = useState(false);
@@ -245,6 +245,15 @@ export function FeatureEvalModal({
     dragCleanupRef.current = cleanup;
   };
 
+  const handleRatingChange = (nextRating: FeatureEvalRating) => {
+    setRating(nextRating);
+    const allowed = new Set(resolveFeatureEvalQuickTags(registration, nextRating));
+    setSelectedTags((prev) => {
+      const filtered = prev.filter((tag) => allowed.has(tag));
+      return filtered.length === prev.length ? prev : filtered;
+    });
+  };
+
   const toggleTag = (tag: string) => {
     setSelectedTags((prev) => (prev.includes(tag) ? prev.filter((item) => item !== tag) : [...prev, tag]));
   };
@@ -253,6 +262,8 @@ export function FeatureEvalModal({
     if (submitting || submitted) return;
     setSubmitting(true);
     setError(null);
+    const allowedTags = new Set(quickTagKeys);
+    const activeQuickTags = selectedTags.filter((tag) => allowedTags.has(tag));
     try {
       await submitFeatureEvalFeedback({
         featureKey: assignment.featureKey,
@@ -262,7 +273,7 @@ export function FeatureEvalModal({
         threadId,
         contextMode,
         rating,
-        quickTags: selectedTags,
+        quickTags: activeQuickTags,
         userComment: comment.trim(),
       });
       setSubmitted(true);
@@ -325,7 +336,7 @@ export function FeatureEvalModal({
               type="button"
               data-testid={`eval-rating-${item.value}`}
               aria-pressed={active}
-              onClick={() => setRating(item.value)}
+              onClick={() => handleRatingChange(item.value)}
               className={`rounded-lg border px-3 py-1.5 text-[12px] font-medium transition-colors ${
                 active
                   ? "border-accent bg-accent/15 text-accent"
@@ -339,7 +350,7 @@ export function FeatureEvalModal({
       </div>
 
       {quickTagKeys.length > 0 && (
-        <div className="mt-3 flex flex-wrap gap-1.5">
+        <div data-testid="eval-quick-tags" className="mt-3 flex flex-wrap gap-1.5">
           {quickTagKeys.map((tagKey) => {
             const active = selectedTags.includes(tagKey);
             return (

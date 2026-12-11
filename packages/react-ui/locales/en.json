@@ -66,6 +66,7 @@
   "eval.cancel": "Cancel",
   "eval.tags.wrongClarify": "False planning",
   "eval.tags.missedClarify": "Missed planning",
+  "eval.tags.wrongIsolated": "Unnecessary isolated task",
   "eval.tags.wrongFresh": "False Start fresh",
   "eval.tags.lostConstraint": "Brief lost constraint",
   "eval.tags.resumeFailed": "Resume issue",
@@ -74,6 +75,15 @@
   "eval.tags.underthinking": "Underthinking / missed detail",
   "eval.tags.tooSlow": "Too slow",
   "eval.tags.great": "Felt great",
+  "eval.tags.goodRoute": "Right model & depth",
+  "eval.tags.goodClarify": "Helpful planning",
+  "eval.tags.goodIsolated": "Smooth isolated run",
+  "eval.tags.goodVerify": "Accurate verification",
+  "eval.tags.fastResponse": "Fast & crisp",
+  "eval.tags.suggestPrompt": "Brief / prompt clarity",
+  "eval.tags.suggestRouting": "Model / depth tuning",
+  "eval.tags.suggestTiming": "Trigger threshold tuning",
+  "eval.tags.suggestUx": "UI / card UX",
   "modelMenu.smartOrchestration": "Smart orchestration",
   "modelMenu.smartOrchestrationHint": "Auto-clarify, isolated execution, verification & smart routing (per bot)"
 }

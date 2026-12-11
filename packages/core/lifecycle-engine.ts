@@ -1,6 +1,7 @@
 import {
   DEFAULT_LIFECYCLE_THRESHOLDS,
   type AutoFreshBannerMeta,
+  type ExecutionKind,
   type HarnessTelemetryEvent,
   type HarnessThreadRuntimeContext,
   type IsolatedTaskCardState,
@@ -11,6 +12,7 @@ import {
   type SessionLifecycleToggles,
   type ThreadLifecycleSnapshot,
   type TurnExecutionPolicy,
+  type VerificationReport,
   type VerificationTier,
 } from "../shared/contracts.ts";
 import { classifyThinkingBalance } from "../shared/thinking-eval.ts";
@@ -30,7 +32,8 @@ import {
 import { selectTurnExecutionPolicy } from "./routing-selector.ts";
 import { SessionLifecycleStore } from "./state-store.ts";
 import {
-  captureWorkspaceBaseline,
+  captureWorkspaceBaselineAsync,
+  detectWorkerAwaitingUserInput,
   detectWorkspaceProjectState,
   runL1DeterministicChecks,
   runVerificationPipeline,
@@ -79,6 +82,7 @@ export interface LifecycleEngineDeps {
   getThreadRuntime?: (botId: string, threadId: string) => HarnessThreadRuntimeContext | undefined;
   hasWorkspaceDiff: (botId: string, threadId: string) => boolean;
   getWorkspaceDir?: (botId: string, threadId: string) => string | undefined;
+  isWorkerAlive?: (botId: string, workerThreadId: string) => boolean;
   runIndependentAudit?: (input: {
     botId: string;
     threadId: string;
@@ -113,13 +117,66 @@ export interface LifecycleEngineDeps {
   now?: () => number;
 }
 
-const SHORT_FOLLOWUP_RE =
-  /^(?:那这个呢|再改一下|继续|不对|重新来|换个说法|行|好的|可以|yes|no|continue|fix it|retry|why|what about)\b/i;
+const ZH_PREFIX_FOLLOWUP_RE =
+  /^(?:那这个呢|那这个|这个呢|再改一下|再改改|继续|接着|不对|重新来|重来|换个说法)/;
+const ZH_ACK_FOLLOWUP_RE =
+  /^(?:好的|好|行|可以|嗯|对|是的|没错|没问题)(?:[啊呀吧呢哦嘛啦哈]+)?(?:$|[，,。！!？?、\s])/;
+const EN_SHORT_FOLLOWUP_RE =
+  /^(?:yes|no|ok|okay|sure|continue|go ahead|proceed|fix it|retry|why|what about)\b/i;
+
+/** Recognizes short Chinese or English anaphoric follow-ups (e.g. "继续", "继续啊", "好的", "continue"). */
+export function isShortFollowUpMessage(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length >= 18) return false;
+  return (
+    ZH_PREFIX_FOLLOWUP_RE.test(trimmed) ||
+    ZH_ACK_FOLLOWUP_RE.test(trimmed) ||
+    EN_SHORT_FOLLOWUP_RE.test(trimmed)
+  );
+}
 
 const PLAN_REFERENCE_RE =
   /(?:确认方案|按上面|按刚才|按之前|按默认|按此方案|按这个方案|开始执行|继续执行|confirm(?:ed)?\s+(?:the\s+)?plan|as\s+planned|above\s+plan|go\s+ahead)/i;
 
 const ISOLATED_EXEC_MIN_CONFIDENCE = 0.65;
+const DIRECT_ISOLATED_EXEC_MIN_CONFIDENCE = 0.78;
+const ZH_ANCHOR_STOPWORDS = new Set([
+  "帮我",
+  "一下",
+  "一个",
+  "这个",
+  "那个",
+  "方案",
+  "功能",
+  "系统",
+  "文件",
+  "代码",
+  "开发",
+  "实现",
+  "设计",
+  "修改",
+  "检查",
+  "测试",
+  "现在",
+  "继续",
+  "开始",
+  "执行",
+  "问题",
+  "处理",
+  "支持",
+  "需要",
+  "可以",
+  "请问",
+  "顺便",
+  "看看",
+  "页面",
+  "工具",
+  "项目",
+  "模块",
+  "应用",
+  "脚本",
+  "配置",
+]);
 const NO_EDIT_OR_EXPLAIN_RE =
   /(?:(?:不要|先不要|不用)(?:修改|编辑|改|创建|新建|写入|写|执行|跑|动|改代码|写代码)|(?:先)?别(?:修改|编辑|改|创建|写入|写|动|开始(?:写|改|编码))|只(?:回答|解释|说明)|仅(?:回答|解释|说明)|用一(?:两)?句话(?:说明|回答|解释)|(?:在哪里|在哪儿|在哪个文件)|(?:do\s+not|don't|never)\s+(?:modify|edit|create|write|run|change|code|implement)|without\s+(?:modifying|editing|creating|changing)|explain\s+in\s+(?:one|a\s+few)\s+sentence)/i;
 
@@ -141,16 +198,65 @@ function workspaceStateToHasExistingProject(state: WorkspaceProjectState): boole
   return undefined;
 }
 
-function matchesAnchoredPlan(
+function collectChineseNgrams(zhRuns: readonly string[]): { trigrams: Set<string>; bigrams: Set<string> } {
+  const trigrams = new Set<string>();
+  const bigrams = new Set<string>();
+  for (const run of zhRuns) {
+    for (let i = 0; i <= run.length - 3; i += 1) {
+      const g3 = run.slice(i, i + 3);
+      if (!ZH_ANCHOR_STOPWORDS.has(g3)) trigrams.add(g3);
+    }
+    for (let i = 0; i <= run.length - 2; i += 1) {
+      const g2 = run.slice(i, i + 2);
+      if (!ZH_ANCHOR_STOPWORDS.has(g2)) bigrams.add(g2);
+    }
+  }
+  return { trigrams, bigrams };
+}
+
+function matchesChinesePlanTokens(text: string, hay: string): boolean {
+  const zhRuns = text.match(/[\u4e00-\u9fff]{2,}/g) ?? [];
+  if (zhRuns.length === 0) return false;
+  const { trigrams, bigrams } = collectChineseNgrams(zhRuns);
+  for (const g of trigrams) {
+    if (hay.includes(g)) return true;
+  }
+  let bigramHits = 0;
+  for (const g of bigrams) {
+    if (!hay.includes(g)) continue;
+    bigramHits += 1;
+    if (bigramHits >= 2) return true;
+  }
+  return false;
+}
+
+/** Matches a message against an anchored plan using topic-shift confidence, references, English tokens, or Chinese n-grams. */
+export function matchesAnchoredPlan(
   text: string,
   anchor: { userRequirements: readonly string[]; planText: string },
   topicShiftP: number,
 ): boolean {
   if (topicShiftP < 0.65 || PLAN_REFERENCE_RE.test(text)) return true;
-  const tokens = text.toLowerCase().match(/[a-z0-9][a-z0-9._-]{3,}/gi) ?? [];
-  if (tokens.length === 0) return false;
   const hay = `${anchor.userRequirements.join(" ")} ${anchor.planText}`.toLowerCase();
-  return tokens.some((tok) => hay.includes(tok));
+  const tokens = text.toLowerCase().match(/[a-z0-9][a-z0-9._-]{3,}/gi) ?? [];
+  if (tokens.some((tok) => hay.includes(tok))) return true;
+  return matchesChinesePlanTokens(text, hay);
+}
+
+function resolveExecutionKind(judged: PreTurnJudgeResult): ExecutionKind {
+  return judged.executionKind ?? "workspace_build";
+}
+
+function resolveVerificationAcceptanceCriteria(
+  card: IsolatedTaskCardState,
+  planAnchor: ThreadLifecycleSnapshot["planAnchor"],
+  userRequirements: readonly string[],
+): string[] {
+  if (card.acceptanceCriteria) return [...card.acceptanceCriteria];
+  if (planAnchor?.acceptanceCriteria) return [...planAnchor.acceptanceCriteria];
+  if (!planAnchor?.planText) return [];
+  const excludeTexts = card.triggerText ? [card.triggerText] : [];
+  return extractAcceptanceCriteria(planAnchor.planText, userRequirements, { excludeTexts });
 }
 
 interface BeforeTurnContext {
@@ -243,7 +349,9 @@ export class SessionLifecycleEngine {
   private readonly hasExplicitThresholdOverride: boolean;
   private readonly deps: LifecycleEngineDeps;
   private readonly preRunBaselines = new Map<string, WorkspaceBaseline>();
+  private readonly pendingBaselineCaptures = new Map<string, Promise<void>>();
   private readonly verifyGen = new Map<string, number>();
+  private readonly activeVerifyingThreads = new Set<string>();
   private readonly beforeTurnLocks = new Map<string, Promise<void>>();
 
   constructor(deps: LifecycleEngineDeps) {
@@ -281,7 +389,48 @@ export class SessionLifecycleEngine {
     }
   }
 
-  private reconcileBeforeTurnSnapshot(threadId: string): {
+  /** Reconciles persisted running/verifying cards whose host worker is no longer alive (e.g. after server restart). */
+  reconcileDeadWorker(botId: string, threadId: string): ThreadLifecycleSnapshot {
+    const snap = this.deps.store.getThread(threadId);
+    const card = snap.isolatedTask;
+    if (!this.deps.isWorkerAlive || !card?.workerThreadId) {
+      return snap;
+    }
+    if (card.status !== "running" && card.status !== "verifying") {
+      return snap;
+    }
+    const alive =
+      (card.status === "verifying" && this.activeVerifyingThreads.has(threadId)) ||
+      this.deps.isWorkerAlive(botId, card.workerThreadId);
+    if (alive) return snap;
+
+    this.bumpVerifyGen(threadId);
+    const healed = this.deps.store.patchThread(threadId, {
+      phase: "awaiting_fix",
+      isolatedTask: {
+        ...card,
+        status: "stopped",
+        blockerSummary: undefined,
+        updatedAt: this.now(),
+      },
+    });
+    this.emitState(threadId);
+    return healed;
+  }
+
+  /** Reconciles all persisted running/verifying threads across the store on startup. */
+  reconcileAllDeadWorkers(botResolver: (mainThreadId: string) => string | undefined): void {
+    if (!this.deps.isWorkerAlive) return;
+    for (const threadId of this.deps.store.listActiveRunningOrVerifyingThreadIds()) {
+      const botId = botResolver(threadId);
+      if (botId) this.reconcileDeadWorker(botId, threadId);
+    }
+  }
+
+  private reconcileBeforeTurnSnapshot(
+    botId: string,
+    threadId: string,
+  ): {
     snap: ThreadLifecycleSnapshot;
     justAbandoned: boolean;
   } {
@@ -296,6 +445,8 @@ export class SessionLifecycleEngine {
     } else if (snap.phase === "executing_isolated" && !snap.isolatedTask?.workerThreadId) {
       snap = this.deps.store.patchThread(threadId, { phase: "direct", isolatedTask: null });
       this.emitState(threadId);
+    } else {
+      snap = this.reconcileDeadWorker(botId, threadId);
     }
     return { snap, justAbandoned };
   }
@@ -417,6 +568,7 @@ export class SessionLifecycleEngine {
       runtime: params.runtime,
       autoRouteEnabled: params.autoRouteEnabled,
       ...(params.hasExistingProject !== undefined ? { hasExistingProject: params.hasExistingProject } : {}),
+      executionKind: resolveExecutionKind(params.judged),
     });
   }
 
@@ -442,6 +594,8 @@ export class SessionLifecycleEngine {
       needsIsolatedExecP: judged.needsIsolatedExecP,
       taskDifficulty: judged.taskDifficulty,
       taskDifficultyP: judged.taskDifficultyP,
+      ...(judged.executionKind !== undefined ? { executionKind: judged.executionKind } : {}),
+      ...(judged.executionKindP !== undefined ? { executionKindP: judged.executionKindP } : {}),
       ...(resolvedTier !== undefined ? { verificationTier: resolvedTier } : {}),
       ...(judged.verificationTierP !== undefined ? { verificationTierP: judged.verificationTierP } : {}),
       ...(judged.policyVersion ? { policyVersion: judged.policyVersion } : {}),
@@ -466,26 +620,27 @@ export class SessionLifecycleEngine {
     judged: PreTurnJudgeResult;
   }) {
     const activePolicy = this.deps.judge.getActivePolicy();
-    const userReqs = params.planAnchor?.userRequirements?.length
+    const anchoredReqs = params.planAnchor?.userRequirements?.length
       ? params.planAnchor.userRequirements
-      : params.recentExchanges
-          .filter((e) => e.role === "user")
-          .slice(-4)
-          .map((e) => e.text);
+      : undefined;
     const acceptanceCriteria = params.planAnchor?.acceptanceCriteria?.length
       ? params.planAnchor.acceptanceCriteria
-      : extractAcceptanceCriteria(params.planAnchor?.planText ?? "", [...userReqs, params.text]);
+      : extractAcceptanceCriteria(params.planAnchor?.planText ?? "", anchoredReqs ?? [], {
+          excludeTexts: [params.text],
+        });
+    const executionKind = resolveExecutionKind(params.judged);
     const verificationTier = resolveVerificationTier({
       verifyEnabled: params.verifyEnabled,
       verificationPolicy: activePolicy.verification,
       forceVerify: params.judged.forceVerify,
       message: params.text,
       planAnchorText: params.planAnchor?.planText,
-      planRequirements: userReqs,
+      planRequirements: anchoredReqs,
       acceptanceCriteria,
       cloudTier: params.judged.verificationTier,
       cloudTierP: params.judged.verificationTierP,
       taskDifficulty: params.judged.taskDifficulty,
+      executionKind,
     });
     return { activePolicy, acceptanceCriteria, verificationTier };
   }
@@ -603,13 +758,30 @@ export class SessionLifecycleEngine {
     return null;
   }
 
-  private resolveWorkerBaseline(
+  private scheduleWorkerBaselineCapture(
+    workerThreadId: string,
     resolvedCwd: string | undefined,
     initialCwd: string | undefined,
     initialBaseline: WorkspaceBaseline | undefined,
-  ): WorkspaceBaseline | undefined {
-    if (resolvedCwd === initialCwd && initialBaseline) return initialBaseline;
-    return resolvedCwd ? captureWorkspaceBaseline(resolvedCwd) : undefined;
+  ): void {
+    if (resolvedCwd === initialCwd && initialBaseline) {
+      this.preRunBaselines.set(workerThreadId, initialBaseline);
+      return;
+    }
+    if (!resolvedCwd) return;
+    const capturePromise = captureWorkspaceBaselineAsync(resolvedCwd)
+      .then((baseline) => {
+        if (this.pendingBaselineCaptures.get(workerThreadId) === capturePromise) {
+          this.preRunBaselines.set(workerThreadId, baseline);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (this.pendingBaselineCaptures.get(workerThreadId) === capturePromise) {
+          this.pendingBaselineCaptures.delete(workerThreadId);
+        }
+      });
+    this.pendingBaselineCaptures.set(workerThreadId, capturePromise);
   }
 
   private registerIsolatedCard(params: {
@@ -643,10 +815,7 @@ export class SessionLifecycleEngine {
       this.deps.getWorkspaceDir?.(botId, workerThreadId) ??
       params.initialCwd ??
       this.deps.getWorkspaceDir?.(botId, threadId);
-    const snapBaseline = this.resolveWorkerBaseline(resolvedCwd, params.initialCwd, params.initialBaseline);
-    if (snapBaseline) {
-      this.preRunBaselines.set(workerThreadId, snapBaseline);
-    }
+    this.scheduleWorkerBaselineCapture(workerThreadId, resolvedCwd, params.initialCwd, params.initialBaseline);
     this.bumpVerifyGen(threadId);
     const routeModel = policy.modelOverride?.model ?? runtime?.model;
     const routeEffort = policy.effortOverride ?? policy.variantOverride;
@@ -656,6 +825,8 @@ export class SessionLifecycleEngine {
       workerThreadId,
       brief,
       triggerText: text,
+      executionKind: decision.executionKind ?? "workspace_build",
+      startedAt: params.now,
       status: "running",
       recentSteps: [],
       verificationTier,
@@ -685,6 +856,7 @@ export class SessionLifecycleEngine {
   ): void {
     if (!registeredWorkerId) return;
     this.preRunBaselines.delete(registeredWorkerId);
+    this.pendingBaselineCaptures.delete(registeredWorkerId);
     const cur = this.deps.store.getThread(threadId);
     if (cur.isolatedTask?.workerThreadId === registeredWorkerId && cur.phase === "executing_isolated") {
       this.deps.store.patchThread(threadId, {
@@ -746,12 +918,14 @@ export class SessionLifecycleEngine {
       judged,
     });
 
+    const executionKind = resolveExecutionKind(judged);
     const brief = buildExecutionBrief({
       exchanges: recentExchanges,
       latestUserText: text,
       planAnchor,
       acceptanceCriteria,
       verificationTier,
+      executionKind,
       ...(hasExistingProject !== undefined ? { hasExistingProject } : {}),
     });
     const policy = this.buildPolicy({
@@ -765,7 +939,7 @@ export class SessionLifecycleEngine {
     });
     const decision = this.makeDecision({ now, judged, action: "spawn_isolated", policy, verificationTier });
     const initialCwd = resolvedWs.cwd;
-    const initialBaseline = initialCwd ? captureWorkspaceBaseline(initialCwd) : undefined;
+    const initialBaseline = initialCwd ? await captureWorkspaceBaselineAsync(initialCwd) : undefined;
     let registeredWorkerId: string | null = null;
     const cardBase = {
       botId,
@@ -833,7 +1007,7 @@ export class SessionLifecycleEngine {
       typeof cacheRead === "number" && typeof totalIn === "number" && totalIn > 0
         ? Math.min(1, Math.max(0, cacheRead / totalIn))
         : undefined;
-    const startAt = params.snap.lastDecision?.at;
+    const startAt = card.startedAt ?? params.snap.lastDecision?.at;
     const durationMs = typeof startAt === "number" && params.now >= startAt ? params.now - startAt : undefined;
     const reworkCount =
       params.outcome === "verified_rework" || params.outcome === "rejected_rework"
@@ -932,6 +1106,7 @@ export class SessionLifecycleEngine {
       now,
     });
     this.preRunBaselines.delete(workerThreadId);
+    this.pendingBaselineCaptures.delete(workerThreadId);
     this.deps.deleteWorkerTask(botId, workerThreadId);
     return nextSnap;
   }
@@ -943,9 +1118,21 @@ export class SessionLifecycleEngine {
     card: IsolatedTaskCardState;
     summaryText: string;
     requireDiff: boolean;
+    allowAutoRework?: boolean;
+    executionKind?: ExecutionKind;
     postNoticeOnPass: boolean;
   }): Promise<ThreadLifecycleSnapshot> {
-    const { botId, mainThreadId, workerThreadId, card, summaryText, requireDiff, postNoticeOnPass } = params;
+    const {
+      botId,
+      mainThreadId,
+      workerThreadId,
+      card,
+      summaryText,
+      requireDiff,
+      allowAutoRework = true,
+      executionKind = card.executionKind ?? "workspace_build",
+      postNoticeOnPass,
+    } = params;
     const tier: VerificationTier = card.verificationTier ?? "checkpoint";
     const vPolicy = this.deps.judge.getActivePolicy().verification;
     const maxAutoFixRounds =
@@ -985,26 +1172,33 @@ export class SessionLifecycleEngine {
     const userRequirements = beforeSnap.planAnchor?.userRequirements?.length
       ? beforeSnap.planAnchor.userRequirements
       : card.acceptanceCriteria ?? (card.triggerText ? [card.triggerText] : []);
-    const acceptanceCriteria =
-      card.acceptanceCriteria ?? beforeSnap.planAnchor?.acceptanceCriteria ?? extractAcceptanceCriteria(card.brief, userRequirements);
+    const acceptanceCriteria = resolveVerificationAcceptanceCriteria(card, beforeSnap.planAnchor, userRequirements);
     const cwd = this.deps.getWorkspaceDir?.(botId, workerThreadId) ?? this.deps.getWorkspaceDir?.(botId, mainThreadId);
+    await this.pendingBaselineCaptures.get(workerThreadId);
 
-    const report = await runVerificationPipeline({
-      botId,
-      mainThreadId,
-      tier,
-      round: nextRound,
-      maxAutoFixRounds,
-      cwd,
-      beforeBaseline: this.preRunBaselines.get(workerThreadId),
-      replyText: summaryText,
-      userRequirements,
-      acceptanceCriteria,
-      requireDiff,
-      verifierTimeoutMs: vPolicy?.verifierTimeoutMs ?? 45_000,
-      runIndependentAudit: this.deps.runIndependentAudit,
-      now: this.now(),
-    });
+    this.activeVerifyingThreads.add(mainThreadId);
+    let report: VerificationReport;
+    try {
+      report = await runVerificationPipeline({
+        botId,
+        mainThreadId,
+        tier,
+        round: nextRound,
+        maxAutoFixRounds,
+        cwd,
+        beforeBaseline: this.preRunBaselines.get(workerThreadId),
+        replyText: summaryText,
+        userRequirements,
+        acceptanceCriteria,
+        requireDiff,
+        executionKind,
+        verifierTimeoutMs: vPolicy?.verifierTimeoutMs ?? 45_000,
+        runIndependentAudit: this.deps.runIndependentAudit,
+        now: this.now(),
+      });
+    } finally {
+      this.activeVerifyingThreads.delete(mainThreadId);
+    }
 
     if (this.getVerifyGen(mainThreadId) !== gen) {
       return this.deps.store.getThread(mainThreadId);
@@ -1018,75 +1212,21 @@ export class SessionLifecycleEngine {
     }
 
     if (report.verdict === "fail") {
-      if (nextRound <= maxAutoFixRounds && requireDiff) {
-        const reworkPrompt = buildVerificationReworkPrompt(report, acceptanceCriteria);
-        const reworkCard: IsolatedTaskCardState = {
-          ...currentCard,
-          status: "running",
-          verificationReport: report,
-          blockerSummary: undefined,
-          updatedAt: doneNow,
-        };
-        const reworkDecision: SessionLifecycleDecision = {
-          at: doneNow,
-          layer: "layer0",
-          provider: "verifier",
-          latencyMs: 0,
-          intentClarity: "clear_actionable",
-          clarityP: 1,
-          topicShiftP: 0,
-          verificationTier: tier,
-          action: "verify_rework",
-        };
-        this.deps.store.patchThread(mainThreadId, {
-          phase: "executing_isolated",
-          isolatedTask: reworkCard,
-          lastDecision: reworkDecision,
-        });
-        this.deps.store.recordMetric("verifyAutoReworkCount", 1);
-        this.deps.judge.emitDecisionInspector(mainThreadId, reworkDecision);
-        this.emitState(mainThreadId);
-        this.emitIsolatedTelemetry({
-          botId,
-          mainThreadId,
-          snap: currentSnap,
-          outcome: "verified_rework",
-          phase: "verifying",
-          action: "verify_rework",
-          now: doneNow,
-        });
-
-        const sent = await this.deps.sendToWorker({
-          botId,
-          workerThreadId,
-          text: reworkPrompt,
-          policy: currentSnap.lastTurnPolicy,
-        });
-        if (sent) return this.deps.store.getThread(mainThreadId);
-      }
-
-      const failedCard: IsolatedTaskCardState = {
-        ...currentCard,
-        status: "awaiting_fix",
-        verificationReport: report,
-        blockerSummary: report.summary,
-        updatedAt: doneNow,
-      };
-      this.deps.store.patchThread(mainThreadId, {
-        phase: "awaiting_fix",
-        isolatedTask: failedCard,
-      });
-      const failedSnap = this.emitState(mainThreadId);
-      this.emitIsolatedTelemetry({
+      return this.handleVerificationFailure({
         botId,
         mainThreadId,
-        snap: failedSnap,
-        outcome: "failed",
-        phase: "verifying",
-        action: "verify_rework",
-        now: doneNow,
+        workerThreadId,
+        currentSnap,
+        currentCard,
+        report,
+        tier,
+        nextRound,
+        maxAutoFixRounds,
+        allowAutoRework,
+        executionKind,
+        acceptanceCriteria,
+        doneNow,
       });
-      return failedSnap;
     }
 
     // Verification PASSED
@@ -1157,6 +1297,107 @@ export class SessionLifecycleEngine {
     return awaitingSnap;
   }
 
+  private async handleVerificationFailure(params: {
+    botId: string;
+    mainThreadId: string;
+    workerThreadId: string;
+    currentSnap: ThreadLifecycleSnapshot;
+    currentCard: IsolatedTaskCardState;
+    report: VerificationReport;
+    tier: VerificationTier;
+    nextRound: number;
+    maxAutoFixRounds: number;
+    allowAutoRework: boolean;
+    executionKind: ExecutionKind;
+    acceptanceCriteria: readonly string[];
+    doneNow: number;
+  }): Promise<ThreadLifecycleSnapshot> {
+    const {
+      botId,
+      mainThreadId,
+      workerThreadId,
+      currentSnap,
+      currentCard,
+      report,
+      tier,
+      nextRound,
+      maxAutoFixRounds,
+      allowAutoRework,
+      executionKind,
+      acceptanceCriteria,
+      doneNow,
+    } = params;
+    if (allowAutoRework && nextRound <= maxAutoFixRounds) {
+      const reworkPrompt = buildVerificationReworkPrompt(report, acceptanceCriteria, executionKind);
+      const reworkCard: IsolatedTaskCardState = {
+        ...currentCard,
+        status: "running",
+        verificationReport: report,
+        blockerSummary: undefined,
+        updatedAt: doneNow,
+      };
+      const reworkDecision: SessionLifecycleDecision = {
+        at: doneNow,
+        layer: "layer0",
+        provider: "verifier",
+        latencyMs: 0,
+        intentClarity: "clear_actionable",
+        clarityP: 1,
+        topicShiftP: 0,
+        verificationTier: tier,
+        action: "verify_rework",
+      };
+      this.deps.store.patchThread(mainThreadId, {
+        phase: "executing_isolated",
+        isolatedTask: reworkCard,
+        lastDecision: reworkDecision,
+      });
+      this.deps.store.recordMetric("verifyAutoReworkCount", 1);
+      this.deps.judge.emitDecisionInspector(mainThreadId, reworkDecision);
+      this.emitState(mainThreadId);
+      this.emitIsolatedTelemetry({
+        botId,
+        mainThreadId,
+        snap: currentSnap,
+        outcome: "verified_rework",
+        phase: "verifying",
+        action: "verify_rework",
+        now: doneNow,
+      });
+
+      const sent = await this.deps.sendToWorker({
+        botId,
+        workerThreadId,
+        text: reworkPrompt,
+        policy: currentSnap.lastTurnPolicy,
+      });
+      if (sent) return this.deps.store.getThread(mainThreadId);
+    }
+
+    const failedCard: IsolatedTaskCardState = {
+      ...currentCard,
+      status: "awaiting_fix",
+      verificationReport: report,
+      blockerSummary: report.summary,
+      updatedAt: doneNow,
+    };
+    this.deps.store.patchThread(mainThreadId, {
+      phase: "awaiting_fix",
+      isolatedTask: failedCard,
+    });
+    const failedSnap = this.emitState(mainThreadId);
+    this.emitIsolatedTelemetry({
+      botId,
+      mainThreadId,
+      snap: failedSnap,
+      outcome: "failed",
+      phase: "verifying",
+      action: "verify_rework",
+      now: doneNow,
+    });
+    return failedSnap;
+  }
+
   async beforeUserTurn(input: {
     botId: string;
     threadId: string;
@@ -1180,7 +1421,7 @@ export class SessionLifecycleEngine {
     }
 
     const toggles = this.deps.store.getToggles();
-    const { snap, justAbandoned } = this.reconcileBeforeTurnSnapshot(input.threadId);
+    const { snap, justAbandoned } = this.reconcileBeforeTurnSnapshot(input.botId, input.threadId);
     const ctx: BeforeTurnContext = {
       botId: input.botId,
       threadId: input.threadId,
@@ -1370,7 +1611,7 @@ export class SessionLifecycleEngine {
       hasWorkspaceDiff,
       hasExistingProject,
       clarifyingProtocol,
-      isShortAnaphora: ctx.trimmed.length < 18 && SHORT_FOLLOWUP_RE.test(ctx.trimmed),
+      isShortAnaphora: isShortFollowUpMessage(ctx.trimmed),
     };
     return this.routeJudgedBeforeTurn(judgedCtx);
   }
@@ -1618,24 +1859,25 @@ export class SessionLifecycleEngine {
     freshJudge: PreTurnJudgeResult,
     dividerId: string,
   ): Promise<BeforeTurnOutcome | null> {
-    const { verificationTier: freshTier } = this.resolveTierContext({
-      verifyEnabled: ctx.toggles.verify,
-      text: ctx.text,
-      recentExchanges: [],
-      planAnchor: null,
-      judged: freshJudge,
-    });
-    const allowFreshIsolated =
-      freshTier === "full_signoff" ||
-      freshJudge.forceVerify === true ||
-      freshJudge.taskDifficulty === "deep_reasoning";
+    const executionKind = resolveExecutionKind(freshJudge);
     if (
       !ctx.toggles.isolatedExec ||
       freshJudge.intentClarity !== "clear_actionable" ||
-      freshJudge.needsIsolatedExecP < ISOLATED_EXEC_MIN_CONFIDENCE ||
-      !allowFreshIsolated ||
+      executionKind === "interactive_or_coordination" ||
+      freshJudge.needsIsolatedExecP < DIRECT_ISOLATED_EXEC_MIN_CONFIDENCE ||
       NO_EDIT_OR_EXPLAIN_RE.test(ctx.text)
     ) {
+      return null;
+    }
+    if (
+      executionKind === "research_or_audit" &&
+      freshJudge.taskDifficulty !== "complex" &&
+      freshJudge.taskDifficulty !== "deep_reasoning"
+    ) {
+      return null;
+    }
+    const allowFreshIsolated = freshJudge.forceVerify === true || freshJudge.taskDifficulty === "deep_reasoning";
+    if (!allowFreshIsolated) {
       return null;
     }
     const spawnedOutcome = await this.trySpawnIsolated({
@@ -1775,6 +2017,9 @@ export class SessionLifecycleEngine {
   }
 
   private async handleConfirmedClarifying(ctx: JudgedBeforeTurnContext): Promise<BeforeTurnOutcome> {
+    if (resolveExecutionKind(ctx.judged) === "interactive_or_coordination") {
+      return this.exitClarifyingToDirect(ctx);
+    }
     const meets1BGate =
       ctx.snap.clarifyingRounds >= ctx.thresholds.isolatedMinClarifyingRounds ||
       ctx.snap.turnsSinceFreshOrCompact >= ctx.thresholds.isolatedMinTurns ||
@@ -1851,13 +2096,26 @@ export class SessionLifecycleEngine {
   }
 
   private async maybeSpawnFromDirect(ctx: JudgedBeforeTurnContext): Promise<BeforeTurnOutcome | null> {
+    const executionKind = resolveExecutionKind(ctx.judged);
     if (!ctx.toggles.isolatedExec || ctx.judged.intentClarity !== "clear_actionable") return null;
-    if (ctx.judged.needsIsolatedExecP < ISOLATED_EXEC_MIN_CONFIDENCE || NO_EDIT_OR_EXPLAIN_RE.test(ctx.text)) {
+    if (executionKind === "interactive_or_coordination" || NO_EDIT_OR_EXPLAIN_RE.test(ctx.text)) {
       return null;
     }
 
     const planAnchor = this.resolvePlanAnchorForSpawn(ctx.snap, "direct", ctx.judged.topicShiftP, ctx.text);
-    const { activePolicy, verificationTier: directVerificationTier } = this.resolveTierContext({
+    const minIsolatedConf = planAnchor ? ISOLATED_EXEC_MIN_CONFIDENCE : DIRECT_ISOLATED_EXEC_MIN_CONFIDENCE;
+    if (ctx.judged.needsIsolatedExecP < minIsolatedConf) {
+      return null;
+    }
+    if (
+      executionKind === "research_or_audit" &&
+      ctx.judged.taskDifficulty !== "complex" &&
+      ctx.judged.taskDifficulty !== "deep_reasoning"
+    ) {
+      return null;
+    }
+
+    const { activePolicy } = this.resolveTierContext({
       verifyEnabled: ctx.toggles.verify,
       text: ctx.text,
       recentExchanges: ctx.recentExchanges,
@@ -1873,9 +2131,7 @@ export class SessionLifecycleEngine {
       !planAnchor &&
       (ctx.usage.pct ?? 0) < ctx.thresholds.isolatedMinContextPct;
     const isHighSignalIsolatedTurn =
-      directVerificationTier === "full_signoff" ||
-      ctx.judged.forceVerify === true ||
-      ctx.judged.taskDifficulty === "deep_reasoning";
+      ctx.judged.forceVerify === true || ctx.judged.taskDifficulty === "deep_reasoning";
     const preferInlineForCache =
       guardrail?.preferInlineCheckpointBelowPct !== undefined &&
       !planAnchor &&
@@ -1885,11 +2141,12 @@ export class SessionLifecycleEngine {
       isHighSignalIsolatedTurn || (!isFreshEmptyDirectTurn && !preferInlineForCache);
     if (!allowDirectIsolated) return null;
 
+    const effectiveExchanges = !planAnchor && ctx.judged.topicShiftP >= 0.65 ? [] : ctx.recentExchanges;
     return this.trySpawnIsolated({
       botId: ctx.botId,
       threadId: ctx.threadId,
       text: ctx.text,
-      recentExchanges: ctx.recentExchanges,
+      recentExchanges: effectiveExchanges,
       planAnchor,
       judged: ctx.judged,
       runtime: ctx.runtime,
@@ -1962,6 +2219,102 @@ export class SessionLifecycleEngine {
     this.emitState(snap.threadId);
   }
 
+  private async handleWorkerAfterTurn(params: {
+    botId: string;
+    workerThreadId: string;
+    parentSnap: ThreadLifecycleSnapshot;
+    ok: boolean;
+    stopped: boolean;
+    replyText: string;
+    errorText?: string;
+    verifyEnabled: boolean;
+  }): Promise<void> {
+    const { botId, workerThreadId, parentSnap, ok, stopped, replyText, errorText, verifyEnabled } = params;
+    const card = parentSnap.isolatedTask;
+    if (!card) return;
+    const mainThreadId = parentSnap.threadId;
+    const now = this.now();
+    const wasStoppedByUser = stopped || card.status === "stopped";
+
+    if (ok && !wasStoppedByUser) {
+      const awaitingInput = detectWorkerAwaitingUserInput(replyText);
+      if (awaitingInput.awaiting) {
+        const noticeText = (replyText.trim() || awaitingInput.reason || "Waiting for user input.").slice(0, 3_500);
+        this.deps.appendMainNotice(botId, mainThreadId, noticeText, {
+          kind: "text",
+          turnSucceeded: true,
+          workerThreadId,
+        });
+        this.deps.store.patchThread(mainThreadId, {
+          phase: "awaiting_fix",
+          turnsSinceFreshOrCompact: parentSnap.turnsSinceFreshOrCompact + 1,
+          isolatedTask: {
+            ...card,
+            status: "awaiting_fix",
+            blockerSummary: awaitingInput.reason,
+            summary: noticeText.slice(0, 400),
+            verificationReport: null,
+            updatedAt: now,
+          },
+        });
+        this.emitState(mainThreadId);
+        return;
+      }
+
+      const tier: VerificationTier = verifyEnabled ? (card.verificationTier ?? "checkpoint") : "none";
+      if (tier === "none") {
+        const summary = (replyText.trim() || "Isolated execution completed.").slice(0, 3_500);
+        this.closeCompletedWorker({
+          botId,
+          mainThreadId,
+          card,
+          summary,
+          workerThreadId,
+          report: null,
+          now,
+          baseTurns: parentSnap.turnsSinceFreshOrCompact,
+          postNotice: true,
+        });
+        await this.maybeScheduleWarmCompact(botId, mainThreadId, true);
+        return;
+      }
+
+      const cardKind = card.executionKind ?? "workspace_build";
+      await this.runVerificationCycle({
+        botId,
+        mainThreadId,
+        workerThreadId,
+        card,
+        summaryText: replyText,
+        requireDiff: cardKind === "workspace_build",
+        allowAutoRework: true,
+        executionKind: cardKind,
+        postNoticeOnPass: true,
+      });
+      return;
+    }
+
+    const blocker = wasStoppedByUser ? undefined : (errorText || replyText || "Execution failed.").slice(0, 600);
+    const retainedCard: IsolatedTaskCardState = {
+      ...card,
+      status: wasStoppedByUser ? "stopped" : "awaiting_fix",
+      blockerSummary: blocker,
+      updatedAt: now,
+    };
+    this.deps.store.patchThread(mainThreadId, {
+      phase: "awaiting_fix",
+      isolatedTask: retainedCard,
+    });
+    this.emitState(mainThreadId);
+    this.emitIsolatedTelemetry({
+      botId,
+      mainThreadId,
+      snap: parentSnap,
+      outcome: wasStoppedByUser ? "stopped" : "failed",
+      now,
+    });
+  }
+
   async afterTurn(input: {
     botId: string;
     threadId: string;
@@ -1976,60 +2329,15 @@ export class SessionLifecycleEngine {
     if (!parentSnap?.isolatedTask && !this.deps.store.isBotEnabled(input.botId)) return;
 
     if (parentSnap?.isolatedTask) {
-      const mainThreadId = parentSnap.threadId;
-      const workerThreadId = input.threadId;
-      const now = this.now();
-      const wasStoppedByUser = input.stopped || parentSnap.isolatedTask.status === "stopped";
-
-      if (input.ok && !wasStoppedByUser) {
-        const tier: VerificationTier = toggles.verify ? (parentSnap.isolatedTask.verificationTier ?? "checkpoint") : "none";
-        if (tier === "none") {
-          const summary = (input.replyText.trim() || "Isolated execution completed.").slice(0, 3_500);
-          this.closeCompletedWorker({
-            botId: input.botId,
-            mainThreadId,
-            card: parentSnap.isolatedTask,
-            summary,
-            workerThreadId,
-            report: null,
-            now,
-            baseTurns: parentSnap.turnsSinceFreshOrCompact,
-            postNotice: true,
-          });
-          await this.maybeScheduleWarmCompact(input.botId, mainThreadId, true);
-          return;
-        }
-
-        await this.runVerificationCycle({
-          botId: input.botId,
-          mainThreadId,
-          workerThreadId,
-          card: parentSnap.isolatedTask,
-          summaryText: input.replyText,
-          requireDiff: true,
-          postNoticeOnPass: true,
-        });
-        return;
-      }
-
-      const blocker = wasStoppedByUser ? undefined : (input.errorText || input.replyText || "Execution failed.").slice(0, 600);
-      const retainedCard: IsolatedTaskCardState = {
-        ...parentSnap.isolatedTask,
-        status: wasStoppedByUser ? "stopped" : "awaiting_fix",
-        blockerSummary: blocker,
-        updatedAt: now,
-      };
-      this.deps.store.patchThread(mainThreadId, {
-        phase: "awaiting_fix",
-        isolatedTask: retainedCard,
-      });
-      this.emitState(mainThreadId);
-      this.emitIsolatedTelemetry({
+      await this.handleWorkerAfterTurn({
         botId: input.botId,
-        mainThreadId,
-        snap: parentSnap,
-        outcome: wasStoppedByUser ? "stopped" : "failed",
-        now,
+        workerThreadId: input.threadId,
+        parentSnap,
+        ok: input.ok,
+        stopped: input.stopped,
+        replyText: input.replyText,
+        errorText: input.errorText,
+        verifyEnabled: toggles.verify,
       });
       return;
     }
@@ -2163,6 +2471,8 @@ export class SessionLifecycleEngine {
       },
       summaryText: card.summary ?? "",
       requireDiff: false,
+      allowAutoRework: false,
+      executionKind: card.executionKind ?? "workspace_build",
       postNoticeOnPass,
     });
   }
