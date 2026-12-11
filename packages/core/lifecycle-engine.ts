@@ -15,22 +15,24 @@ import { classifyThinkingBalance } from "../shared/thinking-eval.ts";
 import { type PreTurnJudgeResult, SessionLifecycleJudgeClient } from "./judge-client.ts";
 import { ACCEPT_SIGNOFF_RE, resolveVerificationTier, SLASH_VERIFY_RE } from "./layer0-signals.ts";
 import {
+  buildClarifyingProtocol,
   buildExecutionBrief,
   buildPriorContextSummary,
   buildVerificationReworkPrompt,
   cleanExchangeText,
   extractAcceptanceCriteria,
   stripAbandonedExchanges,
-  VOLATILE_CLARIFYING_PROTOCOL,
   type BriefExchange,
+  type WorkspaceProjectState,
 } from "./readonly-policy.ts";
 import { selectTurnExecutionPolicy } from "./routing-selector.ts";
 import { SessionLifecycleStore } from "./state-store.ts";
 import {
+  captureWorkspaceBaseline,
+  detectWorkspaceProjectState,
   runL1DeterministicChecks,
   runVerificationPipeline,
-  snapshotWorkspaceFiles,
-  type WorkspaceSnapshot,
+  type WorkspaceBaseline,
 } from "./verification-engine.ts";
 
 export interface BeforeTurnOutcome {
@@ -105,6 +107,12 @@ const PLAN_INTENT_RE =
 const VOLATILE_READONLY_GUARD =
   "Read-only mode is active for this turn because the user explicitly asked not to modify files. Do NOT edit, create, or delete workspace files, and do NOT run mutating shell commands. Answer or plan concisely in text only.";
 
+function workspaceStateToHasExistingProject(state: WorkspaceProjectState): boolean | undefined {
+  if (state === "existing") return true;
+  if (state === "empty") return false;
+  return undefined;
+}
+
 function matchesAnchoredPlan(
   text: string,
   anchor: { userRequirements: readonly string[]; planText: string },
@@ -121,7 +129,7 @@ export class SessionLifecycleEngine {
   private readonly baseThresholds: LifecycleThresholds;
   private readonly hasExplicitThresholdOverride: boolean;
   private readonly deps: LifecycleEngineDeps;
-  private readonly preRunSnapshots = new Map<string, WorkspaceSnapshot>();
+  private readonly preRunBaselines = new Map<string, WorkspaceBaseline>();
   private readonly verifyGen = new Map<string, number>();
 
   constructor(deps: LifecycleEngineDeps) {
@@ -156,6 +164,24 @@ export class SessionLifecycleEngine {
     return snap;
   }
 
+  private resolveWorkspaceState(
+    botId: string,
+    threadId: string,
+    precomputedHasDiff?: boolean,
+  ): {
+    cwd?: string;
+    hasWorkspaceDiff: boolean;
+    workspaceState: WorkspaceProjectState;
+    hasExistingProject?: boolean;
+  } {
+    const cwd = this.deps.getWorkspaceDir?.(botId, threadId);
+    const hasWorkspaceDiff = precomputedHasDiff ?? this.deps.hasWorkspaceDiff(botId, threadId);
+    const detected = detectWorkspaceProjectState(cwd);
+    const workspaceState: WorkspaceProjectState = detected === "existing" || hasWorkspaceDiff ? "existing" : detected;
+    const hasExistingProject = workspaceStateToHasExistingProject(workspaceState);
+    return { cwd, hasWorkspaceDiff, workspaceState, hasExistingProject };
+  }
+
   private buildPolicy(params: {
     phase: LifecyclePhase;
     planReadOnly: boolean;
@@ -164,6 +190,7 @@ export class SessionLifecycleEngine {
     judged: PreTurnJudgeResult;
     runtime?: HarnessThreadRuntimeContext;
     autoRouteEnabled: boolean;
+    hasExistingProject?: boolean;
   }): TurnExecutionPolicy {
     return selectTurnExecutionPolicy({
       policy: this.deps.judge.getActivePolicy(),
@@ -175,6 +202,7 @@ export class SessionLifecycleEngine {
       difficultyP: params.judged.taskDifficultyP,
       runtime: params.runtime,
       autoRouteEnabled: params.autoRouteEnabled,
+      ...(params.hasExistingProject !== undefined ? { hasExistingProject: params.hasExistingProject } : {}),
     });
   }
 
@@ -252,19 +280,22 @@ export class SessionLifecycleEngine {
     threadId: string;
     text: string;
     savedAtTurn: number;
+    volatileInstruction: string;
     judged: PreTurnJudgeResult;
     runtime?: HarnessThreadRuntimeContext;
     autoRouteEnabled: boolean;
+    hasExistingProject?: boolean;
     now: number;
   }): BeforeTurnOutcome {
     const policy = this.buildPolicy({
       phase: "clarifying",
       planReadOnly: true,
-      volatileInstruction: VOLATILE_CLARIFYING_PROTOCOL,
+      volatileInstruction: params.volatileInstruction,
       scope: "intra_thread",
       judged: params.judged,
       runtime: params.runtime,
       autoRouteEnabled: params.autoRouteEnabled,
+      ...(params.hasExistingProject !== undefined ? { hasExistingProject: params.hasExistingProject } : {}),
     });
     const decision = this.makeDecision({ now: params.now, judged: params.judged, action: "enter_clarifying", policy });
     this.deps.store.patchThread(params.threadId, {
@@ -285,7 +316,7 @@ export class SessionLifecycleEngine {
     return {
       kind: "proceed",
       planReadOnly: true,
-      volatileInstruction: VOLATILE_CLARIFYING_PROTOCOL,
+      volatileInstruction: params.volatileInstruction,
       decision,
       policy,
     };
@@ -297,6 +328,7 @@ export class SessionLifecycleEngine {
     judged: PreTurnJudgeResult;
     runtime?: HarnessThreadRuntimeContext;
     autoRouteEnabled: boolean;
+    hasExistingProject?: boolean;
     now: number;
   }): BeforeTurnOutcome {
     const policy = this.buildPolicy({
@@ -307,6 +339,7 @@ export class SessionLifecycleEngine {
       judged: params.judged,
       runtime: params.runtime,
       autoRouteEnabled: params.autoRouteEnabled,
+      ...(params.hasExistingProject !== undefined ? { hasExistingProject: params.hasExistingProject } : {}),
     });
     const decision = this.makeDecision({ now: params.now, judged: params.judged, action: "passthrough", policy });
     this.deps.store.patchThread(params.threadId, { lastDecision: decision, lastTurnPolicy: policy });
@@ -354,6 +387,7 @@ export class SessionLifecycleEngine {
     prevPhase: LifecyclePhase;
     prevClarifyingRounds: number;
     autoFreshDividerId?: string;
+    hasExistingProject?: boolean;
   }): Promise<BeforeTurnOutcome | null> {
     const {
       botId,
@@ -370,6 +404,11 @@ export class SessionLifecycleEngine {
       autoFreshDividerId,
     } = params;
     const toggles = this.deps.store.getToggles();
+    const resolvedWs =
+      params.hasExistingProject !== undefined
+        ? { cwd: this.deps.getWorkspaceDir?.(botId, threadId), hasExistingProject: params.hasExistingProject }
+        : this.resolveWorkspaceState(botId, threadId);
+    const hasExistingProject = resolvedWs.hasExistingProject;
     const { acceptanceCriteria, verificationTier } = this.resolveTierContext({
       verifyEnabled: toggles.verify,
       text,
@@ -384,6 +423,7 @@ export class SessionLifecycleEngine {
       planAnchor,
       acceptanceCriteria,
       verificationTier,
+      ...(hasExistingProject !== undefined ? { hasExistingProject } : {}),
     });
     const policy = this.buildPolicy({
       phase: "executing_isolated",
@@ -392,16 +432,22 @@ export class SessionLifecycleEngine {
       judged,
       runtime,
       autoRouteEnabled,
+      hasExistingProject,
     });
     const decision = this.makeDecision({ now, judged, action: "spawn_isolated", policy, verificationTier });
-    const initialCwd = this.deps.getWorkspaceDir?.(botId, threadId);
-    const initialBaseline = initialCwd ? snapshotWorkspaceFiles(initialCwd) : undefined;
+    const initialCwd = resolvedWs.cwd;
+    const initialBaseline = initialCwd ? captureWorkspaceBaseline(initialCwd) : undefined;
     let registeredWorkerId: string | null = null;
     const registerCard = (workerThreadId: string): void => {
       const resolvedCwd = this.deps.getWorkspaceDir?.(botId, workerThreadId) ?? initialCwd ?? this.deps.getWorkspaceDir?.(botId, threadId);
-      const snapBaseline = resolvedCwd === initialCwd && initialBaseline ? initialBaseline : (resolvedCwd ? snapshotWorkspaceFiles(resolvedCwd) : undefined);
+      let snapBaseline: WorkspaceBaseline | undefined;
+      if (resolvedCwd === initialCwd && initialBaseline) {
+        snapBaseline = initialBaseline;
+      } else if (resolvedCwd) {
+        snapBaseline = captureWorkspaceBaseline(resolvedCwd);
+      }
       if (snapBaseline) {
-        this.preRunSnapshots.set(workerThreadId, snapBaseline);
+        this.preRunBaselines.set(workerThreadId, snapBaseline);
       }
       this.bumpVerifyGen(threadId);
       const card: IsolatedTaskCardState = {
@@ -458,7 +504,7 @@ export class SessionLifecycleEngine {
       };
     }
     if (registeredWorkerId) {
-      this.preRunSnapshots.delete(registeredWorkerId);
+      this.preRunBaselines.delete(registeredWorkerId);
       this.deps.store.patchThread(threadId, {
         phase: prevPhase,
         clarifyingRounds: prevClarifyingRounds,
@@ -496,6 +542,13 @@ export class SessionLifecycleEngine {
         : card.verificationRound && card.verificationRound > 1
           ? card.verificationRound - 1
           : 0;
+    const workerCwd = card.workerThreadId ? this.deps.getWorkspaceDir?.(params.botId, card.workerThreadId) : undefined;
+    const mainCwd = this.deps.getWorkspaceDir?.(params.botId, params.mainThreadId);
+    const detected = detectWorkspaceProjectState(workerCwd ?? mainCwd);
+    let hasExistingProject = workspaceStateToHasExistingProject(detected);
+    if (card.brief.startsWith("[Isolated Execution Brief — Existing Project Workspace]")) {
+      hasExistingProject = true;
+    }
     const thinkingBalance = classifyThinkingBalance({
       difficulty: params.snap.lastDecision?.taskDifficulty,
       phase: params.phase ?? "executing_isolated",
@@ -503,6 +556,7 @@ export class SessionLifecycleEngine {
       outputTokens: totalOut,
       durationMs,
       reworkCount,
+      ...(hasExistingProject !== undefined ? { hasExistingProject } : {}),
     });
     void this.deps.judge.sendTelemetry({
       schemaVersion: 1,
@@ -578,7 +632,7 @@ export class SessionLifecycleEngine {
       phase: report ? "verifying" : "executing_isolated",
       now,
     });
-    this.preRunSnapshots.delete(workerThreadId);
+    this.preRunBaselines.delete(workerThreadId);
     this.deps.deleteWorkerTask(botId, workerThreadId);
     return nextSnap;
   }
@@ -643,7 +697,7 @@ export class SessionLifecycleEngine {
       round: nextRound,
       maxAutoFixRounds,
       cwd,
-      beforeSnapshot: this.preRunSnapshots.get(workerThreadId),
+      beforeBaseline: this.preRunBaselines.get(workerThreadId),
       replyText: summaryText,
       userRequirements,
       acceptanceCriteria,
@@ -929,6 +983,8 @@ export class SessionLifecycleEngine {
     const rawExchanges = this.deps.getRecentExchanges(input.threadId);
     const recentExchanges = stripAbandonedExchanges(rawExchanges, snap.abandonedTriggerTexts, justAbandoned);
     const usage = this.deps.getContextUsagePct(input.botId, input.threadId);
+    const { hasWorkspaceDiff, workspaceState, hasExistingProject } = this.resolveWorkspaceState(input.botId, input.threadId);
+    const clarifyingProtocol = buildClarifyingProtocol(workspaceState);
     const judged = await this.deps.judge.decidePreTurn({
       botId: input.botId,
       threadId: input.threadId,
@@ -937,7 +993,8 @@ export class SessionLifecycleEngine {
       clarifyingRounds: snap.clarifyingRounds,
       turnsSinceFreshOrCompact: snap.turnsSinceFreshOrCompact,
       contextUsagePct: usage.pct,
-      hasWorkspaceDiff: this.deps.hasWorkspaceDiff(input.botId, input.threadId),
+      hasWorkspaceDiff,
+      ...(hasExistingProject !== undefined ? { hasExistingProject } : {}),
       hasIsolatedExecutionActive: snap.phase === "executing_isolated",
       recentExchanges: justAbandoned ? [] : recentExchanges,
       ...(runtime
@@ -966,6 +1023,7 @@ export class SessionLifecycleEngine {
         judged,
         runtime,
         autoRouteEnabled: toggles.autoRoute,
+        hasExistingProject,
         now,
       });
     }
@@ -981,9 +1039,11 @@ export class SessionLifecycleEngine {
             threadId: input.threadId,
             text: input.text,
             savedAtTurn: snap.turnsSinceFreshOrCompact,
+            volatileInstruction: clarifyingProtocol,
             judged,
             runtime,
             autoRouteEnabled: toggles.autoRoute,
+            hasExistingProject,
             now,
           });
         }
@@ -993,6 +1053,7 @@ export class SessionLifecycleEngine {
           judged,
           runtime,
           autoRouteEnabled: toggles.autoRoute,
+          hasExistingProject,
           now,
         });
       }
@@ -1095,6 +1156,7 @@ export class SessionLifecycleEngine {
         judged,
         runtime,
         autoRouteEnabled: toggles.autoRoute,
+        hasExistingProject,
       });
       const decision = this.makeDecision({
         now,
@@ -1170,7 +1232,8 @@ export class SessionLifecycleEngine {
                 clarifyingRounds: 0,
                 turnsSinceFreshOrCompact: 0,
                 contextUsagePct: 0,
-                hasWorkspaceDiff: this.deps.hasWorkspaceDiff(input.botId, input.threadId),
+                hasWorkspaceDiff,
+                ...(hasExistingProject !== undefined ? { hasExistingProject } : {}),
                 hasIsolatedExecutionActive: false,
                 recentExchanges: [],
               })
@@ -1184,11 +1247,12 @@ export class SessionLifecycleEngine {
         const freshPolicy = this.buildPolicy({
           phase: willEnterClarifying ? "clarifying" : "direct",
           planReadOnly: willEnterClarifying,
-          ...(willEnterClarifying ? { volatileInstruction: VOLATILE_CLARIFYING_PROTOCOL } : {}),
+          ...(willEnterClarifying ? { volatileInstruction: clarifyingProtocol } : {}),
           scope: "fresh_turn",
           judged: freshJudge,
           runtime,
           autoRouteEnabled: toggles.autoRoute,
+          hasExistingProject,
         });
         const decision = this.makeDecision({ now, judged, action: "auto_fresh", policy: freshPolicy });
 
@@ -1222,7 +1286,7 @@ export class SessionLifecycleEngine {
           return {
             kind: "proceed",
             planReadOnly: true,
-            volatileInstruction: VOLATILE_CLARIFYING_PROTOCOL,
+            volatileInstruction: clarifyingProtocol,
             autoFreshDividerId: divider.id,
             decision,
             policy: freshPolicy,
@@ -1259,6 +1323,7 @@ export class SessionLifecycleEngine {
             prevPhase: "direct",
             prevClarifyingRounds: 0,
             autoFreshDividerId: divider.id,
+            hasExistingProject,
           });
           if (spawnedOutcome) {
             this.deps.store.patchThread(input.threadId, { planAnchor: null });
@@ -1297,6 +1362,7 @@ export class SessionLifecycleEngine {
             now,
             prevPhase: "clarifying",
             prevClarifyingRounds: snap.clarifyingRounds,
+            hasExistingProject,
           });
           if (spawnedOutcome) return spawnedOutcome;
         }
@@ -1308,6 +1374,7 @@ export class SessionLifecycleEngine {
           judged,
           runtime,
           autoRouteEnabled: toggles.autoRoute,
+          hasExistingProject,
         });
         const decision = this.makeDecision({ now, judged, action: "exit_clarifying_direct", policy });
         this.deps.store.patchThread(input.threadId, {
@@ -1338,6 +1405,7 @@ export class SessionLifecycleEngine {
           judged,
           runtime,
           autoRouteEnabled: toggles.autoRoute,
+          hasExistingProject,
         });
         const decision = this.makeDecision({ now, judged, action: "exit_clarifying_direct", policy });
         this.deps.store.patchThread(input.threadId, {
@@ -1355,11 +1423,12 @@ export class SessionLifecycleEngine {
       const policy = this.buildPolicy({
         phase: "clarifying",
         planReadOnly: true,
-        volatileInstruction: VOLATILE_CLARIFYING_PROTOCOL,
+        volatileInstruction: clarifyingProtocol,
         scope: "intra_thread",
         judged,
         runtime,
         autoRouteEnabled: toggles.autoRoute,
+        hasExistingProject,
       });
       const decision = this.makeDecision({ now, judged, action: "stay_clarifying", policy });
       const cleanedReq = cleanExchangeText(input.text, 280);
@@ -1384,7 +1453,7 @@ export class SessionLifecycleEngine {
       return {
         kind: "proceed",
         planReadOnly: true,
-        volatileInstruction: VOLATILE_CLARIFYING_PROTOCOL,
+        volatileInstruction: clarifyingProtocol,
         decision,
         policy,
       };
@@ -1401,9 +1470,11 @@ export class SessionLifecycleEngine {
         threadId: input.threadId,
         text: input.text,
         savedAtTurn: snap.turnsSinceFreshOrCompact,
+        volatileInstruction: clarifyingProtocol,
         judged,
         runtime,
         autoRouteEnabled: toggles.autoRoute,
+        hasExistingProject,
         now,
       });
     }
@@ -1457,6 +1528,7 @@ export class SessionLifecycleEngine {
         now,
         prevPhase: "direct",
         prevClarifyingRounds: 0,
+        hasExistingProject,
       });
       if (spawnedOutcome) return spawnedOutcome;
     }
@@ -1470,6 +1542,7 @@ export class SessionLifecycleEngine {
       judged,
       runtime,
       autoRouteEnabled: toggles.autoRoute,
+      hasExistingProject,
     });
     const decision = this.makeDecision({ now, judged, action: "passthrough", policy });
     this.deps.store.patchThread(input.threadId, { lastDecision: decision, lastTurnPolicy: policy });
@@ -1635,7 +1708,7 @@ export class SessionLifecycleEngine {
     if (!card) return snap;
 
     const now = this.now();
-    this.preRunSnapshots.delete(card.workerThreadId);
+    this.preRunBaselines.delete(card.workerThreadId);
     this.deps.deleteWorkerTask(botId, card.workerThreadId);
 
     const acceptedCard: IsolatedTaskCardState = {
@@ -1714,7 +1787,7 @@ export class SessionLifecycleEngine {
     const card = snap.isolatedTask;
     this.bumpVerifyGen(threadId);
     if (card?.workerThreadId) {
-      this.preRunSnapshots.delete(card.workerThreadId);
+      this.preRunBaselines.delete(card.workerThreadId);
     }
     if (
       card?.workerThreadId &&
@@ -1766,7 +1839,7 @@ export class SessionLifecycleEngine {
     if (snap.isolatedTask?.workerThreadId) {
       const now = this.now();
       this.bumpVerifyGen(mainThreadId);
-      this.preRunSnapshots.delete(snap.isolatedTask.workerThreadId);
+      this.preRunBaselines.delete(snap.isolatedTask.workerThreadId);
       if (snap.isolatedTask.status === "running") {
         void this.deps.interruptWorker(botId, snap.isolatedTask.workerThreadId).catch(() => {});
       }
@@ -1806,7 +1879,7 @@ export class SessionLifecycleEngine {
   sweepStaleWorkers(botResolver: (mainThreadId: string) => string | undefined): void {
     for (const { mainThreadId, workerThreadId } of this.deps.store.listStaleWorkers(this.now())) {
       this.bumpVerifyGen(mainThreadId);
-      this.preRunSnapshots.delete(workerThreadId);
+      this.preRunBaselines.delete(workerThreadId);
       const botId = botResolver(mainThreadId);
       if (botId) this.deps.deleteWorkerTask(botId, workerThreadId);
       const snap = this.deps.store.getThread(mainThreadId);

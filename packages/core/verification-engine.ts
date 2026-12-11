@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -10,13 +10,56 @@ import {
   type VerificationReport,
   type VerificationTier,
 } from "../shared/contracts.ts";
-import { buildVerificationAuditPrompt } from "./readonly-policy.ts";
+import { buildVerificationAuditPrompt, type WorkspaceProjectState } from "./readonly-policy.ts";
+
+export type { WorkspaceProjectState };
 
 const execFileAsync = promisify(execFile);
 
 export type WorkspaceSnapshot = Map<string, { size: number; mtimeMs: number }>;
 
-const SKIP_DIRS = new Set([".git", "node_modules", "dist", "dist-server", ".next", ".wrangler", ".cache"]);
+export interface WorkspaceBaseline {
+  files: WorkspaceSnapshot;
+  gitHead?: string;
+  gitDirty?: Map<string, { status: string; size: number; mtimeMs: number }>;
+}
+
+const SKIP_DIRS = new Set([
+  ".git",
+  "node_modules",
+  "dist",
+  "dist-server",
+  ".next",
+  ".wrangler",
+  ".cache",
+  "build",
+  "coverage",
+  "target",
+  ".venv",
+  "venv",
+  "__pycache__",
+  ".turbo",
+]);
+const WORKSPACE_PROBE_IGNORE = new Set([
+  ".git",
+  ".hg",
+  ".svn",
+  ".DS_Store",
+  "Thumbs.db",
+  "node_modules",
+  ".cache",
+  ".next",
+  ".wrangler",
+  "dist",
+  "dist-server",
+  "build",
+  "coverage",
+  "target",
+  ".venv",
+  "venv",
+  "__pycache__",
+  ".turbo",
+]);
 const EXCERPT_EXTS = new Set([".html", ".htm", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".css", ".json", ".py", ".md"]);
 const CLAIMED_FILE_EXTS =
   "(?:html?|js|mjs|cjs|ts|tsx|jsx|css|json|py|md|txt|csv|svg|ya?ml|sh)";
@@ -26,6 +69,50 @@ const FENCED_CODE_RE = /```[\s\S]*?```/g;
 const BACKTICK_SHELL_CMD_RE =
   /`(?:node|npx|npm|pnpm|yarn|bun|deno|python3?|bash|sh|zsh|chmod|ls|cat|curl|git|rm|cp|mv|mkdir|cd|tsx|ts-node|vitest|jest|pytest)\s+[^`\n]+`/gi;
 const RESPONSIVE_HINT_RE = /(?:移动|手机|响应式|多端|多终端|390|mobile|responsive|viewport|desktop)/i;
+const GIT_CANDIDATE_PATHS =
+  process.platform === "win32"
+    ? [
+        "C:\\Program Files\\Git\\cmd\\git.exe",
+        "C:\\Program Files\\Git\\bin\\git.exe",
+        "C:\\Program Files (x86)\\Git\\cmd\\git.exe",
+      ]
+    : ["/usr/bin/git", "/usr/local/bin/git", "/opt/homebrew/bin/git", "/bin/git"];
+
+let cachedGitExecutable: string | null | undefined;
+
+function resolveGitExecutable(): string | null {
+  if (cachedGitExecutable !== undefined) return cachedGitExecutable;
+  for (const candidate of GIT_CANDIDATE_PATHS) {
+    if (existsSync(candidate)) {
+      cachedGitExecutable = candidate;
+      return candidate;
+    }
+  }
+  cachedGitExecutable = null;
+  return null;
+}
+
+function readSortedEntries(dir: string) {
+  try {
+    return readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+  } catch {
+    return null;
+  }
+}
+
+function statRegularFile(absPath: string): { size: number; mtimeMs: number } | null {
+  try {
+    const st = statSync(absPath);
+    return st.isFile() ? { size: st.size, mtimeMs: Math.trunc(st.mtimeMs) } : null;
+  } catch {
+    return null;
+  }
+}
+
+function isSameFileMeta(a?: { size: number; mtimeMs: number }, b?: { size: number; mtimeMs: number }): boolean {
+  if (!a || !b) return false;
+  return a.size === b.size && a.mtimeMs === b.mtimeMs;
+}
 
 function toPosix(p: string): string {
   return p.split(path.sep).join("/");
@@ -40,33 +127,48 @@ function resolveUnderWorkspace(cwd: string, relOrAbs: string): { abs: string; re
   return { abs, rel };
 }
 
-/** Captures a lightweight size/mtime snapshot of files under cwd (depth <= 4, max 500 entries). */
+function probeDirectoryEntries(dir: string, depth: number, budget: { visited: number }): "existing" | "unknown" | null {
+  if (depth > 3) return null;
+  const entries = readSortedEntries(dir);
+  if (!entries) return null;
+  for (const entry of entries.filter((item) => !WORKSPACE_PROBE_IGNORE.has(item.name))) {
+    if (budget.visited >= 100) return "unknown";
+    budget.visited += 1;
+    if (entry.isFile()) return "existing";
+    if (!entry.isDirectory()) continue;
+    const nested = probeDirectoryEntries(path.join(dir, entry.name), depth + 1, budget);
+    if (nested) return nested;
+  }
+  return null;
+}
+
+/** Quickly detects whether cwd contains an existing project, is empty, or is unavailable. */
+export function detectWorkspaceProjectState(cwd?: string): WorkspaceProjectState {
+  if (!cwd || !existsSync(cwd)) return "unknown";
+  const root = path.resolve(cwd);
+  if (!readSortedEntries(root)) return "unknown";
+  return probeDirectoryEntries(root, 0, { visited: 0 }) ?? "empty";
+}
+
+/** Captures a lightweight size/mtime snapshot of files under cwd (depth <= 8, max 5,000 entries). */
 export function snapshotWorkspaceFiles(cwd?: string): WorkspaceSnapshot {
   const out: WorkspaceSnapshot = new Map();
   if (!cwd || !existsSync(cwd)) return out;
   const root = path.resolve(cwd);
 
   const walk = (dir: string, depth: number) => {
-    if (depth > 4 || out.size >= 500) return;
-    let entries;
-    try {
-      entries = readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
+    if (depth > 8 || out.size >= 5_000) return;
+    const entries = readSortedEntries(dir);
+    if (!entries) return;
     for (const entry of entries) {
-      if (out.size >= 500) return;
+      if (out.size >= 5_000) return;
       if (SKIP_DIRS.has(entry.name)) continue;
       const abs = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         walk(abs, depth + 1);
       } else if (entry.isFile()) {
-        try {
-          const st = statSync(abs);
-          out.set(toPosix(path.relative(root, abs)), { size: st.size, mtimeMs: Math.trunc(st.mtimeMs) });
-        } catch {
-          // Ignore unreadable entries.
-        }
+        const meta = statRegularFile(abs);
+        if (meta) out.set(toPosix(path.relative(root, abs)), meta);
       }
     }
   };
@@ -75,24 +177,115 @@ export function snapshotWorkspaceFiles(cwd?: string): WorkspaceSnapshot {
   return out;
 }
 
-async function listGitChangedFiles(cwd: string): Promise<string[]> {
-  if (!existsSync(path.join(cwd, ".git"))) return [];
+function parseGitPorcelain(stdout: string): Array<{ status: string; path: string }> {
+  const out: Array<{ status: string; path: string }> = [];
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    if (rawLine.length < 4) continue;
+    const status = rawLine.slice(0, 2);
+    let candidate = rawLine.slice(3).trim();
+    const arrowIdx = candidate.indexOf(" -> ");
+    if (arrowIdx >= 0) candidate = candidate.slice(arrowIdx + 4).trim();
+    candidate = candidate.replace(/^"(.*)"$/, "$1");
+    if (candidate) out.push({ status, path: toPosix(candidate) });
+  }
+  return out;
+}
+
+async function listGitChangedEntries(cwd: string): Promise<Array<{ status: string; path: string }>> {
+  const gitBin = resolveGitExecutable();
+  if (!gitBin || !existsSync(path.join(cwd, ".git"))) return [];
   try {
-    const { stdout } = await execFileAsync("git", ["-C", cwd, "status", "--porcelain"], {
-      timeout: 2_500,
-    });
-    const out: string[] = [];
-    for (const rawLine of stdout.split(/\r?\n/)) {
-      if (rawLine.length < 4) continue;
-      let candidate = rawLine.slice(3).trim();
-      const arrowIdx = candidate.indexOf(" -> ");
-      if (arrowIdx >= 0) candidate = candidate.slice(arrowIdx + 4).trim();
-      candidate = candidate.replace(/^"(.*)"$/, "$1");
-      if (candidate) out.push(toPosix(candidate));
-    }
-    return out;
+    const { stdout } = await execFileAsync(
+      gitBin,
+      ["-C", cwd, "-c", "core.quotepath=false", "status", "--porcelain", "-uall"],
+      { timeout: 2_500 },
+    );
+    return parseGitPorcelain(stdout);
   } catch {
     return [];
+  }
+}
+
+function readGitHeadSync(gitBin: string, cwd: string): string | undefined {
+  try {
+    const headOut = execFileSync(gitBin, ["-C", cwd, "rev-parse", "HEAD"], {
+      encoding: "utf8",
+      timeout: 1_500,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return headOut || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function readGitDirtySync(
+  gitBin: string,
+  cwd: string,
+): Map<string, { status: string; size: number; mtimeMs: number }> | undefined {
+  try {
+    const statusOut = execFileSync(
+      gitBin,
+      ["-C", cwd, "-c", "core.quotepath=false", "status", "--porcelain", "-uall"],
+      {
+        encoding: "utf8",
+        timeout: 1_500,
+        stdio: ["ignore", "pipe", "ignore"],
+      },
+    );
+    const gitDirty = new Map<string, { status: string; size: number; mtimeMs: number }>();
+    for (const entry of parseGitPorcelain(statusOut)) {
+      const resolved = resolveUnderWorkspace(cwd, entry.path);
+      if (!resolved) continue;
+      const meta = statRegularFile(resolved.abs);
+      if (meta) gitDirty.set(resolved.rel, { status: entry.status, ...meta });
+    }
+    return gitDirty;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Captures both a bounded file snapshot and pre-existing git HEAD / dirty baseline before execution. */
+export function captureWorkspaceBaseline(cwd?: string): WorkspaceBaseline {
+  const files = snapshotWorkspaceFiles(cwd);
+  const gitBin = resolveGitExecutable();
+  if (!cwd || !gitBin || !existsSync(path.join(cwd, ".git"))) {
+    return { files };
+  }
+  const gitHead = readGitHeadSync(gitBin, cwd);
+  const gitDirty = readGitDirtySync(gitBin, cwd);
+
+  return {
+    files,
+    ...(gitHead ? { gitHead } : {}),
+    ...(gitDirty ? { gitDirty } : {}),
+  };
+}
+
+function collectSnapshotDiffs(
+  before: WorkspaceSnapshot | undefined,
+  after: WorkspaceSnapshot,
+  changed: Set<string>,
+): void {
+  for (const [rel, meta] of after.entries()) {
+    if (!isSameFileMeta(before?.get(rel), meta)) {
+      changed.add(rel);
+    }
+  }
+}
+
+async function collectSnapshotGitFallback(
+  cwd: string,
+  before: WorkspaceSnapshot | undefined,
+  after: WorkspaceSnapshot,
+  changed: Set<string>,
+): Promise<void> {
+  for (const entry of await listGitChangedEntries(cwd)) {
+    const resolved = resolveUnderWorkspace(cwd, entry.path);
+    if (!resolved || !statRegularFile(resolved.abs)) continue;
+    if (isSameFileMeta(before?.get(resolved.rel), after.get(resolved.rel))) continue;
+    changed.add(resolved.rel);
   }
 }
 
@@ -102,22 +295,84 @@ export async function diffWorkspaceSnapshots(before: WorkspaceSnapshot | undefin
   const after = snapshotWorkspaceFiles(cwd);
   const changed = new Set<string>();
   if (before) {
-    for (const [rel, meta] of after.entries()) {
-      const prev = before.get(rel);
-      if (!prev || prev.size !== meta.size || prev.mtimeMs !== meta.mtimeMs) {
-        changed.add(rel);
-      }
-    }
+    collectSnapshotDiffs(before, after, changed);
   }
   if (!before || changed.size === 0) {
-    for (const gitRel of await listGitChangedFiles(cwd)) {
-      const resolved = resolveUnderWorkspace(cwd, gitRel);
-      if (resolved && existsSync(resolved.abs)) {
-        changed.add(resolved.rel);
-      }
+    await collectSnapshotGitFallback(cwd, before, after, changed);
+  }
+  return [...changed].sort((a, b) => a.localeCompare(b));
+}
+
+function isUnchangedGitDirtyEntry(
+  rel: string,
+  status: string,
+  meta: { size: number; mtimeMs: number },
+  baseline: WorkspaceBaseline | undefined,
+): boolean {
+  const prevGit = baseline?.gitDirty?.get(rel);
+  if (prevGit) {
+    return prevGit.status === status && isSameFileMeta(prevGit, meta);
+  }
+  if (baseline?.gitDirty) return false;
+  return isSameFileMeta(baseline?.files.get(rel), meta);
+}
+
+async function collectGitDirtyDiffs(
+  cwd: string,
+  baseline: WorkspaceBaseline | undefined,
+  changed: Set<string>,
+): Promise<void> {
+  for (const entry of await listGitChangedEntries(cwd)) {
+    const resolved = resolveUnderWorkspace(cwd, entry.path);
+    if (!resolved) continue;
+    const meta = statRegularFile(resolved.abs);
+    if (!meta || isUnchangedGitDirtyEntry(resolved.rel, entry.status, meta, baseline)) continue;
+    changed.add(resolved.rel);
+  }
+}
+
+async function collectGitCommittedDiffs(
+  cwd: string,
+  baseHead: string,
+  changed: Set<string>,
+): Promise<void> {
+  const gitBin = resolveGitExecutable();
+  if (!gitBin) return;
+  try {
+    const { stdout: headStdout } = await execFileAsync(gitBin, ["-C", cwd, "rev-parse", "HEAD"], { timeout: 2_500 });
+    const currentHead = headStdout.trim();
+    if (!currentHead || currentHead === baseHead) return;
+    const { stdout: diffOut } = await execFileAsync(
+      gitBin,
+      ["-C", cwd, "-c", "core.quotepath=false", "diff", "--name-only", baseHead, "HEAD"],
+      { timeout: 2_500 },
+    );
+    for (const rawLine of diffOut.split(/\r?\n/)) {
+      const candidate = rawLine.trim().replace(/^"(.*)"$/, "$1");
+      if (!candidate) continue;
+      const resolved = resolveUnderWorkspace(cwd, toPosix(candidate));
+      if (resolved && statRegularFile(resolved.abs)) changed.add(resolved.rel);
+    }
+  } catch {
+    // Ignore git commit comparison errors.
+  }
+}
+
+/** Computes files added, modified, or committed since a WorkspaceBaseline without misattributing untouched dirty files. */
+export async function diffWorkspaceBaseline(baseline: WorkspaceBaseline | undefined, cwd?: string): Promise<string[]> {
+  if (!cwd || !existsSync(cwd)) return [];
+  const after = snapshotWorkspaceFiles(cwd);
+  const changed = new Set<string>();
+  collectSnapshotDiffs(baseline?.files, after, changed);
+
+  if (existsSync(path.join(cwd, ".git"))) {
+    await collectGitDirtyDiffs(cwd, baseline, changed);
+    if (baseline?.gitHead) {
+      await collectGitCommittedDiffs(cwd, baseline.gitHead, changed);
     }
   }
-  return [...changed].sort();
+
+  return [...changed].sort((a, b) => a.localeCompare(b));
 }
 
 /** Extracts plausible file paths mentioned in the worker summary, ignoring URLs and engine notes. */
@@ -322,13 +577,14 @@ function findMissingHtmlAssets(cwd: string, htmlAbsPath: string, htmlRelPath: st
 export async function runL1DeterministicChecks(input: {
   cwd?: string;
   beforeSnapshot?: WorkspaceSnapshot;
+  beforeBaseline?: WorkspaceBaseline;
   replyText: string;
   tier: VerificationTier;
   acceptanceCriteria: readonly string[];
   userRequirements: readonly string[];
   requireDiff?: boolean;
 }): Promise<{ checks: VerificationCheckItem[]; changedFiles: string[]; passed: boolean }> {
-  const { cwd, beforeSnapshot, replyText, tier, acceptanceCriteria, userRequirements, requireDiff = true } = input;
+  const { cwd, beforeSnapshot, beforeBaseline, replyText, tier, acceptanceCriteria, userRequirements, requireDiff = true } = input;
   if (!cwd || !existsSync(cwd)) {
     return {
       checks: [
@@ -345,7 +601,9 @@ export async function runL1DeterministicChecks(input: {
     };
   }
 
-  const changedFiles = await diffWorkspaceSnapshots(beforeSnapshot, cwd);
+  const changedFiles = beforeBaseline
+    ? await diffWorkspaceBaseline(beforeBaseline, cwd)
+    : await diffWorkspaceSnapshots(beforeSnapshot, cwd);
   const claimedPaths = extractClaimedFilePaths(replyText, cwd);
   const missingClaimed: string[] = [];
   const emptyClaimed: string[] = [];
@@ -594,6 +852,7 @@ export async function runVerificationPipeline(input: {
   maxAutoFixRounds: number;
   cwd?: string;
   beforeSnapshot?: WorkspaceSnapshot;
+  beforeBaseline?: WorkspaceBaseline;
   replyText: string;
   userRequirements: readonly string[];
   acceptanceCriteria: readonly string[];
@@ -611,6 +870,7 @@ export async function runVerificationPipeline(input: {
   const l1 = await runL1DeterministicChecks({
     cwd: input.cwd,
     beforeSnapshot: input.beforeSnapshot,
+    beforeBaseline: input.beforeBaseline,
     replyText: input.replyText,
     tier: input.tier,
     acceptanceCriteria: input.acceptanceCriteria,

@@ -154,4 +154,56 @@ describe("OptimalThinkingBench & LLMRouterBench evaluator", () => {
       }),
     ).toBe("underthinking");
   });
+
+  it("relaxes clarifying overthinking thresholds when inspecting an existing project", () => {
+    expect(
+      classifyThinkingBalance({
+        difficulty: "complex",
+        phase: "clarifying",
+        outcome: "completed",
+        outputTokens: 1_800,
+        durationMs: 60_000,
+        hasExistingProject: true,
+      }),
+    ).toBe("optimal");
+
+    expect(
+      classifyThinkingBalance({
+        difficulty: "complex",
+        phase: "clarifying",
+        outcome: "completed",
+        outputTokens: 2_600,
+        hasExistingProject: true,
+      }),
+    ).toBe("overthinking");
+
+    expect(
+      classifyThinkingBalance({
+        difficulty: "complex",
+        phase: "clarifying",
+        outcome: "completed",
+        durationMs: 95_000,
+        hasExistingProject: true,
+      }),
+    ).toBe("overthinking");
+
+    expect(
+      classifyThinkingBalance({
+        difficulty: "complex",
+        phase: "clarifying",
+        outcome: "completed",
+        outputTokens: 1_500,
+        hasExistingProject: false,
+      }),
+    ).toBe("overthinking");
+
+    expect(
+      classifyThinkingBalance({
+        difficulty: "complex",
+        phase: "clarifying",
+        outcome: "completed",
+        durationMs: 35_000,
+      }),
+    ).toBe("overthinking");
+  });
 });

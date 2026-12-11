@@ -568,6 +568,9 @@ export async function handleHarnessDecide(
   let recommendedPolicy: TurnExecutionPolicy | undefined;
   if (parsed.data.runtime) {
     const rt = parsed.data.runtime;
+    const stateObj = isPlainObject(parsed.data.state) ? parsed.data.state : undefined;
+    const hasExistingProject =
+      typeof stateObj?.hasExistingProject === "boolean" ? stateObj.hasExistingProject : undefined;
     const scope: "intra_thread" | "isolated_worker" =
       typeof isoRaw?.noul === "number" && isoRaw.noul >= 0.65 && clarityRaw?.choice === "clear_actionable"
         ? "isolated_worker"
@@ -589,6 +592,7 @@ export async function handleHarnessDecide(
       offeredEffortLevels: profile?.effortLevels,
       offeredVariants: profile?.variants,
       supportsModelVariants: Boolean(profile?.variants?.length),
+      ...(hasExistingProject !== undefined ? { hasExistingProject } : {}),
     });
   }
 

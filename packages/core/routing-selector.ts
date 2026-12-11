@@ -18,6 +18,7 @@ export interface SelectTurnPolicyInput {
   difficultyP: number;
   runtime?: HarnessThreadRuntimeContext;
   autoRouteEnabled: boolean;
+  hasExistingProject?: boolean;
 }
 
 /**
@@ -57,5 +58,6 @@ export function selectTurnExecutionPolicy(input: SelectTurnPolicyInput): TurnExe
     offeredVariants: runtime.offeredVariants,
     supportsModelVariants: runtime.supportsModelVariants,
     catalogModels: runtime.catalogModels,
+    ...(input.hasExistingProject !== undefined ? { hasExistingProject: input.hasExistingProject } : {}),
   });
 }

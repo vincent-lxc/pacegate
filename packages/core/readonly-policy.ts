@@ -5,18 +5,40 @@ import {
   type VerificationTier,
 } from "../shared/contracts.ts";
 
+export type WorkspaceProjectState = "empty" | "existing" | "unknown";
+
 /**
  * Injected only into the volatile prompt section during read-only clarifying turns so systemStable remains byte-identical.
- * Explicitly instructs engines never to offload plans into external implementation_plan.md / brain artifacts.
+ * Allows targeted read-only codebase inspection when an existing project is present, while forbidding writes and external plan artifacts.
  */
 export const VOLATILE_CLARIFYING_PROTOCOL = [
   "Read-only planning mode is active for this turn.",
   "Do not modify workspace files, create branches, run git commit/push, or write plans into external artifact/markdown files such as implementation_plan.md.",
-  "Do NOT invoke shell, terminal, or command-execution tools (including ls, pwd, find, or cat) to probe the workspace in this turn; respond purely with inline Markdown text from the prompt context.",
-  "Always write the full structured proposal and clarifying options directly in your inline chat reply text, then clarify ambiguous requirements and key trade-offs with concise numbered questions.",
-  "Include a short structured '验收标准 / Acceptance Criteria' bullet section (covering key user flows, roles, and desktop/mobile viewports when relevant) inside your proposal.",
+  "If the workspace already contains an existing project, you may use targeted read-only file reads or read-only inspection commands (such as ls, find, rg, cat, or git status/diff) to ground your plan in the actual codebase; never execute write, build, install, or side-effecting commands.",
+  "Always write the full structured proposal and clarifying options directly in your inline chat reply text, referencing concrete existing files or interfaces when relevant, then clarify ambiguous requirements and key trade-offs with concise numbered questions.",
+  "Include a short structured '验收标准 / Acceptance Criteria' bullet section (covering key user flows, constraints, and edge cases; include roles and desktop/mobile viewports when relevant) inside your proposal.",
   "Wait for the user's confirmation before executing code edits.",
 ].join(" ");
+
+/**
+ * Strict no-probe clarifying protocol used only when the workspace is verified empty (greenfield setup),
+ * preventing pointless directory probing turns before any files exist.
+ */
+export const VOLATILE_CLARIFYING_PROTOCOL_EMPTY_WORKSPACE = [
+  "Read-only planning mode is active for this turn.",
+  "Do not modify workspace files, create branches, run git commit/push, or write plans into external artifact/markdown files such as implementation_plan.md.",
+  "The workspace currently has no existing project files; do NOT invoke shell, terminal, or command-execution tools (including ls, pwd, find, or cat) to probe an empty directory in this turn — respond directly with inline Markdown text from the prompt context.",
+  "Always write the full structured proposal and clarifying options directly in your inline chat reply text, then clarify ambiguous requirements and key trade-offs with concise numbered questions.",
+  "Include a short structured '验收标准 / Acceptance Criteria' bullet section (covering key user flows, constraints, and edge cases; include roles and desktop/mobile viewports when relevant) inside your proposal.",
+  "Wait for the user's confirmation before executing code edits.",
+].join(" ");
+
+/** Selects the read-only clarifying protocol suited for an empty vs existing/unknown workspace. */
+export function buildClarifyingProtocol(workspaceState?: WorkspaceProjectState): string {
+  return workspaceState === "empty"
+    ? VOLATILE_CLARIFYING_PROTOCOL_EMPTY_WORKSPACE
+    : VOLATILE_CLARIFYING_PROTOCOL;
+}
 
 export interface BriefExchange {
   role: "user" | "assistant";
@@ -50,6 +72,21 @@ export function cleanExchangeText(raw: string, maxChars: number): string {
       .trim(),
   );
   return cleaned.length > maxChars ? `${cleaned.slice(0, maxChars)}…` : cleaned;
+}
+
+/** Preserves structured plan layout and short fenced code snippets (<= 600 chars) for isolated execution handoff. */
+export function cleanConfirmedPlanText(raw: string, maxChars = 3_600): string {
+  const withBoundedBlocks = redactSensitiveText(raw)
+    .replace(ATTACHED_TAG_RE, "[attachment]")
+    .replace(/```[\s\S]*?```/g, (block) => (block.length <= 600 ? block : "[code-block truncated]"));
+  const normalized = withBoundedBlocks
+    .replaceAll("\r\n", "\n")
+    .split("\n")
+    .map((line) => line.trimEnd())
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return normalized.length > maxChars ? `${normalized.slice(0, maxChars)}…` : normalized;
 }
 
 /** Extracts up to 8 concise acceptance criteria bullets from the clarifying plan and user requirements. */
@@ -155,6 +192,7 @@ export function buildExecutionBrief(input: {
   planAnchor?: { userRequirements: readonly string[]; planText: string; acceptanceCriteria?: readonly string[] } | null;
   acceptanceCriteria?: readonly string[];
   verificationTier?: VerificationTier;
+  hasExistingProject?: boolean;
 }): string {
   const recent = input.exchanges.slice(-6);
   const cleanLatest = cleanExchangeText(input.latestUserText, 280);
@@ -179,11 +217,17 @@ export function buildExecutionBrief(input: {
     ? input.acceptanceCriteria
     : input.planAnchor?.acceptanceCriteria) ?? [];
 
-  const lines = [
-    "[Isolated Execution Brief — Clean Workspace Session]",
-    "Execute the confirmed plan cleanly, run relevant checks/tests, and return a concise summary of changed files, verification results, and any remaining risks.",
-    "When building a standalone UI, dashboard, or management app without real external backend data, seed a few realistic sample items on first load (with an easy way to clear or reset) unless the user asked for an empty initial state.",
-  ];
+  const lines =
+    input.hasExistingProject === true
+      ? [
+          "[Isolated Execution Brief — Existing Project Workspace]",
+          "Execute the confirmed plan within the existing repository structure and conventions. Inspect referenced files before editing, preserve unrelated code and any pre-existing uncommitted changes, run relevant checks/tests, and return a concise summary of changed files, verification results, and any remaining risks.",
+        ]
+      : [
+          "[Isolated Execution Brief — Clean Workspace Session]",
+          "Execute the confirmed plan cleanly, run relevant checks/tests, and return a concise summary of changed files, verification results, and any remaining risks.",
+          "When building a standalone UI, dashboard, or management app without real external backend data, seed a few realistic sample items on first load (with an easy way to clear or reset) unless the user asked for an empty initial state.",
+        ];
   if (input.verificationTier && input.verificationTier !== "none") {
     lines.push(`[Target Verification Tier: ${input.verificationTier}]`);
   }
@@ -191,7 +235,7 @@ export function buildExecutionBrief(input: {
     lines.push("", "User Requirements & Clarifications:", ...userPoints);
   }
   if (confirmedPlan.trim()) {
-    lines.push("", "Confirmed Plan:", cleanExchangeText(confirmedPlan, 1_600));
+    lines.push("", "Confirmed Plan:", cleanConfirmedPlanText(confirmedPlan, 3_600));
   }
   if (criteria.length > 0) {
     lines.push(
@@ -233,6 +277,7 @@ export function buildVerificationAuditPrompt(input: {
     "You are an independent read-only software acceptance auditor.",
     "Verify whether the actual changed files and L1 check outputs completely satisfy EVERY user requirement, multi-role workflow, multi-terminal/responsive layout requirement, and acceptance criterion WITHIN THE USER'S REQUESTED ARCHITECTURE.",
     "Strict Scope Rule: NEVER mark verdict='fail' for lacking out-of-scope backend infrastructure (such as remote servers, SQL databases, multi-user authentication backends, or server-side audit databases) when the user explicitly asked for a single-file/standalone HTML app, client-side SPA, localStorage persistence, or local CLI/script. For client-only/localStorage apps, verify client-side role switching/visibility/self-approval safeguards (e.g., whether multiple admins or non-deadlocked approval paths exist when admins can create requests), state transitions, persistence/error handling, and desktop/mobile responsiveness.",
+    "When auditing changes inside an existing project, focus on whether the changed files and worker summary satisfy the requested scope and integrate cleanly with existing conventions without flagging unrelated unchanged files.",
     "Only mark verdict='fail' with concrete gaps when user-requested features, workflows, role flows, persistence, or responsive rules are actually missing, broken, stubbed, or contradicted by the grounded file excerpts — never for speculative enterprise/deployment wishes not asked by the user.",
     "Write summary, check labels, details, and gaps in Simplified Chinese when userRequirements are primarily Chinese; otherwise write in English.",
     "Never invent files or runtime facts not present in the grounded input.",

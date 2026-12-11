@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -5,6 +6,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { resolveVerificationTier } from "../../packages/core/layer0-signals.ts";
 import { buildVerificationAuditPrompt, extractAcceptanceCriteria } from "../../packages/core/readonly-policy.ts";
 import {
+  captureWorkspaceBaseline,
+  detectWorkspaceProjectState,
+  diffWorkspaceBaseline,
   diffWorkspaceSnapshots,
   extractClaimedFilePaths,
   parseIndependentAuditResponse,
@@ -265,5 +269,113 @@ describe("Adaptive Verification Engine (L1 deterministic + L2 independent audit)
       "生成文件：`weighted-cache.mjs` 与 `test.mjs`（以及 `-flag.js` 应忽略）。",
     ].join("\n");
     expect(extractClaimedFilePaths(reply, cwd)).toEqual(["weighted-cache.mjs", "test.mjs"]);
+  });
+
+  it("detects empty vs existing vs unknown workspaces accurately", () => {
+    const emptyDir = makeWorkspace();
+    expect(detectWorkspaceProjectState(emptyDir)).toBe("empty");
+    expect(detectWorkspaceProjectState(undefined)).toBe("unknown");
+    expect(detectWorkspaceProjectState(join(emptyDir, "missing-subdir"))).toBe("unknown");
+
+    execFileSync("git", ["-C", emptyDir, "init", "--quiet"]);
+    expect(detectWorkspaceProjectState(emptyDir)).toBe("empty");
+
+    mkdirSync(join(emptyDir, "src", "nested"), { recursive: true });
+    writeFileSync(join(emptyDir, "src", "nested", "index.ts"), "export const ok = true;\n");
+    expect(detectWorkspaceProjectState(emptyDir)).toBe("existing");
+
+    const wideEmptyDir = makeWorkspace();
+    for (let i = 0; i <= 105; i += 1) {
+      mkdirSync(join(wideEmptyDir, `empty-${i}`));
+    }
+    expect(detectWorkspaceProjectState(wideEmptyDir)).toBe("unknown");
+  });
+
+  it("uses git-aware WorkspaceBaseline to ignore untouched dirty files and catch deep or committed edits", async () => {
+    const cwd = makeWorkspace();
+    const git = (...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" });
+    git("init", "--quiet");
+    writeFileSync(join(cwd, "README.md"), "# Existing Project\n");
+    git("add", "README.md");
+    git(
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.invalid",
+      "-c",
+      "commit.gpgsign=false",
+      "-c",
+      "core.hooksPath=/dev/null",
+      "commit",
+      "--quiet",
+      "-m",
+      "Initial commit",
+    );
+    // Pre-existing dirty untracked file before worker runs.
+    writeFileSync(join(cwd, "wip.js"), "export const wip = 1;\n");
+
+    const baseline = captureWorkspaceBaseline(cwd);
+    expect(await diffWorkspaceBaseline(baseline, cwd)).toEqual([]);
+
+    // No worker edits -> L1 requireDiff must fail instead of falsely crediting untouched wip.js.
+    const noEditL1 = await runL1DeterministicChecks({
+      cwd,
+      beforeBaseline: baseline,
+      replyText: "Reviewed the repository.",
+      tier: "checkpoint",
+      acceptanceCriteria: [],
+      userRequirements: ["Add feature module"],
+      requireDiff: true,
+    });
+    expect(noEditL1.passed).toBe(false);
+    expect(noEditL1.changedFiles).toEqual([]);
+    expect(noEditL1.checks.find((c) => c.id === "artifact")?.status).toBe("fail");
+
+    // Worker creates src/feature.js while wip.js stays untouched.
+    mkdirSync(join(cwd, "src"), { recursive: true });
+    writeFileSync(join(cwd, "src", "feature.js"), "export const feature = 42;\n");
+    expect(await diffWorkspaceBaseline(baseline, cwd)).toEqual(["src/feature.js"]);
+
+    const featureL1 = await runL1DeterministicChecks({
+      cwd,
+      beforeBaseline: baseline,
+      replyText: "Created `src/feature.js`.",
+      tier: "checkpoint",
+      acceptanceCriteria: [],
+      userRequirements: ["Add feature module"],
+      requireDiff: true,
+    });
+    expect(featureL1.passed).toBe(true);
+    expect(featureL1.changedFiles).toEqual(["src/feature.js"]);
+
+    // Worker creates a depth-9 untracked file beyond snapshot depth=8 -> still detected via git porcelain.
+    const deepDir = join(cwd, "a", "b", "c", "d", "e", "f", "g", "h", "i");
+    mkdirSync(deepDir, { recursive: true });
+    writeFileSync(join(deepDir, "deep.js"), "export const deep = true;\n");
+    expect(await diffWorkspaceBaseline(baseline, cwd)).toEqual([
+      "a/b/c/d/e/f/g/h/i/deep.js",
+      "src/feature.js",
+    ]);
+
+    // Worker commits src/feature.js -> still detected via baseline.gitHead diff!
+    git("add", "src/feature.js");
+    git(
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.invalid",
+      "-c",
+      "commit.gpgsign=false",
+      "-c",
+      "core.hooksPath=/dev/null",
+      "commit",
+      "--quiet",
+      "-m",
+      "Add feature",
+    );
+    expect(await diffWorkspaceBaseline(baseline, cwd)).toEqual([
+      "a/b/c/d/e/f/g/h/i/deep.js",
+      "src/feature.js",
+    ]);
   });
 });

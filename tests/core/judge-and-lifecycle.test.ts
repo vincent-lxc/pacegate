@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -14,7 +14,12 @@ import {
   SessionLifecycleJudgeClient,
 } from "../../packages/core/judge-client.ts";
 import { SessionLifecycleEngine } from "../../packages/core/lifecycle-engine.ts";
-import { buildExecutionBrief, VOLATILE_CLARIFYING_PROTOCOL, type BriefExchange } from "../../packages/core/readonly-policy.ts";
+import {
+  buildExecutionBrief,
+  VOLATILE_CLARIFYING_PROTOCOL,
+  VOLATILE_CLARIFYING_PROTOCOL_EMPTY_WORKSPACE,
+  type BriefExchange,
+} from "../../packages/core/readonly-policy.ts";
 import { SessionLifecycleStore } from "../../packages/core/state-store.ts";
 import type { TurnExecutionPolicy } from "../../packages/shared/contracts.ts";
 import { DEFAULT_HARNESS_POLICY } from "../../packages/shared/default-policy.ts";
@@ -1951,7 +1956,10 @@ describe("Signal-Decision Router & PaceGateHostAdapter", () => {
     });
     expect(grokClarify.planReadOnly).toBe(true);
     expect(grokClarify.policy?.disableNativePlanMode).toBe(true);
-    expect(VOLATILE_CLARIFYING_PROTOCOL).toContain("ls, pwd, find, or cat");
+    expect(VOLATILE_CLARIFYING_PROTOCOL).toContain("read-only inspection");
+    expect(VOLATILE_CLARIFYING_PROTOCOL).toContain("implementation_plan.md");
+    expect(VOLATILE_CLARIFYING_PROTOCOL).toContain("Do not modify workspace files");
+    expect(VOLATILE_CLARIFYING_PROTOCOL_EMPTY_WORKSPACE).toContain("ls, pwd, find, or cat");
 
     // 6. Read-only Q&A / negation never falsely spawns an isolated worker in direct mode.
     vi.spyOn(host.lifecycle.judge, "decidePreTurn").mockResolvedValueOnce({
@@ -2845,5 +2853,169 @@ describe("Signal-Decision Router & PaceGateHostAdapter", () => {
     });
     expect(afFull.kind).toBe("handled_by_worker");
     expect(afFull.decision?.action).toBe("spawn_isolated");
+  });
+
+  it("supports mid-project read-only inspection, preserves plan code snippets in briefs, and keeps strict no-probe only for empty workspaces", async () => {
+    const existingDir = makeTempDir();
+    mkdirSync(join(existingDir, "src"), { recursive: true });
+    writeFileSync(join(existingDir, "package.json"), '{"name":"existing-app"}\n');
+    writeFileSync(join(existingDir, "src", "app.ts"), "export const version = 1;\n");
+
+    const emptyDir = makeTempDir();
+    const stateDir = makeTempDir();
+    const seenStates: Array<Record<string, unknown>> = [];
+    const spawnedBriefs: Array<{ brief: string; policy: TurnExecutionPolicy }> = [];
+    let exchanges: BriefExchange[] = [];
+    let currentDir = existingDir;
+    let nextAnswers: Record<string, unknown> = {
+      intentClarity: { choice: "ambiguous_needs_plan", probabilities: { clear_small: 0.04, clear_actionable: 0.08, ambiguous_needs_plan: 0.88 } },
+      topicShift: { noul: 0.04 },
+      needsIsolatedExec: { noul: 0.1 },
+      taskDifficulty: { choice: "complex", probabilities: { trivial: 0.02, standard: 0.08, complex: 0.85, deep_reasoning: 0.05 } },
+      verificationTier: { choice: "none", probabilities: { none: 0.9, checkpoint: 0.08, full_signoff: 0.02 } },
+    };
+
+    const store = new SessionLifecycleStore(stateDir);
+    const judge = new SessionLifecycleJudgeClient({
+      gatewayBaseUrl: () => "https://edge.example.com/v1",
+      gatewayToken: () => "pg_desktop_token_1234",
+      fetchImpl: async (url, init) => {
+        if (String(url).endsWith("/harness/capabilities")) {
+          return jsonResponse({ available: true, provider: "workersai", model: "edge-decider", seams: ["sessionLifecycle"], limits: { maxStateBytes: 24_000, maxBodyBytes: 65_536 } });
+        }
+        const body = JSON.parse(String(init?.body ?? "{}")) as { state?: Record<string, unknown> };
+        if (body.state) seenStates.push(body.state);
+        return jsonResponse({ provider: "workersai", model: "edge-decider", answers: nextAnswers });
+      },
+    });
+    const engine = new SessionLifecycleEngine({
+      store,
+      judge,
+      getRecentExchanges: () => exchanges,
+      getContextUsagePct: () => ({ pct: 6, tokens: 8_000, instanceId: "openai" }),
+      getWorkspaceDir: () => currentDir,
+      getThreadRuntime: () => ({
+        driverKind: "codex",
+        instanceId: "openai",
+        model: "gpt-4.1",
+        place: "local",
+        contextPct: 6,
+        offeredEffortLevels: ["low", "medium", "high", "xhigh"],
+      }),
+      hasWorkspaceDiff: () => false,
+      startFresh: () => ({ id: "fresh-brownfield" }),
+      spawnEphemeralWorker: async ({ brief, policy, onWorkerCreated }) => {
+        const workerThreadId = `w-bf-${spawnedBriefs.length + 1}`;
+        onWorkerCreated?.(workerThreadId);
+        spawnedBriefs.push({ brief, policy: policy ?? { planReadOnly: false } });
+        return { workerThreadId };
+      },
+      sendToWorker: async () => true,
+      deleteWorkerTask: () => {},
+      appendMainNotice: () => {},
+      scheduleWarmCompact: () => {},
+      interruptWorker: async () => {},
+      replayWithPriorContext: async () => {},
+      broadcastState: () => {},
+    });
+
+    // Existing workspace: complex clarifying allows read-only inspection and gives effort=medium (and high for deep_reasoning).
+    const existingClarify = await engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-existing",
+      text: "帮我先看下现有 src/app.ts 再规划接口重构方案",
+    });
+    expect(existingClarify.planReadOnly).toBe(true);
+    expect(existingClarify.volatileInstruction).toBe(VOLATILE_CLARIFYING_PROTOCOL);
+    expect(existingClarify.volatileInstruction).not.toContain("no existing project files");
+    expect(existingClarify.policy?.effortOverride).toBe("medium");
+    expect(seenStates.at(-1)?.hasExistingProject).toBe(true);
+
+    const existingPlan = [
+      "基于 `src/app.ts` 的改造计划：",
+      "```ts",
+      "export interface Config { timeoutMs: number; }",
+      "```",
+      "### 验收标准",
+      "- 更新 `src/app.ts` 保持既有导出兼容",
+      "- 补充单元测试并全部通过",
+    ].join("\n");
+    exchanges = [
+      { role: "user", text: "帮我先看下现有 src/app.ts 再规划接口重构方案" },
+      { role: "assistant", text: existingPlan },
+    ];
+    await engine.afterTurn({ botId: "b1", threadId: "t-existing", ok: true, stopped: false, replyText: existingPlan });
+
+    // deep_reasoning stay_clarifying on existing project gets effort=high.
+    nextAnswers = {
+      intentClarity: { choice: "ambiguous_needs_plan", probabilities: { clear_small: 0.02, clear_actionable: 0.08, ambiguous_needs_plan: 0.9 } },
+      topicShift: { noul: 0.03 },
+      needsIsolatedExec: { noul: 0.1 },
+      taskDifficulty: { choice: "deep_reasoning", probabilities: { trivial: 0.01, standard: 0.04, complex: 0.15, deep_reasoning: 0.8 } },
+      clarifyAction: { choice: "continue_clarifying", probabilities: { continue_clarifying: 0.9, confirm_and_execute: 0.06, exit_to_direct: 0.04 } },
+    };
+    const stayDeep = await engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-existing",
+      text: "补充要求：还要处理并发竞态问题，先看看影响范围",
+    });
+    expect(stayDeep.planReadOnly).toBe(true);
+    expect(stayDeep.policy?.effortOverride).toBe("high");
+    expect(stayDeep.volatileInstruction).toBe(VOLATILE_CLARIFYING_PROTOCOL);
+
+    // Confirming plan in existing project emits existing-project brief preserving short code block without greenfield sample-data prompt.
+    nextAnswers = {
+      intentClarity: { choice: "clear_actionable", probabilities: { clear_small: 0.02, clear_actionable: 0.94, ambiguous_needs_plan: 0.04 } },
+      topicShift: { noul: 0.02 },
+      needsIsolatedExec: { noul: 0.92 },
+      taskDifficulty: { choice: "complex", probabilities: { trivial: 0.02, standard: 0.08, complex: 0.85, deep_reasoning: 0.05 } },
+      clarifyAction: { choice: "confirm_and_execute", probabilities: { continue_clarifying: 0.04, confirm_and_execute: 0.92, exit_to_direct: 0.04 } },
+    };
+    const spawned = await engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-existing",
+      text: "确认方案，按上面开始改代码",
+    });
+    expect(spawned.kind).toBe("handled_by_worker");
+    expect(spawnedBriefs[0]?.brief).toContain("[Isolated Execution Brief — Existing Project Workspace]");
+    expect(spawnedBriefs[0]?.brief).toContain("export interface Config { timeoutMs: number; }");
+    expect(spawnedBriefs[0]?.brief).not.toContain("seed a few realistic sample items on first load");
+
+    // auto_fresh -> willEnterClarifying on existing project preserves read-only inspection permission and hasExistingProject=true.
+    store.patchThread("t-af-existing", { phase: "direct", turnsSinceFreshOrCompact: 2 });
+    exchanges = [
+      { role: "user", text: "之前在查另一个日志问题" },
+      { role: "assistant", text: "日志问题已定位。" },
+    ];
+    nextAnswers = {
+      intentClarity: { choice: "ambiguous_needs_plan", probabilities: { clear_small: 0.03, clear_actionable: 0.07, ambiguous_needs_plan: 0.9 } },
+      topicShift: { noul: 0.92 },
+      needsIsolatedExec: { noul: 0.1 },
+      taskDifficulty: { choice: "complex", probabilities: { trivial: 0.02, standard: 0.08, complex: 0.85, deep_reasoning: 0.05 } },
+    };
+    const afClarify = await engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-af-existing",
+      text: "顺便帮我规划一下 src/app.ts 的配置迁移",
+    });
+    expect(afClarify.decision?.action).toBe("auto_fresh");
+    expect(afClarify.planReadOnly).toBe(true);
+    expect(afClarify.volatileInstruction).toBe(VOLATILE_CLARIFYING_PROTOCOL);
+    expect(afClarify.policy?.effortOverride).toBe("medium");
+    expect(seenStates.at(-1)?.hasExistingProject).toBe(true);
+
+    // Empty workspace: strict no-probe protocol, hasExistingProject=false, and complex clarifying effort stays low.
+    currentDir = emptyDir;
+    const emptyClarify = await engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-empty",
+      text: "帮我从零设计一个全新的待办应用",
+    });
+    expect(emptyClarify.planReadOnly).toBe(true);
+    expect(emptyClarify.volatileInstruction).toBe(VOLATILE_CLARIFYING_PROTOCOL_EMPTY_WORKSPACE);
+    expect(emptyClarify.volatileInstruction).toContain("no existing project files");
+    expect(emptyClarify.volatileInstruction).toContain("ls, pwd, find, or cat");
+    expect(emptyClarify.policy?.effortOverride).toBe("low");
+    expect(seenStates.at(-1)?.hasExistingProject).toBe(false);
   });
 });

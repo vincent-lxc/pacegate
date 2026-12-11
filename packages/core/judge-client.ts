@@ -28,6 +28,7 @@ export interface PreTurnJudgeInput {
   turnsSinceFreshOrCompact: number;
   contextUsagePct: number | null;
   hasWorkspaceDiff: boolean;
+  hasExistingProject?: boolean;
   hasIsolatedExecutionActive: boolean;
   recentExchanges: readonly BriefExchange[];
   runtime?: {
@@ -166,6 +167,7 @@ export function buildSanitizedJudgeState(input: PreTurnJudgeInput): Record<strin
     clarifyingRounds: input.clarifyingRounds,
     contextUsagePct: input.contextUsagePct,
     hasWorkspaceDiff: input.hasWorkspaceDiff,
+    ...(input.hasExistingProject !== undefined ? { hasExistingProject: input.hasExistingProject } : {}),
     hasIsolatedExecutionActive: input.hasIsolatedExecutionActive,
     recentExchanges: input.recentExchanges.slice(-4).map((e) => ({
       role: e.role,
@@ -189,7 +191,7 @@ export function buildPreTurnQuestions(phase: LifecyclePhase) {
     intentClarity: {
       type: "choice",
       instructions:
-        "Classify ONLY currentMessage on its own (ignore phase and prior recentExchanges). Use clear_small for greetings, general Q&A, status/time/system lookups, short follow-ups, or tiny pinpoint edits; clear_actionable for concrete, well-specified tasks OR explicit confirmation/commands to execute a plan or build files right now; ambiguous_needs_plan ONLY when currentMessage itself asks to design/plan a broad underspecified system/feature first WITHOUT commanding immediate execution.",
+        "Classify ONLY currentMessage on its own (ignore phase and prior recentExchanges). Use clear_small for greetings, general Q&A, status/time/system lookups, short follow-ups, or tiny pinpoint edits; clear_actionable for concrete, well-specified tasks OR explicit confirmation/commands to execute a plan or build files right now; ambiguous_needs_plan ONLY when currentMessage itself asks to design/plan a broad underspecified system, feature, or refactor first WITHOUT commanding immediate execution.",
       criteria: {
         clear_small: "Greeting, general explanation/Q&A, short follow-up, or small explicit change",
         clear_actionable: "Concrete, well-scoped task, OR explicit confirmation/command to execute a plan or build files right now",
@@ -231,9 +233,9 @@ export function buildPreTurnQuestions(phase: LifecyclePhase) {
           clarifyAction: {
             type: "choice",
             instructions:
-              "The thread is currently in read-only planning/clarifying mode. Decide what should happen on currentMessage: choose continue_clarifying if the user is answering questions or supplying requirements/constraints WITHOUT commanding immediate execution; choose confirm_and_execute when the user approves the plan OR locks final requirements/scope together with an explicit command to start building/implementing now (for example: '开始做', '开始实现', '开工', 'start building', 'go ahead and implement'); choose exit_to_direct if the user switched to an unrelated topic/task, issued a standalone command unrelated to the plan, or recentExchanges is no longer an active planning discussion.",
+              "The thread is currently in read-only planning/clarifying mode. Decide what should happen on currentMessage: choose continue_clarifying if the user is answering questions, asking to inspect existing modules/files, or supplying requirements/constraints WITHOUT commanding immediate execution; choose confirm_and_execute when the user approves the plan OR locks final requirements/scope together with an explicit command to start building/implementing now (for example: '开始做', '开始实现', '开工', 'start building', 'go ahead and implement'); choose exit_to_direct if the user switched to an unrelated topic/task, issued a standalone command unrelated to the plan, or recentExchanges is no longer an active planning discussion.",
             criteria: {
-              continue_clarifying: "User answers planning questions or specifies requirements/constraints/tech stack without commanding execution yet",
+              continue_clarifying: "User answers planning questions, asks to inspect existing files, or specifies requirements/constraints/tech stack without commanding execution yet",
               confirm_and_execute: "User approves the plan or locks scope AND instructs to start implementing/executing now",
               exit_to_direct: "Unrelated topic/task, standalone concrete command unrelated to plan, or conversation is no longer in planning",
             },
