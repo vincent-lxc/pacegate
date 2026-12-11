@@ -80,9 +80,9 @@ export function cleanConfirmedPlanText(raw: string, maxChars = 3_600): string {
     .replace(ATTACHED_TAG_RE, "[attachment]")
     .replace(/```[\s\S]*?```/g, (block) => (block.length <= 600 ? block : "[code-block truncated]"));
   const normalized = withBoundedBlocks
-    .replace(/\r\n/g, "\n")
+    .replaceAll("\r\n", "\n")
     .split("\n")
-    .map((line) => line.replace(/[ \t]+$/g, ""))
+    .map((line) => line.trimEnd())
     .join("\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();

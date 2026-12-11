@@ -149,6 +149,15 @@ function selectCrossBoundaryModel(input: {
   };
 }
 
+function resolvePlanReadOnlyEffort(difficulty: TaskDifficulty, hasExistingProject?: boolean): StandardEffort {
+  if (hasExistingProject === true) {
+    if (difficulty === "deep_reasoning") return "high";
+    if (difficulty === "complex") return "medium";
+    return "low";
+  }
+  return difficulty === "deep_reasoning" ? "medium" : "low";
+}
+
 /**
  * Pure policy evaluator shared by edge Cloud Worker and local host runtime.
  * Enforces KV-cache preservation inside existing threads while permitting cross-tier
@@ -223,20 +232,14 @@ export function evaluateTurnExecutionPolicy(input: PolicyEvaluationInput): TurnE
   }
 
   // Axis A: Reasoning effort / variant allocation.
-  const wantedEffort: StandardEffort =
-    input.scope === "isolated_worker"
-      ? activeRule.isolatedEffort
-      : input.planReadOnly
-        ? input.hasExistingProject === true
-          ? effectiveDifficulty === "deep_reasoning"
-            ? "high"
-            : effectiveDifficulty === "complex"
-              ? "medium"
-              : "low"
-          : effectiveDifficulty === "deep_reasoning"
-            ? "medium"
-            : "low"
-        : activeRule.intraThreadEffort;
+  let wantedEffort: StandardEffort;
+  if (input.scope === "isolated_worker") {
+    wantedEffort = activeRule.isolatedEffort;
+  } else if (input.planReadOnly) {
+    wantedEffort = resolvePlanReadOnlyEffort(effectiveDifficulty, input.hasExistingProject);
+  } else {
+    wantedEffort = activeRule.intraThreadEffort;
+  }
 
   let effortOverride: TurnExecutionPolicy["effortOverride"];
   let variantOverride: TurnExecutionPolicy["variantOverride"];

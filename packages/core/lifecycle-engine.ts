@@ -107,6 +107,12 @@ const PLAN_INTENT_RE =
 const VOLATILE_READONLY_GUARD =
   "Read-only mode is active for this turn because the user explicitly asked not to modify files. Do NOT edit, create, or delete workspace files, and do NOT run mutating shell commands. Answer or plan concisely in text only.";
 
+function workspaceStateToHasExistingProject(state: WorkspaceProjectState): boolean | undefined {
+  if (state === "existing") return true;
+  if (state === "empty") return false;
+  return undefined;
+}
+
 function matchesAnchoredPlan(
   text: string,
   anchor: { userRequirements: readonly string[]; planText: string },
@@ -172,8 +178,7 @@ export class SessionLifecycleEngine {
     const hasWorkspaceDiff = precomputedHasDiff ?? this.deps.hasWorkspaceDiff(botId, threadId);
     const detected = detectWorkspaceProjectState(cwd);
     const workspaceState: WorkspaceProjectState = detected === "existing" || hasWorkspaceDiff ? "existing" : detected;
-    const hasExistingProject =
-      workspaceState === "existing" ? true : workspaceState === "empty" ? false : undefined;
+    const hasExistingProject = workspaceStateToHasExistingProject(workspaceState);
     return { cwd, hasWorkspaceDiff, workspaceState, hasExistingProject };
   }
 
@@ -435,7 +440,12 @@ export class SessionLifecycleEngine {
     let registeredWorkerId: string | null = null;
     const registerCard = (workerThreadId: string): void => {
       const resolvedCwd = this.deps.getWorkspaceDir?.(botId, workerThreadId) ?? initialCwd ?? this.deps.getWorkspaceDir?.(botId, threadId);
-      const snapBaseline = resolvedCwd === initialCwd && initialBaseline ? initialBaseline : (resolvedCwd ? captureWorkspaceBaseline(resolvedCwd) : undefined);
+      let snapBaseline: WorkspaceBaseline | undefined;
+      if (resolvedCwd === initialCwd && initialBaseline) {
+        snapBaseline = initialBaseline;
+      } else if (resolvedCwd) {
+        snapBaseline = captureWorkspaceBaseline(resolvedCwd);
+      }
       if (snapBaseline) {
         this.preRunBaselines.set(workerThreadId, snapBaseline);
       }
@@ -535,12 +545,10 @@ export class SessionLifecycleEngine {
     const workerCwd = card.workerThreadId ? this.deps.getWorkspaceDir?.(params.botId, card.workerThreadId) : undefined;
     const mainCwd = this.deps.getWorkspaceDir?.(params.botId, params.mainThreadId);
     const detected = detectWorkspaceProjectState(workerCwd ?? mainCwd);
-    const hasExistingProject =
-      detected === "existing" || card.brief.startsWith("[Isolated Execution Brief — Existing Project Workspace]")
-        ? true
-        : detected === "empty"
-          ? false
-          : undefined;
+    let hasExistingProject = workspaceStateToHasExistingProject(detected);
+    if (card.brief.startsWith("[Isolated Execution Brief — Existing Project Workspace]")) {
+      hasExistingProject = true;
+    }
     const thinkingBalance = classifyThinkingBalance({
       difficulty: params.snap.lastDecision?.taskDifficulty,
       phase: params.phase ?? "executing_isolated",

@@ -283,6 +283,12 @@ describe("Adaptive Verification Engine (L1 deterministic + L2 independent audit)
     mkdirSync(join(emptyDir, "src", "nested"), { recursive: true });
     writeFileSync(join(emptyDir, "src", "nested", "index.ts"), "export const ok = true;\n");
     expect(detectWorkspaceProjectState(emptyDir)).toBe("existing");
+
+    const wideEmptyDir = makeWorkspace();
+    for (let i = 0; i <= 105; i += 1) {
+      mkdirSync(join(wideEmptyDir, `empty-${i}`));
+    }
+    expect(detectWorkspaceProjectState(wideEmptyDir)).toBe("unknown");
   });
 
   it("uses git-aware WorkspaceBaseline to ignore untouched dirty files and catch deep or committed edits", async () => {
