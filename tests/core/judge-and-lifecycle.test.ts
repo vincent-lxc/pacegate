@@ -21,7 +21,7 @@ import {
   type BriefExchange,
 } from "../../packages/core/readonly-policy.ts";
 import { SessionLifecycleStore } from "../../packages/core/state-store.ts";
-import type { TurnExecutionPolicy } from "../../packages/shared/contracts.ts";
+import type { IsolatedTaskStatus, TurnExecutionPolicy } from "../../packages/shared/contracts.ts";
 import { DEFAULT_HARNESS_POLICY } from "../../packages/shared/default-policy.ts";
 
 const createdDirs: string[] = [];
@@ -3017,5 +3017,531 @@ describe("Signal-Decision Router & PaceGateHostAdapter", () => {
     expect(emptyClarify.volatileInstruction).toContain("ls, pwd, find, or cat");
     expect(emptyClarify.policy?.effortOverride).toBe("low");
     expect(seenStates.at(-1)?.hasExistingProject).toBe(false);
+  });
+});
+
+describe("Isolated worker hardening (interrupt propagation, host APIs, concurrency protection)", () => {
+  function createDeferred<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  function phaseForStatus(status: IsolatedTaskStatus): "executing_isolated" | "verifying" | "awaiting_fix" | "awaiting_acceptance" | "direct" {
+    if (status === "running") return "executing_isolated";
+    if (status === "verifying") return "verifying";
+    if (status === "awaiting_fix" || status === "stopped") return "awaiting_fix";
+    if (status === "awaiting_acceptance") return "awaiting_acceptance";
+    return "direct";
+  }
+
+  function makeMinimalEngine(options?: { now?: () => number }) {
+    const dir = makeTempDir();
+    const store = new SessionLifecycleStore(dir);
+    const interrupted: string[] = [];
+    const deleted: string[] = [];
+    const engine = new SessionLifecycleEngine({
+      store,
+      judge: new SessionLifecycleJudgeClient({ gatewayBaseUrl: () => null, gatewayToken: () => null }),
+      getRecentExchanges: () => [],
+      getContextUsagePct: () => ({ pct: 10 }),
+      hasWorkspaceDiff: () => false,
+      startFresh: () => null,
+      spawnEphemeralWorker: async () => null,
+      sendToWorker: async () => true,
+      deleteWorkerTask: (_botId, workerThreadId) => deleted.push(workerThreadId),
+      appendMainNotice: () => {},
+      scheduleWarmCompact: () => {},
+      interruptWorker: async (_botId, workerThreadId) => {
+        interrupted.push(workerThreadId);
+      },
+      replayWithPriorContext: async () => {},
+      broadcastState: () => {},
+      ...(options?.now ? { now: options.now } : {}),
+    });
+    return { store, engine, interrupted, deleted };
+  }
+
+  function seedIsolatedCard(
+    store: SessionLifecycleStore,
+    threadId: string,
+    workerThreadId: string,
+    status: IsolatedTaskStatus,
+    brief = "Task",
+  ) {
+    store.patchThread(threadId, {
+      phase: phaseForStatus(status),
+      isolatedTask: {
+        mainThreadId: threadId,
+        workerThreadId,
+        brief,
+        status,
+        recentSteps: [],
+        updatedAt: 1,
+      },
+    });
+  }
+
+  it("unconditionally interrupts all non-terminal workers in stopIsolated, abandonIsolated, and onManualFreshStart while skipping terminal states", async () => {
+    const nonTerminalStatuses: IsolatedTaskStatus[] = [
+      "running",
+      "verifying",
+      "awaiting_fix",
+      "stopped",
+      "awaiting_acceptance",
+    ];
+    const terminalStatuses: IsolatedTaskStatus[] = ["completed", "abandoned"];
+
+    for (const status of nonTerminalStatuses) {
+      const { store, engine, interrupted, deleted } = makeMinimalEngine();
+
+      const workerId = `w-stop-${status}`;
+      seedIsolatedCard(store, "th-stop", workerId, status);
+      const stopped = await engine.stopIsolated("b1", "th-stop");
+      expect(interrupted).toEqual([workerId]);
+      expect(stopped.phase).toBe("awaiting_fix");
+      expect(stopped.isolatedTask?.status).toBe("stopped");
+
+      const abandonWorkerId = `w-abandon-${status}`;
+      seedIsolatedCard(store, "th-abandon", abandonWorkerId, status);
+      const abandoned = engine.abandonIsolated("b1", "th-abandon");
+      await Promise.resolve();
+      expect(interrupted).toEqual([workerId, abandonWorkerId]);
+      expect(deleted).toEqual([abandonWorkerId]);
+      expect(abandoned.phase).toBe("direct");
+      expect(abandoned.isolatedTask?.status).toBe("abandoned");
+
+      const freshWorkerId = `w-fresh-${status}`;
+      seedIsolatedCard(store, "th-fresh", freshWorkerId, status);
+      const freshed = engine.onManualFreshStart("th-fresh", "b1");
+      await Promise.resolve();
+      expect(interrupted).toEqual([workerId, abandonWorkerId, freshWorkerId]);
+      expect(deleted).toEqual([abandonWorkerId, freshWorkerId]);
+      expect(freshed.phase).toBe("direct");
+      expect(freshed.isolatedTask).toBeNull();
+    }
+
+    for (const status of terminalStatuses) {
+      const { store, engine, interrupted, deleted } = makeMinimalEngine();
+
+      for (const tid of ["th-t-stop", "th-t-abandon", "th-t-fresh"]) {
+        seedIsolatedCard(store, tid, `w-${tid}`, status, "Done");
+      }
+      const stopSnap = await engine.stopIsolated("b1", "th-t-stop");
+      expect(stopSnap.phase).toBe("direct");
+      expect(stopSnap.isolatedTask?.status).toBe(status);
+
+      const abandonSnap = engine.abandonIsolated("b1", "th-t-abandon");
+      expect(abandonSnap.phase).toBe("direct");
+      expect(abandonSnap.isolatedTask?.status).toBe(status);
+
+      const freshSnap = engine.onManualFreshStart("th-t-fresh", "b1");
+      expect(freshSnap.phase).toBe("direct");
+      expect(freshSnap.isolatedTask).toBeNull();
+
+      await Promise.resolve();
+      expect(interrupted).toHaveLength(0);
+      expect(deleted).toHaveLength(0);
+    }
+
+    // sweepStaleWorkers also interrupts stale non-terminal workers before deletion.
+    const {
+      store: staleStore,
+      engine: staleEngine,
+      interrupted: staleInterrupted,
+      deleted: staleDeleted,
+    } = makeMinimalEngine({ now: () => 100_000_000 });
+    seedIsolatedCard(staleStore, "th-stale", "w-stale-1", "awaiting_fix", "Stale");
+    staleEngine.sweepStaleWorkers(() => "b1");
+    await Promise.resolve();
+    expect(staleInterrupted).toEqual(["w-stale-1"]);
+    expect(staleDeleted).toEqual(["w-stale-1"]);
+    expect(staleStore.getThread("th-stale").isolatedTask?.status).toBe("abandoned");
+  });
+
+  it("exposes first-class getActiveWorker and onParentInterrupted host APIs on createSessionLifecycle", async () => {
+    const dir = makeTempDir();
+    const interrupted: string[] = [];
+    let shouldRejectInterrupt = false;
+    const lc = createSessionLifecycle({
+      dataDir: dir,
+      appVersion: () => "0.1.0",
+      controlPlaneUrl: () => null,
+      gatewayBaseUrl: () => null,
+      userToken: () => null,
+      getRecentExchanges: () => [],
+      getThreadMeta: () => ({ driverKind: "codex", model: "gpt-4.1", place: "local", contextPct: 10 }),
+      hasWorkspaceDiff: () => false,
+      startFresh: () => null,
+      spawnEphemeralWorker: async () => null,
+      sendToWorker: async () => true,
+      deleteWorkerTask: () => {},
+      appendMainNotice: () => {},
+      scheduleWarmCompact: () => {},
+      interruptWorker: async (_botId, workerThreadId) => {
+        if (shouldRejectInterrupt) throw new Error("interrupt transport failed");
+        interrupted.push(workerThreadId);
+      },
+      replayWithPriorContext: async () => {},
+      broadcastLifecycle: () => {},
+      botIdForMainThread: () => "b1",
+      readBody: async () => ({}),
+      mayChat: () => true,
+      isOwnerOrAdmin: () => true,
+    });
+
+    expect(lc.getActiveWorker("th-empty")).toBeNull();
+    expect(await lc.onParentInterrupted("b1", "th-empty")).toEqual({
+      interrupted: false,
+      workerThreadId: null,
+      snapshot: null,
+    });
+
+    const activeStatuses: IsolatedTaskStatus[] = [
+      "running",
+      "verifying",
+      "awaiting_fix",
+      "stopped",
+      "awaiting_acceptance",
+    ];
+    for (const status of activeStatuses) {
+      lc.store.patchThread("th-active", {
+        phase: phaseForStatus(status),
+        isolatedTask: {
+          mainThreadId: "th-active",
+          workerThreadId: `w-${status}`,
+          brief: "Active task",
+          status,
+          recentSteps: [],
+          updatedAt: 42,
+        },
+      });
+      expect(lc.getActiveWorker("th-active")).toEqual({
+        mainThreadId: "th-active",
+        workerThreadId: `w-${status}`,
+        status,
+        phase: phaseForStatus(status),
+        updatedAt: 42,
+      });
+    }
+
+    // Interrupting while verifying stops the lifecycle and interrupts the verifying worker.
+    lc.store.patchThread("th-active", {
+      phase: "verifying",
+      isolatedTask: {
+        mainThreadId: "th-active",
+        workerThreadId: "w-verifying-stop",
+        brief: "Verifying task",
+        status: "verifying",
+        recentSteps: [],
+        updatedAt: 100,
+      },
+    });
+    const res = await lc.onParentInterrupted("b1", "th-active");
+    expect(res.interrupted).toBe(true);
+    expect(res.workerThreadId).toBe("w-verifying-stop");
+    expect(res.snapshot?.phase).toBe("awaiting_fix");
+    expect(res.snapshot?.isolatedTask?.status).toBe("stopped");
+    expect(interrupted).toEqual(["w-verifying-stop"]);
+
+    // Rejection from interruptWorker propagates so host fallbacks can handle it.
+    shouldRejectInterrupt = true;
+    await expect(lc.onParentInterrupted("b1", "th-active")).rejects.toThrow("interrupt transport failed");
+    shouldRejectInterrupt = false;
+
+    // Terminal statuses yield null and no-op interrupt.
+    for (const status of ["completed", "abandoned"] as const) {
+      lc.store.patchThread("th-terminal", {
+        phase: "direct",
+        isolatedTask: {
+          mainThreadId: "th-terminal",
+          workerThreadId: `w-${status}`,
+          brief: "Finished",
+          status,
+          recentSteps: [],
+          updatedAt: 200,
+        },
+      });
+      expect(lc.getActiveWorker("th-terminal")).toBeNull();
+      expect(await lc.onParentInterrupted("b1", "th-terminal")).toEqual({
+        interrupted: false,
+        workerThreadId: null,
+        snapshot: null,
+      });
+    }
+  });
+
+  it("guards concurrent user messages in executing_isolated as read-only without overwriting worker policy or spawning", async () => {
+    const dir = makeTempDir();
+    const store = new SessionLifecycleStore(dir);
+    let decideCalls = 0;
+    let spawnCalls = 0;
+    let sentCalls = 0;
+    let warmCompactCalls = 0;
+    const judge = new SessionLifecycleJudgeClient({
+      gatewayBaseUrl: () => null,
+      gatewayToken: () => null,
+      localDecide: async () => {
+        decideCalls += 1;
+        return {
+          ok: true,
+          provider: "local_test",
+          answers: {
+            intentClarity: { choice: "clear_actionable", pTop: 0.9 },
+            topicShift: { p: 0 },
+            needsIsolatedExec: { p: 0.9 },
+            taskDifficulty: { choice: "complex", pTop: 0.9 },
+          },
+        };
+      },
+    });
+    const engine = new SessionLifecycleEngine({
+      store,
+      judge,
+      getRecentExchanges: () => [],
+      getContextUsagePct: () => ({ pct: 50, tokens: 100_000, instanceId: "inst-1" }),
+      hasWorkspaceDiff: () => false,
+      startFresh: () => null,
+      spawnEphemeralWorker: async () => {
+        spawnCalls += 1;
+        return { workerThreadId: "w-unexpected" };
+      },
+      sendToWorker: async () => {
+        sentCalls += 1;
+        return true;
+      },
+      deleteWorkerTask: () => {},
+      appendMainNotice: () => {},
+      scheduleWarmCompact: () => {
+        warmCompactCalls += 1;
+      },
+      interruptWorker: async () => {},
+      replayWithPriorContext: async () => {},
+      broadcastState: () => {},
+    });
+
+    const workerPolicy: TurnExecutionPolicy = { planReadOnly: false, effortOverride: "high" };
+    store.patchThread("th-exec", {
+      phase: "executing_isolated",
+      turnsSinceFreshOrCompact: 8,
+      planAnchor: {
+        userRequirements: ["Build module"],
+        planText: "Implement module carefully",
+        savedAtTurn: 1,
+        updatedAt: 100,
+      },
+      lastTurnPolicy: workerPolicy,
+      isolatedTask: {
+        mainThreadId: "th-exec",
+        workerThreadId: "w-running-1",
+        brief: "Implement module",
+        status: "running",
+        recentSteps: [],
+        updatedAt: 100,
+      },
+    });
+
+    const concurrent = await engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "th-exec",
+      text: "顺便帮我改一下 src/app.ts 里的配置并创建新文件",
+    });
+    expect(concurrent.kind).toBe("proceed");
+    expect(concurrent.planReadOnly).toBe(true);
+    expect(concurrent.policy?.planReadOnly).toBe(true);
+    expect(concurrent.volatileInstruction).toContain("isolated background task is currently executing");
+    expect(decideCalls).toBe(0);
+    expect(spawnCalls).toBe(0);
+    expect(sentCalls).toBe(0);
+
+    const afterGuardSnap = store.getThread("th-exec");
+    expect(afterGuardSnap.phase).toBe("executing_isolated");
+    expect(afterGuardSnap.isolatedTask?.workerThreadId).toBe("w-running-1");
+    expect(afterGuardSnap.lastTurnPolicy).toEqual(workerPolicy);
+
+    // Main-thread afterTurn for that read-only reply must preserve planAnchor and skip warm compact.
+    await engine.afterTurn({
+      botId: "b1",
+      threadId: "th-exec",
+      ok: true,
+      stopped: false,
+      replyText: "An isolated task is currently running in this workspace.",
+    });
+    expect(warmCompactCalls).toBe(0);
+    expect(store.getThread("th-exec").planAnchor?.planText).toBe("Implement module carefully");
+
+    // Self-healing: stale executing_isolated without an active worker heals back to direct.
+    store.patchThread("th-stale-phase", {
+      phase: "executing_isolated",
+      isolatedTask: null,
+    });
+    const healedNull = await engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "th-stale-phase",
+      text: "hello",
+    });
+    expect(healedNull.kind).toBe("proceed");
+    expect(healedNull.planReadOnly).toBe(false);
+    expect(store.getThread("th-stale-phase").phase).toBe("direct");
+
+    store.patchThread("th-stale-completed", {
+      phase: "executing_isolated",
+      isolatedTask: {
+        mainThreadId: "th-stale-completed",
+        workerThreadId: "w-done",
+        brief: "Done",
+        status: "completed",
+        recentSteps: [],
+        updatedAt: 1,
+      },
+    });
+    const healedCompleted = await engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "th-stale-completed",
+      text: "hello",
+    });
+    expect(healedCompleted.kind).toBe("proceed");
+    expect(healedCompleted.planReadOnly).toBe(false);
+    expect(store.getThread("th-stale-completed").phase).toBe("direct");
+    expect(store.getThread("th-stale-completed").isolatedTask).toBeNull();
+  });
+
+  it("serializes concurrent beforeUserTurn per thread to prevent double-spawning, re-checks state after awaits, and preserves other threads & error recovery", async () => {
+    const dir = makeTempDir();
+    const store = new SessionLifecycleStore(dir);
+    const gatesByThread = new Map<string, ReturnType<typeof createDeferred<void>>>();
+    const decideCounts = new Map<string, number>();
+    let spawnCount = 0;
+    let spawnReturnOverride: Promise<{ workerThreadId: string } | null> | null = null;
+
+    const judge = new SessionLifecycleJudgeClient({
+      gatewayBaseUrl: () => null,
+      gatewayToken: () => null,
+      localDecide: async ({ state }) => {
+        const msg = String(state.currentMessage ?? "");
+        const threadTag = msg.split(":")[0] ?? "";
+        decideCounts.set(threadTag, (decideCounts.get(threadTag) ?? 0) + 1);
+        const gate = gatesByThread.get(threadTag);
+        if (gate) await gate.promise;
+        return {
+          ok: true,
+          provider: "local_test",
+          answers: {
+            intentClarity: { choice: "clear_actionable", pTop: 0.95 },
+            topicShift: { p: 0.05 },
+            planConfirmed: { p: 0.95 },
+            needsIsolatedExec: { p: 0.95 },
+            taskDifficulty: { choice: "complex", pTop: 0.9 },
+          },
+        };
+      },
+    });
+
+    const engine = new SessionLifecycleEngine({
+      store,
+      judge,
+      getRecentExchanges: () => [],
+      getContextUsagePct: () => ({ pct: 25 }),
+      hasWorkspaceDiff: () => false,
+      startFresh: () => null,
+      spawnEphemeralWorker: async ({ onWorkerCreated }) => {
+        spawnCount += 1;
+        const workerThreadId = `w-concurrent-${spawnCount}`;
+        onWorkerCreated?.(workerThreadId);
+        if (spawnReturnOverride) return spawnReturnOverride;
+        return { workerThreadId };
+      },
+      sendToWorker: async () => true,
+      deleteWorkerTask: () => {},
+      appendMainNotice: () => {},
+      scheduleWarmCompact: () => {},
+      interruptWorker: async () => {},
+      replayWithPriorContext: async () => {},
+      broadcastState: () => {},
+    });
+
+    // 1. Concurrent beforeUserTurn on the SAME threadId + parallel independent threadB.
+    const gateA = createDeferred<void>();
+    gatesByThread.set("thA", gateA);
+    store.patchThread("thA", { phase: "clarifying", clarifyingRounds: 2, turnsSinceFreshOrCompact: 2 });
+    store.patchThread("thB", { phase: "direct", turnsSinceFreshOrCompact: 0 });
+
+    const pA1 = engine.beforeUserTurn({ botId: "b1", threadId: "thA", text: "thA:确认方案并开始实现应用" });
+    const pA2 = engine.beforeUserTurn({ botId: "b1", threadId: "thA", text: "thA:补充创建第二个页面文件" });
+
+    // threadB must not be blocked by threadA's pending lock.
+    const outB = await engine.beforeUserTurn({ botId: "b1", threadId: "thB", text: "hello" });
+    expect(outB.kind).toBe("proceed");
+
+    gateA.resolve();
+    const [outA1, outA2] = await Promise.all([pA1, pA2]);
+    expect(outA1.kind).toBe("handled_by_worker");
+    expect(outA1.workerThreadId).toBe("w-concurrent-1");
+    expect(outA2.kind).toBe("proceed");
+    expect(outA2.planReadOnly).toBe(true);
+    expect(spawnCount).toBe(1);
+    expect(decideCounts.get("thA")).toBe(1);
+    gatesByThread.delete("thA");
+
+    // 2. Post-await re-check: state becomes executing_isolated while decidePreTurn is awaiting.
+    const gateC = createDeferred<void>();
+    gatesByThread.set("thC", gateC);
+    store.patchThread("thC", { phase: "direct", turnsSinceFreshOrCompact: 2 });
+    const pC = engine.beforeUserTurn({ botId: "b1", threadId: "thC", text: "thC:请实现完整的导出功能并写测试" });
+    await Promise.resolve();
+    store.patchThread("thC", {
+      phase: "executing_isolated",
+      isolatedTask: {
+        mainThreadId: "thC",
+        workerThreadId: "w-external",
+        brief: "External spawn",
+        status: "running",
+        recentSteps: [],
+        updatedAt: 50,
+      },
+    });
+    gateC.resolve();
+    const outC = await pC;
+    expect(outC.kind).toBe("proceed");
+    expect(outC.planReadOnly).toBe(true);
+    expect(spawnCount).toBe(1);
+    gatesByThread.delete("thC");
+
+    // 3. In-flight onManualFreshStart during failed spawn must NOT revert phase from direct to clarifying.
+    const spawnDeferred = createDeferred<{ workerThreadId: string } | null>();
+    spawnReturnOverride = spawnDeferred.promise;
+    store.patchThread("thD", { phase: "clarifying", clarifyingRounds: 2, turnsSinceFreshOrCompact: 2 });
+    const pD = engine.beforeUserTurn({ botId: "b1", threadId: "thD", text: "thD:确认方案并开始实现代码" });
+    await vi.waitFor(() => {
+      expect(store.getThread("thD").isolatedTask?.workerThreadId).toBe("w-concurrent-2");
+    });
+    engine.onManualFreshStart("thD", "b1");
+    expect(store.getThread("thD").phase).toBe("direct");
+    spawnDeferred.resolve(null);
+    const outD = await pD;
+    expect(outD.kind).toBe("proceed");
+    expect(store.getThread("thD").phase).toBe("direct");
+    expect(store.getThread("thD").isolatedTask).toBeNull();
+    spawnReturnOverride = null;
+
+    // 4. Lock release on error: a rejection in call 1 must not wedge queued call 2 on the same threadId.
+    const gateE = createDeferred<void>();
+    const decideSpy = vi.spyOn(judge, "decidePreTurn").mockImplementationOnce(async () => {
+      await gateE.promise;
+      throw new Error("unexpected judge boom");
+    });
+    store.patchThread("thE", { phase: "direct", turnsSinceFreshOrCompact: 2 });
+    const pE1 = engine.beforeUserTurn({ botId: "b1", threadId: "thE", text: "thE:请编写一个复杂脚本并测试" });
+    const pE2 = engine.beforeUserTurn({ botId: "b1", threadId: "thE", text: "hello" });
+    gateE.resolve();
+    await expect(pE1).rejects.toThrow("unexpected judge boom");
+    const outE2 = await pE2;
+    expect(outE2.kind).toBe("proceed");
+    expect(outE2.planReadOnly).toBe(false);
+    decideSpy.mockRestore();
   });
 });
