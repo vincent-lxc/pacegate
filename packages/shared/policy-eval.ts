@@ -28,6 +28,7 @@ export interface PolicyEvaluationInput {
   offeredVariants?: readonly string[];
   supportsModelVariants?: boolean;
   catalogModels?: readonly HarnessCatalogModel[];
+  hasExistingProject?: boolean;
 }
 
 const STANDARD_EFFORTS = ["low", "medium", "high", "xhigh"] as const;
@@ -226,9 +227,15 @@ export function evaluateTurnExecutionPolicy(input: PolicyEvaluationInput): TurnE
     input.scope === "isolated_worker"
       ? activeRule.isolatedEffort
       : input.planReadOnly
-        ? effectiveDifficulty === "deep_reasoning"
-          ? "medium"
-          : "low"
+        ? input.hasExistingProject === true
+          ? effectiveDifficulty === "deep_reasoning"
+            ? "high"
+            : effectiveDifficulty === "complex"
+              ? "medium"
+              : "low"
+          : effectiveDifficulty === "deep_reasoning"
+            ? "medium"
+            : "low"
         : activeRule.intraThreadEffort;
 
   let effortOverride: TurnExecutionPolicy["effortOverride"];

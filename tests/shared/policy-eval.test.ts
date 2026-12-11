@@ -135,4 +135,75 @@ describe("shared contracts and dual-axis policy evaluation", () => {
     expect(grokClarify.modelOverride).toBeUndefined();
     expect(grokClarify.autoRoute?.pinnedByUser).toBe(true);
   });
+
+  it("scales planReadOnly effort higher when an existing project is present", () => {
+    const existingComplex = evaluateTurnExecutionPolicy({
+      policy: DEFAULT_HARNESS_POLICY,
+      phase: "clarifying",
+      planReadOnly: true,
+      scope: "intra_thread",
+      difficulty: "complex",
+      difficultyP: 0.85,
+      driverKind: "codex",
+      currentModel: "gpt-4.1",
+      offeredEffortLevels: ["low", "medium", "high", "xhigh"],
+      hasExistingProject: true,
+    });
+    expect(existingComplex.effortOverride).toBe("medium");
+
+    const existingDeep = evaluateTurnExecutionPolicy({
+      policy: DEFAULT_HARNESS_POLICY,
+      phase: "clarifying",
+      planReadOnly: true,
+      scope: "intra_thread",
+      difficulty: "deep_reasoning",
+      difficultyP: 0.9,
+      driverKind: "codex",
+      currentModel: "gpt-4.1",
+      offeredEffortLevels: ["low", "medium", "high", "xhigh"],
+      hasExistingProject: true,
+    });
+    expect(existingDeep.effortOverride).toBe("high");
+
+    const existingStandard = evaluateTurnExecutionPolicy({
+      policy: DEFAULT_HARNESS_POLICY,
+      phase: "clarifying",
+      planReadOnly: true,
+      scope: "intra_thread",
+      difficulty: "standard",
+      difficultyP: 0.85,
+      driverKind: "codex",
+      currentModel: "gpt-4.1",
+      offeredEffortLevels: ["low", "medium", "high", "xhigh"],
+      hasExistingProject: true,
+    });
+    expect(existingStandard.effortOverride).toBe("low");
+
+    const emptyComplex = evaluateTurnExecutionPolicy({
+      policy: DEFAULT_HARNESS_POLICY,
+      phase: "clarifying",
+      planReadOnly: true,
+      scope: "intra_thread",
+      difficulty: "complex",
+      difficultyP: 0.85,
+      driverKind: "codex",
+      currentModel: "gpt-4.1",
+      offeredEffortLevels: ["low", "medium", "high", "xhigh"],
+      hasExistingProject: false,
+    });
+    expect(emptyComplex.effortOverride).toBe("low");
+
+    const unknownDeep = evaluateTurnExecutionPolicy({
+      policy: DEFAULT_HARNESS_POLICY,
+      phase: "clarifying",
+      planReadOnly: true,
+      scope: "intra_thread",
+      difficulty: "deep_reasoning",
+      difficultyP: 0.9,
+      driverKind: "codex",
+      currentModel: "gpt-4.1",
+      offeredEffortLevels: ["low", "medium", "high", "xhigh"],
+    });
+    expect(unknownDeep.effortOverride).toBe("medium");
+  });
 });

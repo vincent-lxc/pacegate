@@ -228,4 +228,63 @@ describe("pacegate-cloud Worker", () => {
     expect(json.model).toBe("@cf/meta/llama-3.1-8b-instruct-fast");
     expect(json.answers.topicShift.noul).toBe(0.9);
   });
+
+  it("respects state.hasExistingProject during clarifying phase in /v1/harness/decide", async () => {
+    const worker = createPaceGateCloudWorker();
+    const env = {
+      AI: {
+        run: vi.fn(async () => ({
+          answers: {
+            intentClarity: { choice: "ambiguous_needs_plan", probabilities: { ambiguous_needs_plan: 0.9 } },
+            topicShift: { noul: 0.05 },
+            needsIsolatedExec: { noul: 0.1 },
+            taskDifficulty: { choice: "complex", probabilities: { complex: 0.85 } },
+          },
+        })),
+      },
+      HARNESS_POLICY_KV: mockKvStore(POLICIES_NONE),
+    } as unknown as Env;
+
+    const send = async (hasExistingProject: boolean) => {
+      const res = await worker.fetch(
+        new Request("https://internal/v1/harness/decide", {
+          method: "POST",
+          headers: {
+            "x-harness-user-id": "usr_existing",
+            "x-harness-plan": "pro",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            seam: "sessionLifecycle",
+            phase: "clarifying",
+            state: { currentMessage: "Plan module refactor", hasExistingProject },
+            questions: {
+              intentClarity: {
+                type: "choice",
+                instructions: "classify",
+                criteria: { clear_small: "s", clear_actionable: "a", ambiguous_needs_plan: "p" },
+              },
+              topicShift: { type: "noul", instructions: "shift" },
+              needsIsolatedExec: { type: "noul", instructions: "iso" },
+              taskDifficulty: { type: "choice", instructions: "diff", criteria: { standard: "st", complex: "cx" } },
+            },
+            runtime: {
+              driverKind: "codex",
+              model: "gpt-4.1",
+              autoRoute: true,
+            },
+          }),
+        }),
+        env,
+      );
+      expect(res.status).toBe(200);
+      return (await res.json()) as { recommendedPolicy?: { effortOverride?: string } };
+    };
+
+    const existing = await send(true);
+    expect(existing.recommendedPolicy?.effortOverride).toBe("medium");
+
+    const empty = await send(false);
+    expect(empty.recommendedPolicy?.effortOverride).toBe("low");
+  });
 });
