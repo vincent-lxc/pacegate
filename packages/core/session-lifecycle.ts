@@ -17,7 +17,12 @@ import {
   type LocalDeciderAnswer,
   type OwnEngineJudgeTarget,
 } from "./judge-client.ts";
-import { SessionLifecycleEngine, type BeforeTurnOutcome } from "./lifecycle-engine.ts";
+import {
+  SessionLifecycleEngine,
+  type ActiveIsolatedWorkerInfo,
+  type BeforeTurnOutcome,
+  type ParentInterruptResult,
+} from "./lifecycle-engine.ts";
 import type { BriefExchange } from "./readonly-policy.ts";
 import { SessionLifecycleStore } from "./state-store.ts";
 
@@ -244,6 +249,14 @@ export function createSessionLifecycle(deps: SessionLifecycleHostDeps) {
 
     getMainThreadForWorker(workerThreadId: string): string | null {
       return store.findMainByWorker(workerThreadId)?.threadId ?? null;
+    },
+
+    getActiveWorker(mainThreadId: string): ActiveIsolatedWorkerInfo | null {
+      return engine.getActiveWorker(mainThreadId);
+    },
+
+    async onParentInterrupted(botId: string, mainThreadId: string): Promise<ParentInterruptResult> {
+      return engine.onParentInterrupted(botId, mainThreadId);
     },
 
     onManualFreshStart(threadId: string) {

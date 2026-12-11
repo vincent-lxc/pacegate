@@ -4,6 +4,7 @@ import {
   type HarnessTelemetryEvent,
   type HarnessThreadRuntimeContext,
   type IsolatedTaskCardState,
+  type IsolatedTaskStatus,
   type LifecyclePhase,
   type LifecycleThresholds,
   type SessionLifecycleDecision,
@@ -43,6 +44,29 @@ export interface BeforeTurnOutcome {
   autoFreshDividerId?: string;
   decision?: SessionLifecycleDecision;
   policy?: TurnExecutionPolicy;
+}
+
+export type ActiveIsolatedTaskStatus = Exclude<IsolatedTaskStatus, "completed" | "abandoned">;
+
+export interface ActiveIsolatedWorkerInfo {
+  mainThreadId: string;
+  workerThreadId: string;
+  status: ActiveIsolatedTaskStatus;
+  phase: LifecyclePhase;
+  updatedAt: number;
+}
+
+export interface ParentInterruptResult {
+  interrupted: boolean;
+  workerThreadId: string | null;
+  snapshot: ThreadLifecycleSnapshot | null;
+}
+
+/** Returns true while an isolated worker task has not reached a terminal status. */
+export function isNonTerminalIsolatedStatus(
+  status: IsolatedTaskStatus,
+): status is ActiveIsolatedTaskStatus {
+  return status !== "completed" && status !== "abandoned";
 }
 
 export interface LifecycleEngineDeps {
@@ -107,6 +131,9 @@ const PLAN_INTENT_RE =
 const VOLATILE_READONLY_GUARD =
   "Read-only mode is active for this turn because the user explicitly asked not to modify files. Do NOT edit, create, or delete workspace files, and do NOT run mutating shell commands. Answer or plan concisely in text only.";
 
+const VOLATILE_EXECUTING_ISOLATED_READONLY_GUARD =
+  "Read-only mode is active for this turn because an isolated background task is currently executing in this workspace. Do NOT edit, create, or delete workspace files, and do NOT run mutating shell commands. Answer concisely in text only, or let the user know they can stop the running isolated task before starting new changes.";
+
 function workspaceStateToHasExistingProject(state: WorkspaceProjectState): boolean | undefined {
   if (state === "existing") return true;
   if (state === "empty") return false;
@@ -131,6 +158,7 @@ export class SessionLifecycleEngine {
   private readonly deps: LifecycleEngineDeps;
   private readonly preRunBaselines = new Map<string, WorkspaceBaseline>();
   private readonly verifyGen = new Map<string, number>();
+  private readonly beforeTurnLocks = new Map<string, Promise<void>>();
 
   constructor(deps: LifecycleEngineDeps) {
     this.deps = deps;
@@ -146,6 +174,106 @@ export class SessionLifecycleEngine {
 
   private getVerifyGen(threadId: string): number {
     return this.verifyGen.get(threadId) ?? 0;
+  }
+
+  private async withThreadLock<T>(threadId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.beforeTurnLocks.get(threadId) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = prev.then(() => gate);
+    this.beforeTurnLocks.set(threadId, tail);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.beforeTurnLocks.get(threadId) === tail) {
+        this.beforeTurnLocks.delete(threadId);
+      }
+    }
+  }
+
+  private reconcileBeforeTurnSnapshot(threadId: string): {
+    snap: ThreadLifecycleSnapshot;
+    justAbandoned: boolean;
+  } {
+    let snap = this.deps.store.getThread(threadId);
+    const justAbandoned = snap.isolatedTask?.status === "abandoned";
+    if (snap.isolatedTask && !isNonTerminalIsolatedStatus(snap.isolatedTask.status)) {
+      snap = this.deps.store.patchThread(threadId, {
+        isolatedTask: null,
+        ...(snap.phase === "executing_isolated" ? { phase: "direct" as const } : {}),
+      });
+      this.emitState(threadId);
+    } else if (snap.phase === "executing_isolated" && !snap.isolatedTask?.workerThreadId) {
+      snap = this.deps.store.patchThread(threadId, { phase: "direct", isolatedTask: null });
+      this.emitState(threadId);
+    }
+    return { snap, justAbandoned };
+  }
+
+  private proceedExecutingIsolatedReadOnly(params: {
+    threadId: string;
+    runtime?: HarnessThreadRuntimeContext;
+    autoRouteEnabled: boolean;
+    now: number;
+  }): BeforeTurnOutcome {
+    const policy = selectTurnExecutionPolicy({
+      policy: this.deps.judge.getActivePolicy(),
+      phase: "executing_isolated",
+      planReadOnly: true,
+      volatileInstruction: VOLATILE_EXECUTING_ISOLATED_READONLY_GUARD,
+      scope: "intra_thread",
+      difficulty: "trivial",
+      difficultyP: 1,
+      runtime: params.runtime,
+      autoRouteEnabled: params.autoRouteEnabled,
+    });
+    const decision: SessionLifecycleDecision = {
+      at: params.now,
+      layer: "layer0",
+      provider: "state_machine",
+      latencyMs: 0,
+      intentClarity: "clear_small",
+      clarityP: 1,
+      topicShiftP: 0,
+      taskDifficulty: "trivial",
+      taskDifficultyP: 1,
+      ...(policy.autoRoute ? { autoRoute: policy.autoRoute } : {}),
+      action: "passthrough",
+    };
+    // Preserve lastTurnPolicy for the running isolated worker (rework/resume reads it).
+    this.deps.store.patchThread(params.threadId, { lastDecision: decision });
+    this.deps.judge.emitDecisionInspector(params.threadId, decision);
+    return {
+      kind: "proceed",
+      planReadOnly: true,
+      volatileInstruction: VOLATILE_EXECUTING_ISOLATED_READONLY_GUARD,
+      decision,
+      policy,
+    };
+  }
+
+  private guardActiveExecutingIsolated(
+    threadId: string,
+    runtime?: HarnessThreadRuntimeContext,
+  ): BeforeTurnOutcome | null {
+    const snap = this.deps.store.getThread(threadId);
+    if (
+      snap.phase === "executing_isolated" &&
+      snap.isolatedTask?.workerThreadId &&
+      isNonTerminalIsolatedStatus(snap.isolatedTask.status)
+    ) {
+      return this.proceedExecutingIsolatedReadOnly({
+        threadId,
+        runtime,
+        autoRouteEnabled: this.deps.store.getToggles().autoRoute,
+        now: this.now(),
+      });
+    }
+    return null;
   }
 
   private activeThresholds(): LifecycleThresholds {
@@ -403,6 +531,18 @@ export class SessionLifecycleEngine {
       prevClarifyingRounds,
       autoFreshDividerId,
     } = params;
+    const preSpawnGuard = this.guardActiveExecutingIsolated(threadId, runtime);
+    if (preSpawnGuard) return preSpawnGuard;
+    const preSpawnCard = this.deps.store.getThread(threadId).isolatedTask;
+    if (preSpawnCard?.workerThreadId && isNonTerminalIsolatedStatus(preSpawnCard.status)) {
+      return this.proceedExecutingIsolatedReadOnly({
+        threadId,
+        runtime,
+        autoRouteEnabled,
+        now: this.now(),
+      });
+    }
+    const spawnStartGen = this.getVerifyGen(threadId);
     const toggles = this.deps.store.getToggles();
     const resolvedWs =
       params.hasExistingProject !== undefined
@@ -492,6 +632,11 @@ export class SessionLifecycleEngine {
       },
     });
     if (spawned) {
+      if (registeredWorkerId === null && this.getVerifyGen(threadId) !== spawnStartGen) {
+        void this.deps.interruptWorker(botId, spawned.workerThreadId).catch(() => {});
+        this.deps.deleteWorkerTask(botId, spawned.workerThreadId);
+        return null;
+      }
       if (registeredWorkerId !== spawned.workerThreadId) registerCard(spawned.workerThreadId);
       this.deps.store.recordMetric("isolatedTotalCount", 1);
       return {
@@ -505,12 +650,15 @@ export class SessionLifecycleEngine {
     }
     if (registeredWorkerId) {
       this.preRunBaselines.delete(registeredWorkerId);
-      this.deps.store.patchThread(threadId, {
-        phase: prevPhase,
-        clarifyingRounds: prevClarifyingRounds,
-        isolatedTask: null,
-      });
-      this.emitState(threadId);
+      const cur = this.deps.store.getThread(threadId);
+      if (cur.isolatedTask?.workerThreadId === registeredWorkerId && cur.phase === "executing_isolated") {
+        this.deps.store.patchThread(threadId, {
+          phase: prevPhase,
+          clarifyingRounds: prevClarifyingRounds,
+          isolatedTask: null,
+        });
+        this.emitState(threadId);
+      }
     }
     return null;
   }
@@ -864,23 +1012,31 @@ export class SessionLifecycleEngine {
     text: string;
     isAutomatedOrInternal?: boolean;
   }): Promise<BeforeTurnOutcome> {
-    const toggles = this.deps.store.getToggles();
+    if (!this.deps.store.isBotEnabled(input.botId) || input.isAutomatedOrInternal) {
+      return { kind: "proceed", planReadOnly: false };
+    }
+    return this.withThreadLock(input.threadId, () => this.runBeforeUserTurnUnlocked(input));
+  }
+
+  private async runBeforeUserTurnUnlocked(input: {
+    botId: string;
+    threadId: string;
+    text: string;
+    isAutomatedOrInternal?: boolean;
+  }): Promise<BeforeTurnOutcome> {
+    let toggles = this.deps.store.getToggles();
     if (!this.deps.store.isBotEnabled(input.botId) || input.isAutomatedOrInternal) {
       return { kind: "proceed", planReadOnly: false };
     }
 
     const thresholds = this.activeThresholds();
-    let snap = this.deps.store.getThread(input.threadId);
+    let { snap, justAbandoned } = this.reconcileBeforeTurnSnapshot(input.threadId);
     const now = this.now();
     const trimmed = input.text.trim();
-    const justAbandoned = snap.isolatedTask?.status === "abandoned";
-
-    if (snap.isolatedTask && (snap.isolatedTask.status === "completed" || snap.isolatedTask.status === "abandoned")) {
-      snap = this.deps.store.patchThread(input.threadId, { isolatedTask: null });
-      this.emitState(input.threadId);
-    }
-
     const runtime = this.deps.getThreadRuntime?.(input.botId, input.threadId);
+
+    const executingGuard = this.guardActiveExecutingIsolated(input.threadId, runtime);
+    if (executingGuard) return executingGuard;
 
     // Handle awaiting_acceptance first (sign-off, /verify re-audit, or 0ms rework).
     if (snap.phase === "awaiting_acceptance" && snap.isolatedTask?.workerThreadId) {
@@ -1013,6 +1169,14 @@ export class SessionLifecycleEngine {
           }
         : {}),
     });
+
+    if (!this.deps.store.isBotEnabled(input.botId)) {
+      return { kind: "proceed", planReadOnly: false };
+    }
+    toggles = this.deps.store.getToggles();
+    const postJudgeGuard = this.guardActiveExecutingIsolated(input.threadId, runtime);
+    if (postJudgeGuard) return postJudgeGuard;
+    snap = this.deps.store.getThread(input.threadId);
 
     const isShortAnaphora = trimmed.length < 18 && SHORT_FOLLOWUP_RE.test(trimmed);
 
@@ -1238,6 +1402,9 @@ export class SessionLifecycleEngine {
                 recentExchanges: [],
               })
             : judged;
+
+        const postFreshGuard = this.guardActiveExecutingIsolated(input.threadId, runtime);
+        if (postFreshGuard) return postFreshGuard;
 
         const willEnterClarifying =
           toggles.clarify &&
@@ -1658,7 +1825,7 @@ export class SessionLifecycleEngine {
           updatedAt: this.now(),
         },
       });
-    } else if (snap.planAnchor && nextTurns - snap.planAnchor.savedAtTurn > 3 && snap.phase !== "awaiting_acceptance") {
+    } else if (snap.planAnchor && nextTurns - snap.planAnchor.savedAtTurn > 3 && snap.phase !== "awaiting_acceptance" && snap.phase !== "executing_isolated") {
       this.deps.store.patchThread(input.threadId, {
         turnsSinceFreshOrCompact: nextTurns,
         planAnchor: null,
@@ -1666,7 +1833,7 @@ export class SessionLifecycleEngine {
     } else {
       this.deps.store.patchThread(input.threadId, { turnsSinceFreshOrCompact: nextTurns });
     }
-    if (snap.phase !== "clarifying" && snap.phase !== "awaiting_acceptance" && snap.phase !== "verifying") {
+    if (snap.phase !== "clarifying" && snap.phase !== "awaiting_acceptance" && snap.phase !== "verifying" && snap.phase !== "executing_isolated") {
       await this.maybeScheduleWarmCompact(input.botId, input.threadId, false);
     }
   }
@@ -1782,6 +1949,40 @@ export class SessionLifecycleEngine {
     return this.emitState(threadId);
   }
 
+  /** Returns the active non-terminal isolated worker for `mainThreadId`, or `null`. */
+  getActiveWorker(mainThreadId: string): ActiveIsolatedWorkerInfo | null {
+    if (!mainThreadId) return null;
+    const snap = this.deps.store.getThread(mainThreadId);
+    const card = snap.isolatedTask;
+    if (!card?.workerThreadId || !isNonTerminalIsolatedStatus(card.status)) {
+      return null;
+    }
+    return {
+      mainThreadId: card.mainThreadId || mainThreadId,
+      workerThreadId: card.workerThreadId,
+      status: card.status,
+      phase: snap.phase,
+      updatedAt: card.updatedAt,
+    };
+  }
+
+  /** Propagates parent-thread interruption to any active non-terminal isolated worker via `stopIsolated`. */
+  async onParentInterrupted(botId: string, mainThreadId: string): Promise<ParentInterruptResult> {
+    if (!botId || !mainThreadId) {
+      return { interrupted: false, workerThreadId: null, snapshot: null };
+    }
+    const active = this.getActiveWorker(mainThreadId);
+    if (!active) {
+      return { interrupted: false, workerThreadId: null, snapshot: null };
+    }
+    const snapshot = await this.stopIsolated(botId, mainThreadId);
+    return {
+      interrupted: true,
+      workerThreadId: active.workerThreadId,
+      snapshot,
+    };
+  }
+
   onManualFreshStart(threadId: string, botId?: string): ThreadLifecycleSnapshot {
     const snap = this.deps.store.getThread(threadId);
     const card = snap.isolatedTask;
@@ -1789,18 +1990,8 @@ export class SessionLifecycleEngine {
     if (card?.workerThreadId) {
       this.preRunBaselines.delete(card.workerThreadId);
     }
-    if (
-      card?.workerThreadId &&
-      botId &&
-      (card.status === "running" ||
-        card.status === "verifying" ||
-        card.status === "awaiting_fix" ||
-        card.status === "stopped" ||
-        card.status === "awaiting_acceptance")
-    ) {
-      if (card.status === "running") {
-        void this.deps.interruptWorker(botId, card.workerThreadId).catch(() => {});
-      }
+    if (card?.workerThreadId && botId && isNonTerminalIsolatedStatus(card.status)) {
+      void this.deps.interruptWorker(botId, card.workerThreadId).catch(() => {});
       this.deps.deleteWorkerTask(botId, card.workerThreadId);
     }
     this.deps.store.patchThread(threadId, {
@@ -1817,41 +2008,38 @@ export class SessionLifecycleEngine {
 
   async stopIsolated(botId: string, mainThreadId: string): Promise<ThreadLifecycleSnapshot> {
     const snap = this.deps.store.getThread(mainThreadId);
-    if (snap.isolatedTask?.workerThreadId) {
+    const card = snap.isolatedTask;
+    if (card?.workerThreadId && isNonTerminalIsolatedStatus(card.status)) {
       const now = this.now();
       this.bumpVerifyGen(mainThreadId);
-      const wasRunning = snap.isolatedTask.status === "running";
       this.deps.store.patchThread(mainThreadId, {
         phase: "awaiting_fix",
-        isolatedTask: { ...snap.isolatedTask, status: "stopped", blockerSummary: undefined, updatedAt: now },
+        isolatedTask: { ...card, status: "stopped", blockerSummary: undefined, updatedAt: now },
       });
       this.emitState(mainThreadId);
       this.emitIsolatedTelemetry({ botId, mainThreadId, snap, outcome: "stopped", now });
-      if (wasRunning) {
-        await this.deps.interruptWorker(botId, snap.isolatedTask.workerThreadId);
-      }
+      await this.deps.interruptWorker(botId, card.workerThreadId);
     }
     return this.deps.store.getThread(mainThreadId);
   }
 
   abandonIsolated(botId: string, mainThreadId: string): ThreadLifecycleSnapshot {
     const snap = this.deps.store.getThread(mainThreadId);
-    if (snap.isolatedTask?.workerThreadId) {
+    const card = snap.isolatedTask;
+    if (card?.workerThreadId && isNonTerminalIsolatedStatus(card.status)) {
       const now = this.now();
       this.bumpVerifyGen(mainThreadId);
-      this.preRunBaselines.delete(snap.isolatedTask.workerThreadId);
-      if (snap.isolatedTask.status === "running") {
-        void this.deps.interruptWorker(botId, snap.isolatedTask.workerThreadId).catch(() => {});
-      }
-      this.deps.deleteWorkerTask(botId, snap.isolatedTask.workerThreadId);
-      const trigger = snap.isolatedTask.triggerText?.trim();
+      this.preRunBaselines.delete(card.workerThreadId);
+      void this.deps.interruptWorker(botId, card.workerThreadId).catch(() => {});
+      this.deps.deleteWorkerTask(botId, card.workerThreadId);
+      const trigger = card.triggerText?.trim();
       const prevAbandoned = snap.abandonedTriggerTexts ?? [];
       const nextAbandoned =
         trigger && !prevAbandoned.includes(trigger) ? [...prevAbandoned, trigger].slice(-4) : prevAbandoned;
       this.deps.store.patchThread(mainThreadId, {
         phase: "direct",
         clarifyingRounds: 0,
-        isolatedTask: { ...snap.isolatedTask, status: "abandoned", updatedAt: now },
+        isolatedTask: { ...card, status: "abandoned", updatedAt: now },
         ...(snap.phase === "awaiting_acceptance" ? { planAnchor: null } : {}),
         abandonedTriggerTexts: nextAbandoned,
       });
@@ -1881,7 +2069,10 @@ export class SessionLifecycleEngine {
       this.bumpVerifyGen(mainThreadId);
       this.preRunBaselines.delete(workerThreadId);
       const botId = botResolver(mainThreadId);
-      if (botId) this.deps.deleteWorkerTask(botId, workerThreadId);
+      if (botId) {
+        void this.deps.interruptWorker(botId, workerThreadId).catch(() => {});
+        this.deps.deleteWorkerTask(botId, workerThreadId);
+      }
       const snap = this.deps.store.getThread(mainThreadId);
       if (snap.isolatedTask) {
         this.deps.store.patchThread(mainThreadId, {
