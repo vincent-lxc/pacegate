@@ -1,19 +1,52 @@
 import { registerFeatureEval } from "./registry";
 
+const SESSION_LIFECYCLE_GOOD_TAGS = [
+  "eval.tags.great",
+  "eval.tags.goodRoute",
+  "eval.tags.goodClarify",
+  "eval.tags.goodIsolated",
+  "eval.tags.goodVerify",
+  "eval.tags.fastResponse",
+] as const;
+
+const SESSION_LIFECYCLE_BAD_TAGS = [
+  "eval.tags.wrongClarify",
+  "eval.tags.missedClarify",
+  "eval.tags.wrongIsolated",
+  "eval.tags.wrongFresh",
+  "eval.tags.lostConstraint",
+  "eval.tags.resumeFailed",
+  "eval.tags.compactLost",
+  "eval.tags.overthinking",
+  "eval.tags.underthinking",
+  "eval.tags.tooSlow",
+] as const;
+
+const SESSION_LIFECYCLE_SUGGESTION_TAGS = [
+  "eval.tags.suggestPrompt",
+  "eval.tags.suggestRouting",
+  "eval.tags.suggestTiming",
+  "eval.tags.suggestUx",
+  "eval.tags.overthinking",
+  "eval.tags.tooSlow",
+] as const;
+
+const SESSION_LIFECYCLE_ALL_TAGS = [
+  ...new Set<string>([
+    ...SESSION_LIFECYCLE_BAD_TAGS,
+    ...SESSION_LIFECYCLE_GOOD_TAGS,
+    ...SESSION_LIFECYCLE_SUGGESTION_TAGS,
+  ]),
+];
+
 registerFeatureEval({
   featureKey: "session-lifecycle",
-  quickTags: [
-    "eval.tags.wrongClarify",
-    "eval.tags.missedClarify",
-    "eval.tags.wrongFresh",
-    "eval.tags.lostConstraint",
-    "eval.tags.resumeFailed",
-    "eval.tags.compactLost",
-    "eval.tags.overthinking",
-    "eval.tags.underthinking",
-    "eval.tags.tooSlow",
-    "eval.tags.great",
-  ],
+  quickTags: SESSION_LIFECYCLE_ALL_TAGS,
+  quickTagsByRating: {
+    good: SESSION_LIFECYCLE_GOOD_TAGS,
+    bad: SESSION_LIFECYCLE_BAD_TAGS,
+    suggestion: SESSION_LIFECYCLE_SUGGESTION_TAGS,
+  },
   collectContext: ({ kind, botId, threadId, mode }) => ({ kind, botId, threadId, mode }),
 });
 
@@ -57,6 +90,7 @@ export {
   loadFeatureEvalAssignments,
   registerFeatureEval,
   resetFeatureEvalRegistryForTest,
+  resolveFeatureEvalQuickTags,
   setFeatureEvalAssignments,
   useFeatureEvalAssignment,
 } from "./registry";

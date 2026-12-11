@@ -367,7 +367,10 @@ export type FeatureEvalFeedbackPayload = z.infer<typeof FeatureEvalFeedbackInput
 
 export interface FeatureEvalRegistration {
   featureKey: string;
+  /** Flat quick tags fallback when `quickTagsByRating` does not specify the active rating. */
   quickTags: readonly string[];
+  /** Optional per-rating quick tags so positive, negative, and suggestion feedback never mix contradictory tags. */
+  quickTagsByRating?: Partial<Record<FeatureEvalRating, readonly string[]>>;
   collectContext: (target: {
     kind: FeatureEvalTargetKind;
     botId: string;

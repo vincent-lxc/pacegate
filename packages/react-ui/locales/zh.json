@@ -66,6 +66,7 @@
   "eval.cancel": "取消",
   "eval.tags.wrongClarify": "误进规划",
   "eval.tags.missedClarify": "漏进规划",
+  "eval.tags.wrongIsolated": "不该拆孤立任务",
   "eval.tags.wrongFresh": "误切新会话",
   "eval.tags.lostConstraint": "Brief 丢约束",
   "eval.tags.resumeFailed": "续跑异常",
@@ -74,6 +75,15 @@
   "eval.tags.underthinking": "想太浅/做错了",
   "eval.tags.tooSlow": "发前太慢",
   "eval.tags.great": "体验很好",
+  "eval.tags.goodRoute": "模型与深度合适",
+  "eval.tags.goodClarify": "澄清规划有帮助",
+  "eval.tags.goodIsolated": "隔离执行顺畅",
+  "eval.tags.goodVerify": "验收准确",
+  "eval.tags.fastResponse": "响应快且干脆",
+  "eval.tags.suggestPrompt": "任务说明可更清晰",
+  "eval.tags.suggestRouting": "模型/深度策略可优化",
+  "eval.tags.suggestTiming": "触发时机可调整",
+  "eval.tags.suggestUx": "卡片交互可改进",
   "modelMenu.smartOrchestration": "智能编排",
   "modelMenu.smartOrchestrationHint": "自动澄清需求、隔离执行、验收与智能调度（按当前机器人独立生效）"
 }

@@ -13,10 +13,12 @@ import {
   formatIsolatedStep,
   HarnessModelMenuRow,
   IsolatedTaskCard,
+  registerFeatureEval,
   resetFeatureEvalModalForTest,
   resetFeatureEvalRegistryForTest,
   resetHarnessUiForTest,
   resetLifecycleClientStateForTest,
+  resolveFeatureEvalQuickTags,
   setBotLifecycleEnabledLocal,
   setFeatureEvalAssignments,
   setHarnessLocale,
@@ -592,5 +594,99 @@ describe("pacegate react-ui", () => {
     });
     expect(container.querySelector('[data-harness-full-row]')).not.toBeNull();
     expect(container.querySelector('[data-harness-toggle]')?.getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("groups feature eval quickTags by rating, prunes mismatched tags on rating change, and preserves legacy flat fallback", async () => {
+    setHarnessLocale("en");
+    setFeatureEvalAssignments([
+      { featureKey: "session-lifecycle", enabled: true, evalMode: true, releaseVersion: "0.2.0-eval.3", config: {} },
+    ]);
+    await act(async () => {
+      root.render(
+        createElement(
+          "div",
+          null,
+          createElement(FeatureEvalTrigger, { featureKey: "session-lifecycle", targetKind: "isolated_task", botId: "b1", threadId: "t-tags" }),
+          createElement(FeatureEvalModalHost),
+        ),
+      );
+    });
+    const trigger = container.querySelector('[data-testid="feature-eval-trigger-session-lifecycle-isolated_task"]') as HTMLButtonElement;
+    await act(async () => trigger.click());
+
+    // 1. Default rating is "good": shows positive tags, hides defect & suggestion-only tags
+    expect(document.body.querySelector('[data-testid="eval-rating-good"]')?.getAttribute("aria-pressed")).toBe("true");
+    expect(document.body.querySelector('[data-testid="eval-tag-eval.tags.great"]')).not.toBeNull();
+    expect(document.body.querySelector('[data-testid="eval-tag-eval.tags.goodRoute"]')).not.toBeNull();
+    expect(document.body.querySelector('[data-testid="eval-tag-eval.tags.goodIsolated"]')).not.toBeNull();
+    expect(document.body.querySelector('[data-testid="eval-tag-eval.tags.wrongClarify"]')).toBeNull();
+    expect(document.body.querySelector('[data-testid="eval-tag-eval.tags.resumeFailed"]')).toBeNull();
+    expect(document.body.querySelector('[data-testid="eval-tag-eval.tags.wrongIsolated"]')).toBeNull();
+    expect(document.body.querySelector('[data-testid="eval-tag-eval.tags.suggestRouting"]')).toBeNull();
+
+    // 2. Select good tag, switch to "bad": good tag is pruned and hidden; defect tags appear
+    await act(async () => (document.body.querySelector('[data-testid="eval-tag-eval.tags.great"]') as HTMLButtonElement).click());
+    expect(document.body.querySelector('[data-testid="eval-tag-eval.tags.great"]')?.getAttribute("aria-pressed")).toBe("true");
+    await act(async () => (document.body.querySelector('[data-testid="eval-rating-bad"]') as HTMLButtonElement).click());
+    expect(document.body.querySelector('[data-testid="eval-tag-eval.tags.great"]')).toBeNull();
+    expect(document.body.querySelector('[data-testid="eval-tag-eval.tags.wrongClarify"]')).not.toBeNull();
+    expect(document.body.querySelector('[data-testid="eval-tag-eval.tags.resumeFailed"]')).not.toBeNull();
+    expect(document.body.querySelector('[data-testid="eval-tag-eval.tags.wrongIsolated"]')).not.toBeNull();
+    expect(document.body.querySelector('[data-testid="eval-tag-eval.tags.overthinking"]')).not.toBeNull();
+
+    // 3. Select both bad-only ("wrongClarify") and shared ("overthinking") tags, then switch to "suggestion"
+    await act(async () => (document.body.querySelector('[data-testid="eval-tag-eval.tags.wrongClarify"]') as HTMLButtonElement).click());
+    await act(async () => (document.body.querySelector('[data-testid="eval-tag-eval.tags.overthinking"]') as HTMLButtonElement).click());
+    await act(async () => (document.body.querySelector('[data-testid="eval-rating-suggestion"]') as HTMLButtonElement).click());
+    expect(document.body.querySelector('[data-testid="eval-tag-eval.tags.wrongClarify"]')).toBeNull();
+    expect(document.body.querySelector('[data-testid="eval-tag-eval.tags.overthinking"]')?.getAttribute("aria-pressed")).toBe("true");
+    expect(document.body.querySelector('[data-testid="eval-tag-eval.tags.suggestRouting"]')).not.toBeNull();
+
+    // 4. Select suggestion tag & submit: only valid suggestion + shared tags are submitted
+    await act(async () => (document.body.querySelector('[data-testid="eval-tag-eval.tags.suggestRouting"]') as HTMLButtonElement).click());
+    await act(async () => (document.body.querySelector('[data-testid="eval-submit"]') as HTMLButtonElement).click());
+    expect(apiFixture.calls.at(-1)).toMatchObject({
+      path: "/api/ext/feature-eval/feedback?threadId=t-tags",
+      body: {
+        featureKey: "session-lifecycle",
+        rating: "suggestion",
+        quickTags: ["eval.tags.overthinking", "eval.tags.suggestRouting"],
+      },
+    });
+    resetFeatureEvalModalForTest();
+
+    // 5. Legacy registration without quickTagsByRating falls back to flat quickTags across all ratings
+    const legacyReg = {
+      featureKey: "legacy-eval-demo",
+      quickTags: ["eval.tags.great", "eval.tags.tooSlow"],
+      collectContext: () => ({}),
+    };
+    registerFeatureEval(legacyReg);
+    expect(resolveFeatureEvalQuickTags(legacyReg, "good")).toEqual(["eval.tags.great", "eval.tags.tooSlow"]);
+    expect(resolveFeatureEvalQuickTags(legacyReg, "bad")).toEqual(["eval.tags.great", "eval.tags.tooSlow"]);
+    expect(resolveFeatureEvalQuickTags(legacyReg, "suggestion")).toEqual(["eval.tags.great", "eval.tags.tooSlow"]);
+
+    setFeatureEvalAssignments([
+      { featureKey: "legacy-eval-demo", enabled: true, evalMode: true, releaseVersion: "0.1.0", config: {} },
+    ]);
+    await act(async () => {
+      root.render(
+        createElement(
+          "div",
+          null,
+          createElement(FeatureEvalTrigger, { featureKey: "legacy-eval-demo", targetKind: "message", botId: "b1", threadId: "t-legacy" }),
+          createElement(FeatureEvalModalHost),
+        ),
+      );
+    });
+    await act(async () =>
+      (container.querySelector('[data-testid="feature-eval-trigger-legacy-eval-demo-message"]') as HTMLButtonElement).click(),
+    );
+    expect(document.body.querySelector('[data-testid="eval-tag-eval.tags.great"]')).not.toBeNull();
+    expect(document.body.querySelector('[data-testid="eval-tag-eval.tags.tooSlow"]')).not.toBeNull();
+    await act(async () => (document.body.querySelector('[data-testid="eval-tag-eval.tags.great"]') as HTMLButtonElement).click());
+    await act(async () => (document.body.querySelector('[data-testid="eval-rating-bad"]') as HTMLButtonElement).click());
+    expect(document.body.querySelector('[data-testid="eval-tag-eval.tags.great"]')?.getAttribute("aria-pressed")).toBe("true");
+    expect(document.body.querySelector('[data-testid="eval-tag-eval.tags.tooSlow"]')).not.toBeNull();
   });
 });
