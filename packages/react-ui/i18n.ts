@@ -27,7 +27,7 @@ export const LIFECYCLE_LOCALE_PACKS: Readonly<Record<LifecycleLocale, LifecycleL
  */
 export function normalizeLifecycleLocale(tag: string | null | undefined): LifecycleLocale {
   if (typeof tag !== "string") return "en";
-  const cleaned = tag.trim().split(/[.@]/, 1)[0]?.replace(/_/g, "-").toLowerCase() ?? "";
+  const cleaned = tag.trim().split(/[.@]/, 1)[0]?.replaceAll("_", "-").toLowerCase() ?? "";
   if (!cleaned) return "en";
 
   const parts = cleaned.split("-").filter(Boolean);
