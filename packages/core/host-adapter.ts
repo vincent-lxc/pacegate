@@ -48,6 +48,7 @@ export function createPaceGateHost<TPass extends symbol>(input: {
     getThreadRuntime: (botId, threadId) => adapter.getThreadContext(botId, threadId),
     hasWorkspaceDiff: adapter.hasWorkspaceDiff,
     getWorkspaceDir: adapter.getWorkspaceDir,
+    isWorkerAlive: adapter.isWorkerAlive,
     runIndependentAudit: adapter.runIndependentAudit,
     startFresh: adapter.startFresh,
     spawnEphemeralWorker: (w) =>

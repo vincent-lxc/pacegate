@@ -1,4 +1,5 @@
 import type {
+  ExecutionKind,
   HarnessPolicyBundle,
   HarnessThreadRuntimeContext,
   LifecyclePhase,
@@ -18,6 +19,8 @@ export interface SelectTurnPolicyInput {
   difficultyP: number;
   runtime?: HarnessThreadRuntimeContext;
   autoRouteEnabled: boolean;
+  hasExistingProject?: boolean;
+  executionKind?: ExecutionKind;
 }
 
 /**
@@ -49,6 +52,7 @@ export function selectTurnExecutionPolicy(input: SelectTurnPolicyInput): TurnExe
     driverKind: runtime.driverKind,
     instanceId: runtime.instanceId,
     currentModel: runtime.model,
+    ...(runtime.tierHint ? { tierHint: runtime.tierHint } : {}),
     pinnedEffort: runtime.pinnedEffort ?? Boolean(runtime.effort || runtime.variant),
     pinnedModel: runtime.pinnedModel ?? runtime.threadPinnedModel ?? false,
     autoRouteEnabled: input.autoRouteEnabled,
@@ -57,5 +61,7 @@ export function selectTurnExecutionPolicy(input: SelectTurnPolicyInput): TurnExe
     offeredVariants: runtime.offeredVariants,
     supportsModelVariants: runtime.supportsModelVariants,
     catalogModels: runtime.catalogModels,
+    ...(input.hasExistingProject !== undefined ? { hasExistingProject: input.hasExistingProject } : {}),
+    ...(input.executionKind !== undefined ? { executionKind: input.executionKind } : {}),
   });
 }

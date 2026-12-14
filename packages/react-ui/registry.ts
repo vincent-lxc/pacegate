@@ -1,5 +1,5 @@
 import { useEffect, useSyncExternalStore } from "react";
-import type { FeatureEvalAssignment, FeatureEvalRegistration } from "../shared/contracts";
+import type { FeatureEvalAssignment, FeatureEvalRating, FeatureEvalRegistration } from "../shared/contracts";
 import { fetchFeatureEvalAssignments } from "./api";
 
 const registrations = new Map<string, FeatureEvalRegistration>();
@@ -27,6 +27,17 @@ export function registerFeatureEval(registration: FeatureEvalRegistration): void
 
 export function getFeatureEvalRegistration(featureKey: string): FeatureEvalRegistration | undefined {
   return registrations.get(featureKey);
+}
+
+/** Resolves quick tag keys for the active rating, falling back to flat `quickTags` for legacy registrations. */
+export function resolveFeatureEvalQuickTags(
+  registration: FeatureEvalRegistration | undefined,
+  rating: FeatureEvalRating,
+): readonly string[] {
+  if (!registration) return [];
+  const grouped = registration.quickTagsByRating?.[rating];
+  if (grouped !== undefined) return grouped;
+  return registration.quickTags;
 }
 
 export function setFeatureEvalAssignments(items: readonly FeatureEvalAssignment[]): void {
