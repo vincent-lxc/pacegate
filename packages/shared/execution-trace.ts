@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { redactSensitiveText } from "./contracts.ts";
 import { ROUTING_STRATEGIES, type RoutingStrategy } from "./policy-schema.ts";
-import { sanitizeChannelLabel } from "./route-scoring.ts";
+import { sanitizeChannelLabel, stripEmails } from "./route-scoring.ts";
 
 export const ROUTE_SELECTION_SOURCES = ["user", "harness", "failover"] as const;
 export type RouteSelectionSource = (typeof ROUTE_SELECTION_SOURCES)[number];
@@ -72,6 +72,69 @@ export interface BuildExecutionTraceSummaryInput {
   reason?: string;
   readOnlyRetryable?: boolean;
   retryCheck?: ReadOnlyRetryCheckInput;
+  forbiddenIdPrefixes?: readonly string[];
+}
+
+export const DEFAULT_FORBIDDEN_TRACE_ID_PREFIXES = [
+  "sk-",
+  "rk_",
+  "pg_",
+  "tok_",
+  "key_",
+  "ghp_",
+  "gho_",
+  "ghu_",
+  "ghs_",
+  "ghr_",
+  "xoxb-",
+  "xoxa-",
+  "xoxp-",
+  "xoxr-",
+  "xoxs-",
+  "bearer ",
+] as const;
+
+export interface SanitizeTraceIdOptions {
+  maxLength?: number;
+  forbiddenPrefixes?: readonly string[];
+}
+
+function hasControlCharsOrAt(text: string): boolean {
+  if (text.includes("@")) return true;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0) ?? 0;
+    if (cp === 0 || cp === 10 || cp === 13) return true;
+  }
+  return false;
+}
+
+function matchesForbiddenPrefix(lowerValue: string, prefixes?: readonly string[]): boolean {
+  for (const prefix of DEFAULT_FORBIDDEN_TRACE_ID_PREFIXES) {
+    if (lowerValue.startsWith(prefix)) return true;
+  }
+  if (!prefixes) return false;
+  for (const prefix of prefixes) {
+    const normalized = prefix.trim().toLowerCase();
+    if (normalized && lowerValue.startsWith(normalized)) return true;
+  }
+  return false;
+}
+
+/** Rejects emails, control characters, redaction markers, and secret-like prefixes from trace identifiers. */
+export function sanitizeTraceId(raw: string | undefined, options?: SanitizeTraceIdOptions): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || hasControlCharsOrAt(trimmed)) return undefined;
+  const lower = trimmed.toLowerCase();
+  if (lower.includes("[redacted") || matchesForbiddenPrefix(lower, options?.forbiddenPrefixes)) {
+    return undefined;
+  }
+  if (redactSensitiveText(trimmed) !== trimmed) {
+    return undefined;
+  }
+  const rawMax = options?.maxLength;
+  const maxLen = typeof rawMax === "number" && Number.isFinite(rawMax) && rawMax > 0 ? Math.floor(rawMax) : 128;
+  return trimmed.slice(0, maxLen);
 }
 
 function normalizeNonNegNumber(value: number | undefined): number | undefined {
@@ -82,11 +145,6 @@ function normalizeNonNegNumber(value: number | undefined): number | undefined {
 function normalizeNonNegInt(value: number | undefined): number | undefined {
   if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return undefined;
   return Math.round(value);
-}
-
-function normalizeOptionalId(value: string | undefined, maxLength: number): string | undefined {
-  const trimmed = value?.trim();
-  return trimmed ? trimmed.slice(0, maxLength) : undefined;
 }
 
 function classifyBlockingToolReason(
@@ -186,10 +244,10 @@ function resolveReadOnlyRetryable(input: BuildExecutionTraceSummaryInput): boole
 
 /** Builds a redacted, schema-compliant ExecutionTraceSummary for message attachment and feedback. */
 export function buildExecutionTraceSummary(input: BuildExecutionTraceSummaryInput): ExecutionTraceSummary {
-  const model = redactSensitiveText(input.model).trim().slice(0, 160) || "unknown";
+  const model = redactSensitiveText(stripEmails(input.model)).trim().slice(0, 160) || "unknown";
   const channelLabel = sanitizeChannelLabel(input.channelLabel, 64);
-  const routeKey = normalizeOptionalId(input.routeKey, 256);
-  const decisionId = normalizeOptionalId(input.decisionId, 128);
+  const routeKey = sanitizeTraceId(input.routeKey, { maxLength: 256, forbiddenPrefixes: input.forbiddenIdPrefixes });
+  const decisionId = sanitizeTraceId(input.decisionId, { maxLength: 128, forbiddenPrefixes: input.forbiddenIdPrefixes });
   const ttftMs = normalizeNonNegNumber(input.ttftMs);
   const durationMs = normalizeNonNegNumber(input.durationMs);
   const inputTokens = normalizeNonNegInt(input.inputTokens);

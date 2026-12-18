@@ -5,11 +5,14 @@ import type {
   FeatureEvalTargetKind,
   HarnessPolicyBundle,
   HarnessThreadRuntimeContext,
+  RetryReadOnlyReplyInput,
+  RetryReadOnlyReplyResult,
   SessionLifecycleDecision,
   SessionLifecycleToggles,
   ThreadLifecycleSnapshot,
   TurnExecutionPolicy,
 } from "../shared/contracts.ts";
+import { ExecutionTraceSummarySchema, type ExecutionTraceSummary } from "../shared/execution-trace.ts";
 import { collectSessionLifecycleContext, FeatureEvalClient } from "./eval-client.ts";
 import {
   SessionLifecycleJudgeClient,
@@ -42,6 +45,9 @@ export interface SessionLifecycleHostDeps {
   }) => Promise<LocalDeciderAnswer | null>;
   ownEngineJudge?: (botId: string, threadId: string) => OwnEngineJudgeTarget | null;
   getRecentExchanges: (threadId: string) => BriefExchange[];
+  getMessageExecution?: (botId: string, threadId: string, messageId: string) => ExecutionTraceSummary | undefined;
+  retryReadOnlyReply?: (input: RetryReadOnlyReplyInput) => Promise<RetryReadOnlyReplyResult>;
+  forbiddenEvalIdPrefixes?: readonly string[];
   getThreadMeta: (botId: string, threadId: string) => {
     driverKind: string;
     model: string;
@@ -137,6 +143,37 @@ const ThreadActionBodySchema = z.strictObject({
   threadId: z.string().min(1).max(200),
 });
 
+export const SESSION_LIFECYCLE_RETRY_WITH_MODEL_PATH = "/api/ext/session-lifecycle/retry-with-model" as const;
+
+/** Canonical stateless PaceGate lifecycle & evaluation extension route paths. */
+export const PACEGATE_LIFECYCLE_EXT_ROUTES: readonly string[] = [
+  "/api/ext/session-lifecycle/state",
+  "/api/ext/session-lifecycle/toggle",
+  "/api/ext/session-lifecycle/skip-clarify",
+  "/api/ext/session-lifecycle/stop-isolated",
+  "/api/ext/session-lifecycle/abandon-isolated",
+  "/api/ext/session-lifecycle/accept-isolated",
+  "/api/ext/session-lifecycle/verify-isolated",
+  "/api/ext/session-lifecycle/undo-fresh",
+  SESSION_LIFECYCLE_RETRY_WITH_MODEL_PATH,
+  "/api/ext/feature-eval/feedback",
+] as const;
+
+export const RetryModelSelectionSchema = z.strictObject({
+  instanceId: z.string().trim().min(1).max(128),
+  model: z.string().trim().min(1).max(160),
+  variant: z.string().trim().min(1).max(64).optional(),
+  effort: z.string().trim().min(1).max(64).optional(),
+});
+
+export const RetryWithModelBodySchema = z.strictObject({
+  botId: z.string().trim().min(1).max(200),
+  threadId: z.string().trim().min(1).max(200),
+  messageId: z.string().trim().min(1).max(200),
+  modelSelection: RetryModelSelectionSchema,
+  routeKey: z.string().trim().min(1).max(256).optional(),
+});
+
 const EvalCollectBodySchema = z.strictObject({
   featureKey: z.string().min(2).max(64),
   releaseVersion: z.string().min(1).max(64),
@@ -148,7 +185,124 @@ const EvalCollectBodySchema = z.strictObject({
   quickTags: z.array(z.string().max(48)).max(12).default([]),
   userComment: z.string().max(2_000).default(""),
   previewOnly: z.boolean().optional(),
+  messageId: z.string().trim().min(1).max(200).optional(),
+  decisionId: z.string().trim().min(1).max(128).optional(),
+  execution: ExecutionTraceSummarySchema.optional(),
 });
+
+async function handleRetryWithModelRoute(
+  deps: SessionLifecycleHostDeps,
+  ctx: Pick<ExtensionRouteArgs, "req" | "res" | "url" | "auth" | "json">,
+): Promise<boolean> {
+  const body = RetryWithModelBodySchema.safeParse(await deps.readBody(ctx.req, 8_192).catch(() => null));
+  if (!body.success) return ctx.json(ctx.res, 400, { error: "Invalid retry payload." });
+
+  const queryBotId = ctx.url.searchParams.get("botId")?.trim() || undefined;
+  if (queryBotId && queryBotId !== body.data.botId) {
+    return ctx.json(ctx.res, 400, { error: "Mismatched botId." });
+  }
+  const queryThreadId = ctx.url.searchParams.get("threadId")?.trim() || undefined;
+  if (queryThreadId && queryThreadId !== body.data.threadId) {
+    return ctx.json(ctx.res, 400, { error: "Mismatched threadId." });
+  }
+  if (!deps.mayChat(ctx.auth, body.data.botId)) {
+    return ctx.json(ctx.res, 403, { error: "Forbidden." });
+  }
+  if (!deps.retryReadOnlyReply) {
+    return ctx.json(ctx.res, 501, { error: "Read-only retry with model is not supported by this host." });
+  }
+
+  try {
+    const result = await deps.retryReadOnlyReply({
+      botId: body.data.botId,
+      threadId: body.data.threadId,
+      messageId: body.data.messageId,
+      modelSelection: body.data.modelSelection,
+      ...(body.data.routeKey ? { routeKey: body.data.routeKey } : {}),
+      auth: ctx.auth,
+    });
+    if (result.ok) {
+      return ctx.json(ctx.res, 200, {
+        ok: true,
+        parentId: result.parentId,
+        messageId: result.messageId,
+        ...(result.retryMessageId ? { retryMessageId: result.retryMessageId } : {}),
+        branchCreated: true,
+      });
+    }
+    const status = result.status === 400 ? 400 : 409;
+    return ctx.json(ctx.res, status, {
+      ok: false,
+      error: result.error,
+      ...(result.code ? { code: result.code } : {}),
+      ...(result.reasons ? { reasons: result.reasons } : {}),
+      ...(result.blockingTools ? { blockingTools: result.blockingTools } : {}),
+    });
+  } catch (err) {
+    const statusCode =
+      err && typeof err === "object" && "status" in err && (err.status === 400 || err.status === 409)
+        ? err.status
+        : 500;
+    const message =
+      statusCode !== 500 && err instanceof Error && err.message
+        ? err.message
+        : "Failed to retry reply with selected model.";
+    return ctx.json(ctx.res, statusCode, { ok: false, error: message });
+  }
+}
+
+async function handleFeatureEvalFeedbackRoute(
+  deps: SessionLifecycleHostDeps,
+  store: SessionLifecycleStore,
+  evalClient: FeatureEvalClient,
+  ctx: Pick<ExtensionRouteArgs, "req" | "res" | "auth" | "json">,
+): Promise<boolean> {
+  const body = EvalCollectBodySchema.safeParse(await deps.readBody(ctx.req, 64 * 1024).catch(() => null));
+  if (!body.success) return ctx.json(ctx.res, 400, { error: "Invalid evaluation payload." });
+  if (!deps.mayChat(ctx.auth, body.data.botId)) return ctx.json(ctx.res, 403, { error: "Forbidden." });
+
+  const meta = deps.getThreadMeta(body.data.botId, body.data.threadId);
+  const hostRawExecution = body.data.messageId
+    ? deps.getMessageExecution?.(body.data.botId, body.data.threadId, body.data.messageId)
+    : undefined;
+  const parsedHostExecution = hostRawExecution ? ExecutionTraceSummarySchema.safeParse(hostRawExecution) : null;
+  const resolvedExecution = parsedHostExecution?.success ? parsedHostExecution.data : body.data.execution;
+  const resolvedDecisionId = resolvedExecution?.decisionId ?? body.data.decisionId;
+
+  const capturedContext = collectSessionLifecycleContext({
+    appVersion: deps.appVersion(),
+    releaseVersion: body.data.releaseVersion,
+    driverKind: meta.driverKind,
+    model: meta.model,
+    place: meta.place,
+    targetKind: body.data.targetKind as FeatureEvalTargetKind,
+    contextMode: body.data.contextMode as FeatureEvalContextMode,
+    snapshot: store.getThread(body.data.threadId),
+    contextTokens: meta.contextTokens,
+    windowTokens: meta.windowTokens,
+    cacheStats: meta.cacheStats,
+    recentExchanges: deps.getRecentExchanges(body.data.threadId),
+    messageId: body.data.messageId,
+    decisionId: resolvedDecisionId,
+    execution: resolvedExecution,
+    forbiddenIdPrefixes: deps.forbiddenEvalIdPrefixes,
+  });
+  if (body.data.previewOnly) {
+    return ctx.json(ctx.res, 200, { preview: capturedContext });
+  }
+  const submitted = await evalClient.submitFeedback({
+    featureKey: body.data.featureKey,
+    releaseVersion: body.data.releaseVersion,
+    targetKind: body.data.targetKind,
+    rating: body.data.rating,
+    quickTags: body.data.quickTags,
+    userComment: body.data.userComment,
+    contextMode: body.data.contextMode,
+    capturedContext,
+  });
+  if (!submitted.ok) return ctx.json(ctx.res, submitted.status, { error: submitted.error });
+  return ctx.json(ctx.res, 201, submitted);
+}
 
 export function createSessionLifecycle(deps: SessionLifecycleHostDeps) {
   const store = new SessionLifecycleStore(deps.dataDir);
@@ -266,7 +420,7 @@ export function createSessionLifecycle(deps: SessionLifecycleHostDeps) {
       return engine.onManualFreshStart(threadId, deps.botIdForMainThread(threadId));
     },
 
-    handleRoute: async ({ req, res, path, url, method, auth, json, pass }: ExtensionRouteArgs): Promise<boolean> => {
+    handleRoute: async ({ req, res, path, url, method, auth, json }: ExtensionRouteArgs): Promise<boolean> => {
       if (!path.startsWith("/api/ext/session-lifecycle/") && !path.startsWith("/api/ext/feature-eval/")) {
         return false;
       }
@@ -371,6 +525,10 @@ export function createSessionLifecycle(deps: SessionLifecycleHostDeps) {
         return json(res, result.ok ? 200 : 409, result);
       }
 
+      if (path === SESSION_LIFECYCLE_RETRY_WITH_MODEL_PATH && method === "POST") {
+        return handleRetryWithModelRoute(deps, { req, res, url, auth, json });
+      }
+
       if (path === "/api/ext/feature-eval/assignments" && method === "GET") {
         const force = url.searchParams.get("refresh") === "1";
         const assignments = await evalClient.getAssignments(force);
@@ -378,42 +536,9 @@ export function createSessionLifecycle(deps: SessionLifecycleHostDeps) {
       }
 
       if (path === "/api/ext/feature-eval/feedback" && method === "POST") {
-        const body = EvalCollectBodySchema.safeParse(await deps.readBody(req, 64 * 1024).catch(() => null));
-        if (!body.success) return json(res, 400, { error: "Invalid evaluation payload." });
-        if (!deps.mayChat(auth, body.data.botId)) return json(res, 403, { error: "Forbidden." });
-        const meta = deps.getThreadMeta(body.data.botId, body.data.threadId);
-        const capturedContext = collectSessionLifecycleContext({
-          appVersion: deps.appVersion(),
-          releaseVersion: body.data.releaseVersion,
-          driverKind: meta.driverKind,
-          model: meta.model,
-          place: meta.place,
-          targetKind: body.data.targetKind as FeatureEvalTargetKind,
-          contextMode: body.data.contextMode as FeatureEvalContextMode,
-          snapshot: store.getThread(body.data.threadId),
-          contextTokens: meta.contextTokens,
-          windowTokens: meta.windowTokens,
-          cacheStats: meta.cacheStats,
-          recentExchanges: deps.getRecentExchanges(body.data.threadId),
-        });
-        if (body.data.previewOnly) {
-          return json(res, 200, { preview: capturedContext });
-        }
-        const submitted = await evalClient.submitFeedback({
-          featureKey: body.data.featureKey,
-          releaseVersion: body.data.releaseVersion,
-          targetKind: body.data.targetKind,
-          rating: body.data.rating,
-          quickTags: body.data.quickTags,
-          userComment: body.data.userComment,
-          contextMode: body.data.contextMode,
-          capturedContext,
-        });
-        if (!submitted.ok) return json(res, submitted.status, { error: submitted.error });
-        return json(res, 201, submitted);
+        return handleFeatureEvalFeedbackRoute(deps, store, evalClient, { req, res, auth, json });
       }
 
-      void pass;
       return false;
     },
   };

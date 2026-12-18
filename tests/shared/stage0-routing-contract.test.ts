@@ -10,8 +10,10 @@ import {
   formatExecutionTraceLabel,
   fuseRouteStats,
   sanitizeChannelLabel,
+  sanitizeTraceId,
   scoreRouteCandidates,
   shouldShowExecutionTraceTag,
+  stripEmails,
   type RouteCandidate,
 } from "../../packages/shared/index.ts";
 
@@ -791,5 +793,24 @@ describe("execution trace sanitization and read-only retry eligibility", () => {
         retryCheck: { turnCompleted: true, toolCalls: [] },
       }).readOnlyRetryable,
     ).toBe(false);
+
+    // Stage 1: sanitizeTraceId & stripEmails guard trace metadata against emails and secret prefixes
+    expect(stripEmails("pool via alice@example.com / ok")).toBe("pool via  / ok");
+    expect(sanitizeTraceId("dec_stage1_01")).toBe("dec_stage1_01");
+    expect(sanitizeTraceId("sk-secret123")).toBeUndefined();
+    expect(sanitizeTraceId("ghp_1234567890abcdef1234")).toBeUndefined();
+    expect(sanitizeTraceId("alice@example.com")).toBeUndefined();
+    expect(sanitizeTraceId("cust_secret_01", { forbiddenPrefixes: ["cust_"] })).toBeUndefined();
+    expect(sanitizeTraceId("dec_[REDACTED]_1")).toBeUndefined();
+
+    const idSafeSummary = buildExecutionTraceSummary({
+      model: "model-a (alice@example.com)",
+      routeKey: "cust_route_1",
+      decisionId: "sk-1234567890abcdef1234",
+      forbiddenIdPrefixes: ["cust_"],
+    });
+    expect(idSafeSummary.model).toBe("model-a ()");
+    expect(idSafeSummary.routeKey).toBeUndefined();
+    expect(idSafeSummary.decisionId).toBeUndefined();
   });
 });

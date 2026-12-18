@@ -242,12 +242,12 @@ function sanitizeNonNeg(value: number | undefined, fallback: number): number {
 }
 
 function isAsciiLetter(ch: string): boolean {
-  const code = ch.charCodeAt(0);
+  const code = ch.codePointAt(0) ?? -1;
   return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
 }
 
 function isAsciiAlnum(ch: string): boolean {
-  const code = ch.charCodeAt(0);
+  const code = ch.codePointAt(0) ?? -1;
   return isAsciiLetter(ch) || (code >= 48 && code <= 57);
 }
 
@@ -266,10 +266,10 @@ function isValidEmailDomain(domain: string): boolean {
   for (const label of labels) {
     if (!label || label.startsWith("-") || label.endsWith("-")) return false;
   }
-  const tld = labels[labels.length - 1]!;
+  const tld = labels.at(-1)!;
   if (tld.length < 2) return false;
-  for (let i = 0; i < tld.length; i += 1) {
-    if (!isAsciiLetter(tld[i]!)) return false;
+  for (const ch of tld) {
+    if (!isAsciiLetter(ch)) return false;
   }
   return true;
 }
@@ -301,7 +301,8 @@ function findEmailRangeAt(text: string, atIndex: number): readonly [number, numb
   return [start, end];
 }
 
-function stripEmailsLinear(text: string): string {
+/** Linear-time email address stripper safe against ReDoS and partial `@` patterns. */
+export function stripEmails(text: string): string {
   if (!text.includes("@")) return text;
   const chunks: string[] = [];
   let cursor = 0;
@@ -328,8 +329,8 @@ function stripEmailsLinear(text: string): string {
 }
 
 function isSeparatorOnly(segment: string): boolean {
-  for (let i = 0; i < segment.length; i += 1) {
-    if (!SEPARATOR_CHARS.has(segment[i]!)) return false;
+  for (const ch of segment) {
+    if (!SEPARATOR_CHARS.has(ch)) return false;
   }
   return true;
 }
@@ -381,7 +382,7 @@ function trimEdgeSeparators(text: string): string {
  */
 export function sanitizeChannelLabel(raw: string | undefined, maxLength = 40): string | undefined {
   if (!raw) return undefined;
-  const withoutEmails = stripEmailsLinear(raw);
+  const withoutEmails = stripEmails(raw);
   const redacted = redactSensitiveText(stripEmptyDelimiters(withoutEmails));
   let collapsed = redacted.replace(/\s+/g, " ").trim();
   while (collapsed.includes("· ·")) {

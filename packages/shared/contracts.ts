@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { ExecutionTraceSummary } from "./execution-trace.ts";
 import type {
   AutoRouteDecision,
   ExecutionKind,
@@ -301,6 +302,33 @@ export interface HarnessThreadRuntimeContext {
 
 export type PaceGateThreadRuntimeContext = HarnessThreadRuntimeContext;
 
+export interface RetryModelSelection {
+  instanceId: string;
+  model: string;
+  variant?: string;
+  effort?: string;
+}
+
+export interface RetryReadOnlyReplyInput {
+  botId: string;
+  threadId: string;
+  messageId: string;
+  modelSelection: RetryModelSelection;
+  routeKey?: string;
+  auth: unknown;
+}
+
+export type RetryReadOnlyReplyResult =
+  | { ok: true; parentId: string | null; messageId: string; retryMessageId?: string; branchCreated: true }
+  | {
+      ok: false;
+      status: 400 | 409;
+      error: string;
+      code?: string;
+      reasons?: readonly string[];
+      blockingTools?: readonly string[];
+    };
+
 /**
  * Clean, minimal boundary contract every host runtime (desktop, server, CLI, or mobile)
  * implements once so PaceGate stays decoupled and independently upgradeable.
@@ -314,6 +342,9 @@ export interface HarnessHostAdapter {
   };
   getThreadContext(botId: string, threadId: string): HarnessThreadRuntimeContext;
   getRecentExchanges(threadId: string): Array<{ role: "user" | "assistant"; text: string }>;
+  getMessageExecution?(botId: string, threadId: string, messageId: string): ExecutionTraceSummary | undefined;
+  retryReadOnlyReply?(input: RetryReadOnlyReplyInput): Promise<RetryReadOnlyReplyResult>;
+  forbiddenEvalIdPrefixes?: readonly string[];
   hasWorkspaceDiff(botId: string, threadId: string): boolean;
   getWorkspaceDir?(botId: string, threadId: string): string | undefined;
   isWorkerAlive?(botId: string, workerThreadId: string): boolean;
