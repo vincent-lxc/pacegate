@@ -324,7 +324,9 @@ function resolveReadOnlyRetryable(input: BuildExecutionTraceSummaryInput): boole
 
 /** Builds a redacted, schema-compliant ExecutionTraceSummary for message attachment and feedback. */
 export function buildExecutionTraceSummary(input: BuildExecutionTraceSummaryInput): ExecutionTraceSummary {
-  const model = redactSensitiveText(input.model).trim().slice(0, 160) || "unknown";
+  const model =
+    redactSensitiveText(stripForbiddenPrefixTokens(input.model, input.forbiddenIdPrefixes)).trim().slice(0, 160) ||
+    "unknown";
   const channelLabel = sanitizeChannelLabel(stripForbiddenPrefixTokens(input.channelLabel ?? "", input.forbiddenIdPrefixes), 64);
   const routeKey = sanitizeTraceId(input.routeKey, { maxLength: 256, forbiddenPrefixes: input.forbiddenIdPrefixes });
   const decisionId = sanitizeTraceId(input.decisionId, { maxLength: 128, forbiddenPrefixes: input.forbiddenIdPrefixes });

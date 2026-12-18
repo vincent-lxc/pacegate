@@ -96,7 +96,7 @@ export class SessionLifecycleStore {
 
   isBotEnabled(botId?: string): boolean {
     if (!this.data.toggles.enabled) return false;
-    if (botId && typeof this.data.botEnabled[botId] === "boolean") {
+    if (botId && Object.hasOwn(this.data.botEnabled, botId) && typeof this.data.botEnabled[botId] === "boolean") {
       return this.data.botEnabled[botId];
     }
     return true;
@@ -109,7 +109,7 @@ export class SessionLifecycleStore {
   }
 
   getBotOverride(botId?: string): boolean | undefined {
-    if (!botId) return undefined;
+    if (!botId || !Object.hasOwn(this.data.botEnabled, botId)) return undefined;
     const val = this.data.botEnabled[botId];
     return typeof val === "boolean" ? val : undefined;
   }

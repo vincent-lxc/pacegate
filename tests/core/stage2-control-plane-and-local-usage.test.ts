@@ -8,7 +8,13 @@ import {
   SESSION_LIFECYCLE_LOCAL_USAGE_PATH,
 } from "../../packages/core/index.ts";
 import { SessionLifecycleStore } from "../../packages/core/state-store.ts";
-import type { HarnessHostAdapter, InstanceLocalUsageSnapshot, ManagedRoutingStateView } from "../../packages/shared/index.ts";
+import {
+  buildManagedRoutingStateView,
+  resolveManagedRoutingPolicy,
+  type HarnessHostAdapter,
+  type InstanceLocalUsageSnapshot,
+  type ManagedRoutingStateView,
+} from "../../packages/shared/index.ts";
 import {
   createBaseLifecycleDeps,
   createTempDirTracker,
@@ -50,6 +56,10 @@ describe("Stage 2 control plane: bot overrides, clearOverride, local-usage & eva
     expect(store.clearBotOverride("bot-1")).toBe(true);
     expect(store.getBotOverride("bot-1")).toBeUndefined();
     expect(store.getBotOverrides()).toEqual({});
+    expect(store.getBotOverride("toString")).toBeUndefined();
+    expect(store.getBotOverride("constructor")).toBeUndefined();
+    expect(store.isBotEnabled("toString")).toBe(true);
+    expect(store.isBotEnabled("constructor")).toBe(true);
 
     let nextBody: unknown = null;
     let groupManaged = true;
@@ -174,9 +184,103 @@ describe("Stage 2 control plane: bot overrides, clearOverride, local-usage & eva
       managedRouting: { managed: false, source: "off", overridden: false },
     });
 
-    // 5. clearOverride without botId/threadId is rejected with 400
+    // 5. clearOverride without botId/threadId and whitespace-only IDs are rejected with 400
     nextBody = { clearOverride: true };
     expect((await invokeLifecycleRoute(lcRef, "POST", "/api/ext/session-lifecycle/toggle")).status).toBe(400);
+    nextBody = { botId: "   ", enabled: true };
+    expect((await invokeLifecycleRoute(lcRef, "POST", "/api/ext/session-lifecycle/toggle")).status).toBe(400);
+    nextBody = { threadId: "   ", enabled: true };
+    expect((await invokeLifecycleRoute(lcRef, "POST", "/api/ext/session-lifecycle/toggle")).status).toBe(400);
+  });
+
+  it("enforces managed-routing and global toggle gating inside SessionLifecycleEngine turns", async () => {
+    let groupManaged: boolean | undefined = false;
+    let toggleBody: unknown = null;
+    let judgeCalls = 0;
+
+    const lc = createSessionLifecycle(
+      createBaseLifecycleDeps(tempDirs.makeTempDir(), {
+        getManagedRoutingConfig: (botId) => {
+          const toggles = lc.store.getToggles();
+          const groupConfig = groupManaged === undefined ? undefined : { managed: groupManaged, strategy: "quality" as const };
+          const resolution = resolveManagedRoutingPolicy({
+            globalEnabled: toggles.enabled && toggles.autoRoute,
+            groupConfig,
+            botOverride: lc.store.getBotOverride(botId),
+          });
+          return buildManagedRoutingStateView(resolution, { groupConfig, groupSourceLabel: "department" });
+        },
+        localDecide: async () => {
+          judgeCalls += 1;
+          return {
+            ok: true,
+            provider: "local",
+            model: "fast-decider",
+            answers: { intentClarity: { choice: "ambiguous_needs_plan", pTop: 0.9 } },
+          };
+        },
+        readBody: async () => toggleBody,
+      }),
+    );
+
+    const prompt = "Build a multi-stage onboarding workflow";
+
+    // (a) Dept OFF + bot inherit skips judge, stays direct, and skips turn counter
+    expect(await lc.beforeUserTurn({ botId: "bot-dept", threadId: "t-inh-off", text: prompt })).toEqual({
+      kind: "proceed",
+      planReadOnly: false,
+    });
+    expect(judgeCalls).toBe(0);
+    expect(lc.store.getThread("t-inh-off").phase).toBe("direct");
+    await lc.afterTurn({ botId: "bot-dept", threadId: "t-inh-off", ok: true, stopped: false, replyText: "ok" });
+    expect(lc.store.getThread("t-inh-off").turnsSinceFreshOrCompact).toBe(0);
+
+    // (b) Dept OFF + explicit bot ON override runs lifecycle and increments turn count
+    lc.store.setBotEnabled("bot-dept", true);
+    const overOn = await lc.beforeUserTurn({ botId: "bot-dept", threadId: "t-ov-on", text: prompt });
+    expect(judgeCalls).toBe(1);
+    expect(overOn.planReadOnly).toBe(true);
+    expect(lc.store.getThread("t-ov-on").phase).toBe("clarifying");
+    await lc.afterTurn({ botId: "bot-dept", threadId: "t-ov-on", ok: true, stopped: false, replyText: "clarify" });
+    expect(lc.store.getThread("t-ov-on").turnsSinceFreshOrCompact).toBe(1);
+
+    // (c) toggles.enabled=true, toggles.autoRoute=false obeys dept ON and skips dept OFF
+    lc.store.clearBotOverride("bot-dept");
+    lc.store.updateToggles({ enabled: true, autoRoute: false });
+    groupManaged = true;
+    const arOffOn = await lc.beforeUserTurn({ botId: "bot-dept", threadId: "t-ar-on", text: prompt });
+    expect(judgeCalls).toBe(2);
+    expect(arOffOn.planReadOnly).toBe(true);
+    await lc.afterTurn({ botId: "bot-dept", threadId: "t-ar-on", ok: true, stopped: false, replyText: "clarify" });
+    expect(lc.store.getThread("t-ar-on").turnsSinceFreshOrCompact).toBe(1);
+
+    groupManaged = false;
+    expect(await lc.beforeUserTurn({ botId: "bot-dept", threadId: "t-ar-off", text: prompt })).toEqual({
+      kind: "proceed",
+      planReadOnly: false,
+    });
+    expect(judgeCalls).toBe(2);
+    await lc.afterTurn({ botId: "bot-dept", threadId: "t-ar-off", ok: true, stopped: false, replyText: "ok" });
+    expect(lc.store.getThread("t-ar-off").turnsSinceFreshOrCompact).toBe(0);
+
+    // (d) Global toggles.enabled=false forces OFF across engine and /state / /toggle even when bot & dept ON
+    groupManaged = true;
+    lc.store.updateToggles({ enabled: false, autoRoute: true });
+    toggleBody = { botId: "bot-dept", threadId: "t-glob-off", enabled: true };
+    const tRes = await invokeLifecycleRoute(lc, "POST", "/api/ext/session-lifecycle/toggle");
+    expect(tRes.status).toBe(200);
+    expect(tRes.body).toMatchObject({ botId: "bot-dept", botEnabled: false, managedRouting: { managed: false, source: "off" } });
+    const sRes = await invokeLifecycleRoute(lc, "GET", "/api/ext/session-lifecycle/state?botId=bot-dept&threadId=t-glob-off");
+    expect(sRes.status).toBe(200);
+    expect(sRes.body).toMatchObject({ botId: "bot-dept", botEnabled: false, managedRouting: { managed: false, source: "off" } });
+    expect(await lc.beforeUserTurn({ botId: "bot-dept", threadId: "t-glob-off", text: prompt })).toEqual({
+      kind: "proceed",
+      planReadOnly: false,
+    });
+    expect(judgeCalls).toBe(2);
+    await lc.afterTurn({ botId: "bot-dept", threadId: "t-glob-off", ok: true, stopped: false, replyText: "ok" });
+    expect(lc.store.getThread("t-glob-off").turnsSinceFreshOrCompact).toBe(0);
+    lc.close();
   });
 
   it("exposes local-usage read route, validates auth & instanceId hygiene, and ignores extra query params", async () => {
@@ -318,7 +422,7 @@ describe("Stage 2 control plane: bot overrides, clearOverride, local-usage & eva
       messageId: "msg-client-only",
       decisionId: "cust_top_secret",
       execution: {
-        model: "model-balanced",
+        model: "model-balanced (cust_model_secret)",
         channelLabel: "PoolA (cust_12345 · tok_short)",
         routeKey: "inst-a::cust_nested_secret",
         decisionId: "cust_exec_secret",
@@ -331,6 +435,7 @@ describe("Stage 2 control plane: bot overrides, clearOverride, local-usage & eva
       meta: {
         decisionId?: string;
         execution?: {
+          model?: string;
           channelLabel?: string;
           routeKey?: string;
           decisionId?: string;
@@ -339,6 +444,7 @@ describe("Stage 2 control plane: bot overrides, clearOverride, local-usage & eva
       };
     };
     expect(preview.meta.decisionId).toBeUndefined();
+    expect(preview.meta.execution?.model).toBe("model-balanced ()");
     expect(preview.meta.execution?.routeKey).toBeUndefined();
     expect(preview.meta.execution?.decisionId).toBeUndefined();
     expect(preview.meta.execution?.channelLabel).toBe("PoolA");

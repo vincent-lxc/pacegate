@@ -12,8 +12,11 @@ import {
   FeatureEvalTrigger,
   formatCooldownDuration,
   formatIsolatedStep,
+  getBotManagedRouting,
   GroupManagedRoutingControl,
   HarnessModelMenuRow,
+  hydrateBotLifecycleEnabled,
+  hydrateThreadLifecycle,
   invalidateLifecycleBotCache,
   IsolatedTaskCard,
   LocalUsageSummaryRow,
@@ -28,6 +31,7 @@ import {
   setFeatureEvalAssignments,
   setHarnessLocale,
   setThreadLifecycleSnapshot,
+  toggleBotLifecycleEnabled,
   useMessageEvalAction,
   useReadOnlyRetryAction,
 } from "../../packages/react-ui";
@@ -1059,5 +1063,96 @@ describe("pacegate react-ui", () => {
     expect(container.querySelector('[data-testid="local-usage-summary-row"]')).toBeNull();
     expect(formatCooldownDuration(45_000)).toBe("45s");
     expect(formatCooldownDuration(4_500_000)).toBe("1h 15m");
+  });
+
+  it("isolates per-bot cache invalidation races, guards optimistic override, and hides expired cooldown badges", async () => {
+    setHarnessLocale("en");
+
+    // 1. Expired explicit retryAfterAt hides cooldown badge while unknown recovery still renders it
+    const expiredSnap = {
+      instanceId: "inst-cool",
+      collectedAt: 1_000,
+      windows: {
+        fiveHour: { turnCount: 1, inputTokens: 10, outputTokens: 5, cachedInputTokens: 0, rateLimitHits: 1, lastCallAt: 1_000 },
+        twentyFourHour: { turnCount: 1, inputTokens: 10, outputTokens: 5, cachedInputTokens: 0, rateLimitHits: 1, lastCallAt: 1_000 },
+      },
+      cooldown: {
+        active: true,
+        status: "cooling_down" as const,
+        limitedAt: 1_000,
+        retryAfterAt: 5_000,
+        remainingMs: 4_000,
+        confidence: "provider_header" as const,
+        consecutiveHits: 1,
+      },
+    };
+    await act(async () => {
+      root.render(createElement(LocalUsageSummaryRow, { snapshot: expiredSnap, now: 5_000 }));
+    });
+    expect(container.querySelector('[data-testid="local-usage-cooldown"]')).toBeNull();
+
+    await act(async () => {
+      root.render(
+        createElement(LocalUsageSummaryRow, {
+          snapshot: { ...expiredSnap, cooldown: { ...expiredSnap.cooldown, retryAfterAt: null, remainingMs: null, confidence: "unknown" } },
+          now: 5_000,
+        }),
+      );
+    });
+    expect(container.querySelector('[data-testid="local-usage-cooldown"]')).not.toBeNull();
+
+    // 2. Per-bot cache invalidation isolates unrelated in-flight hydrations and blocks stale thread hydration writes
+    const resolvers = new Map<string, (val: unknown) => void>();
+    configureHarnessUi({
+      api: vi.fn((path: string) => new Promise((resolve) => resolvers.set(path, resolve))) as never,
+    });
+    const pBotA = hydrateBotLifecycleEnabled("bot-a", undefined, true);
+    const pBotB = hydrateBotLifecycleEnabled("bot-b", undefined, true);
+    const pThread = hydrateThreadLifecycle("th-race", true);
+    invalidateLifecycleBotCache("bot-a");
+
+    resolvers.get("/api/ext/session-lifecycle/state?botId=bot-a")?.({
+      toggles: { enabled: true },
+      botId: "bot-a",
+      botEnabled: false,
+      managedRouting: { managed: false, strategy: "balanced", source: "off", overridden: false },
+    });
+    resolvers.get("/api/ext/session-lifecycle/state?botId=bot-b")?.({
+      toggles: { enabled: true },
+      botId: "bot-b",
+      botEnabled: true,
+      managedRouting: { managed: true, strategy: "speed", source: "department", overridden: false, groupManaged: true, groupStrategy: "speed" },
+    });
+    resolvers.get("/api/ext/session-lifecycle/state?threadId=th-race")?.({
+      toggles: { enabled: true },
+      botId: "bot-a",
+      botEnabled: false,
+      managedRouting: { managed: false, strategy: "balanced", source: "off", overridden: false },
+    });
+    await act(async () => {
+      await Promise.all([pBotA, pBotB, pThread]);
+    });
+    expect(getBotManagedRouting("bot-a")).toBeNull();
+    expect(getBotManagedRouting("bot-b")?.strategy).toBe("speed");
+
+    // 3. Optimistic toggle with unconfigured group (groupManaged === undefined) keeps overridden=false on disable
+    const pUnconf = hydrateBotLifecycleEnabled("bot-unconf", undefined, true);
+    resolvers.get("/api/ext/session-lifecycle/state?botId=bot-unconf")?.({
+      toggles: { enabled: true },
+      botId: "bot-unconf",
+      botEnabled: true,
+      botOverride: null,
+      managedRouting: { managed: true, strategy: "balanced", source: "bot", overridden: false },
+    });
+    await pUnconf;
+    const togglePromise = toggleBotLifecycleEnabled("bot-unconf", false);
+    expect(getBotManagedRouting("bot-unconf")?.overridden).toBe(false);
+    resolvers.get("/api/ext/session-lifecycle/toggle?botId=bot-unconf")?.({
+      toggles: { enabled: true },
+      botId: "bot-unconf",
+      botEnabled: false,
+      botOverride: false,
+    });
+    await togglePromise;
   });
 });

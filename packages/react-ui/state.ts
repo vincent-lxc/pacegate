@@ -13,7 +13,14 @@ const botHydrateAttempt = new Map<string, number>();
 const botInFlight = new Map<string, Promise<void>>();
 const botSavingSet = new Set<string>();
 const listeners = new Set<() => void>();
-let botCacheEpoch = 0;
+let nextBotCacheEpoch = 0;
+let globalBotCacheEpoch = 0;
+const botCacheEpochMap = new Map<string, number>();
+
+function getBotCacheEpoch(botId?: string): number {
+  if (!botId) return globalBotCacheEpoch;
+  return Math.max(globalBotCacheEpoch, botCacheEpochMap.get(botId) ?? 0);
+}
 
 const HYDRATE_TTL_MS = 30_000;
 
@@ -181,20 +188,23 @@ export function setBotLifecycleEnabledLocal(botId: string, enabled: boolean): vo
  * subscribers so mounted menus re-hydrate immediately (e.g. after department policy updates).
  */
 export function invalidateLifecycleBotCache(botId?: string): void {
+  nextBotCacheEpoch += 1;
   if (botId) {
     botHydrateAttempt.delete(botId);
     botInFlight.delete(botId);
     botOverrideMap.delete(botId);
     botManagedRoutingMap.delete(botId);
     botEnabledMap.delete(botId);
+    botCacheEpochMap.set(botId, nextBotCacheEpoch);
   } else {
     botHydrateAttempt.clear();
     botInFlight.clear();
     botOverrideMap.clear();
     botManagedRoutingMap.clear();
     botEnabledMap.clear();
+    globalBotCacheEpoch = nextBotCacheEpoch;
+    botCacheEpochMap.clear();
   }
-  botCacheEpoch += 1;
   notify();
 }
 
@@ -211,11 +221,11 @@ export async function hydrateBotLifecycleEnabled(
   const existing = botInFlight.get(botId);
   if (existing) return existing;
 
-  const hydrateEpoch = botCacheEpoch;
+  const hydrateEpoch = getBotCacheEpoch(botId);
   botHydrateAttempt.set(botId, now);
   const task = fetchLifecycleState(threadId, { background: true, botId })
     .then((res) => {
-      if (hydrateEpoch !== botCacheEpoch) return;
+      if (hydrateEpoch !== getBotCacheEpoch(botId)) return;
       let changed = applyBotStateFields(botId, {
         botEnabled: res?.botEnabled,
         botOverride: res?.botOverride,
@@ -256,7 +266,9 @@ export async function toggleBotLifecycleEnabled(
       ...prevState.managedRouting,
       managed: nextEnabled,
       source: nextEnabled ? "bot" : "off",
-      overridden: prevState.managedRouting.groupManaged !== nextEnabled,
+      overridden: nextEnabled
+        ? prevState.managedRouting.groupManaged !== true
+        : prevState.managedRouting.groupManaged === true,
     });
   }
   botHydrateAttempt.set(botId, Date.now());
@@ -339,8 +351,8 @@ export function useBotLifecycleEnabled(
   );
   const cacheEpoch = useSyncExternalStore(
     subscribe,
-    () => botCacheEpoch,
-    () => botCacheEpoch,
+    () => getBotCacheEpoch(botId),
+    () => getBotCacheEpoch(botId),
   );
   const hydrate = options?.hydrate !== false;
   useEffect(() => {
@@ -359,12 +371,19 @@ export async function hydrateThreadLifecycle(threadId: string, force = false): P
   const existing = inFlight.get(threadId);
   if (existing) return existing;
 
+  const startGlobalEpoch = globalBotCacheEpoch;
+  const startBotEpochs = new Map(botCacheEpochMap);
   lastHydrateAttempt.set(threadId, now);
   const task = fetchLifecycleState(threadId, { background: true })
     .then((res) => {
       let changed = false;
       if (res?.botId) {
+        const startBotEpoch = startBotEpochs.get(res.botId) ?? 0;
+        const botCacheFresh =
+          globalBotCacheEpoch === startGlobalEpoch &&
+          (botCacheEpochMap.get(res.botId) ?? 0) === startBotEpoch;
         if (
+          botCacheFresh &&
           applyBotStateFields(res.botId, {
             botEnabled: res.botEnabled,
             botOverride: res.botOverride,
@@ -382,7 +401,9 @@ export async function hydrateThreadLifecycle(threadId: string, force = false): P
     })
     .catch(() => {})
     .finally(() => {
-      inFlight.delete(threadId);
+      if (inFlight.get(threadId) === task) {
+        inFlight.delete(threadId);
+      }
     });
   inFlight.set(threadId, task);
   return task;
@@ -415,6 +436,8 @@ export function resetLifecycleClientStateForTest(): void {
   botHydrateAttempt.clear();
   botInFlight.clear();
   botSavingSet.clear();
-  botCacheEpoch = 0;
+  nextBotCacheEpoch = 0;
+  globalBotCacheEpoch = 0;
+  botCacheEpochMap.clear();
   notify();
 }

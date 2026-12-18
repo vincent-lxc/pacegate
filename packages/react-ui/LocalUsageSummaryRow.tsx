@@ -39,7 +39,8 @@ function resolveCooldownRemainingMs(snapshot: InstanceLocalUsageSnapshot, now?: 
 function resolveCooldownLabel(snapshot: InstanceLocalUsageSnapshot | null | undefined, now?: number): string | null {
   if (!snapshot?.cooldown.active) return null;
   const remainingMs = resolveCooldownRemainingMs(snapshot, now);
-  if (remainingMs !== null && remainingMs > 0) {
+  if (remainingMs !== null) {
+    if (remainingMs <= 0) return null;
     return tLifecycle("localUsage.cooldownActive", { time: formatCooldownDuration(remainingMs) });
   }
   return tLifecycle("localUsage.cooldownActiveUnknown");

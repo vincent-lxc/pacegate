@@ -25,6 +25,7 @@ import {
 } from "../shared/local-usage.ts";
 import {
   ManagedRoutingStateViewSchema,
+  resolveManagedRoutingPolicy,
   type ManagedRoutingStateView,
 } from "../shared/managed-routing.ts";
 import { collectSessionLifecycleContext, FeatureEvalClient } from "./eval-client.ts";
@@ -148,8 +149,8 @@ export type ExtensionRouteArgs = {
 };
 
 const ToggleBodySchema = z.strictObject({
-  botId: z.string().min(1).max(200).optional(),
-  threadId: z.string().min(1).max(200).optional(),
+  botId: z.string().trim().min(1).max(200).optional(),
+  threadId: z.string().trim().min(1).max(200).optional(),
   enabled: z.boolean().optional(),
   clearOverride: z.boolean().optional(),
   clarify: z.boolean().optional(),
@@ -347,6 +348,22 @@ async function handleRetryWithModelRoute(
   }
 }
 
+function readHostManagedRoutingConfig(
+  deps: SessionLifecycleHostDeps,
+  botId: string,
+  threadId?: string,
+): ManagedRoutingStateView | undefined {
+  if (!deps.getManagedRoutingConfig) return undefined;
+  try {
+    const raw = deps.getManagedRoutingConfig(botId, threadId);
+    if (!raw) return undefined;
+    const parsed = ManagedRoutingStateViewSchema.safeParse(raw);
+    return parsed.success ? parsed.data : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function resolveEffectiveBotState(
   deps: SessionLifecycleHostDeps,
   store: SessionLifecycleStore,
@@ -359,26 +376,44 @@ function resolveEffectiveBotState(
 } {
   const rawOverride = store.getBotOverride(botId);
   const botOverride = typeof rawOverride === "boolean" ? rawOverride : null;
-  let managedRouting: ManagedRoutingStateView | undefined;
-  if (deps.getManagedRoutingConfig) {
-    try {
-      const raw = deps.getManagedRoutingConfig(botId, threadId);
-      if (raw) {
-        const parsed = ManagedRoutingStateViewSchema.safeParse(raw);
-        if (parsed.success) {
-          managedRouting = parsed.data;
-        }
-      }
-    } catch {
-      managedRouting = undefined;
-    }
+  let managedRouting = readHostManagedRoutingConfig(deps, botId, threadId);
+  const globalEnabled = store.getToggles().enabled;
+  if (!globalEnabled && managedRouting?.managed) {
+    managedRouting = { ...managedRouting, managed: false, source: "off" };
   }
-  const botEnabled = managedRouting ? managedRouting.managed : store.isBotEnabled(botId);
+  let botEnabled = false;
+  if (globalEnabled) {
+    botEnabled = managedRouting ? managedRouting.managed : store.isBotEnabled(botId);
+  }
   return {
     botEnabled,
     botOverride,
     ...(managedRouting ? { managedRouting } : {}),
   };
+}
+
+function resolveEffectiveLifecycleEnabled(
+  deps: SessionLifecycleHostDeps,
+  store: SessionLifecycleStore,
+  botId: string,
+  threadId?: string,
+): boolean {
+  const toggles = store.getToggles();
+  if (!toggles.enabled) return false;
+  const managedRouting = readHostManagedRoutingConfig(deps, botId, threadId);
+  if (!managedRouting) return store.isBotEnabled(botId);
+  if (toggles.autoRoute) return managedRouting.managed;
+  if (managedRouting.groupManaged !== undefined) {
+    return resolveManagedRoutingPolicy({
+      globalEnabled: true,
+      groupConfig: {
+        managed: managedRouting.groupManaged,
+        ...(managedRouting.groupStrategy ? { strategy: managedRouting.groupStrategy } : {}),
+      },
+      botOverride: store.getBotOverride(botId),
+    }).managed;
+  }
+  return store.isBotEnabled(botId);
 }
 
 function handleStateRoute(
@@ -700,6 +735,7 @@ export function createSessionLifecycle(deps: SessionLifecycleHostDeps) {
   const engine = new SessionLifecycleEngine({
     store,
     judge,
+    isBotEnabled: (botId, threadId) => resolveEffectiveLifecycleEnabled(deps, store, botId, threadId),
     getRecentExchanges: deps.getRecentExchanges,
     getContextUsagePct: (botId, threadId) => {
       const m = deps.getThreadMeta(botId, threadId);

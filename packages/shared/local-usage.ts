@@ -169,7 +169,7 @@ export function computeRateLimitCooldown(
     };
   }
 
-  if (limitedAt !== null && hits > 0) {
+  if (explicitUntil === null && limitedAt !== null && hits > 0) {
     const baseMs = normalizeWindowDuration(input.baseEstimatedBackoffMs, DEFAULT_BASE_BACKOFF_MS);
     const maxMs = Math.max(baseMs, normalizeWindowDuration(input.maxEstimatedBackoffMs, DEFAULT_MAX_BACKOFF_MS));
     const backoffMs = Math.min(maxMs, baseMs * Math.pow(2, Math.min(hits - 1, 10)));

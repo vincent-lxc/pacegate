@@ -25,12 +25,14 @@ export function createTempDirTracker(prefix: string): {
   };
 }
 
+const DEFAULT_TEST_AUTH = { allow: true } as const;
+
 /** Invokes `lifecycle.handleRoute` with lightweight mock request/response objects. */
 export async function invokeLifecycleRoute(
   lifecycle: ReturnType<typeof createSessionLifecycle>,
   method: string,
   pathWithQuery: string,
-  auth: unknown = { allow: true },
+  auth: unknown = DEFAULT_TEST_AUTH,
 ): Promise<{ handled: boolean; status: number; body: Record<string, unknown> }> {
   const url = new URL(`http://127.0.0.1${pathWithQuery}`);
   let outStatus = 0;

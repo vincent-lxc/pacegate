@@ -250,6 +250,28 @@ describe("Stage 2 local usage summary & rate-limit cooldown contracts", () => {
       confidence: "unknown",
       consecutiveHits: 0,
     });
+
+    // Expired explicit rateLimitedUntil does not fall back to estimated backoff
+    expect(
+      computeRateLimitCooldown(
+        {
+          rateLimitedUntil: now - 1_000,
+          lastRateLimitedAt: now - 5_000,
+          consecutiveHits: 3,
+          baseEstimatedBackoffMs: 60_000,
+          confidence: "provider_header",
+        },
+        now,
+      ),
+    ).toEqual({
+      active: false,
+      status: "ok",
+      limitedAt: now - 5_000,
+      retryAfterAt: null,
+      remainingMs: null,
+      confidence: "unknown",
+      consecutiveHits: 0,
+    });
   });
 
   it("sanitizes instanceId in snapshots and accepts only safe HTTPS external usage URLs", () => {
