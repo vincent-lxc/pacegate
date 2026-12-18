@@ -352,6 +352,7 @@ export interface HarnessHostAdapter {
   getLocalUsageSnapshots?(
     instanceId?: string,
   ): readonly InstanceLocalUsageSnapshot[] | Promise<readonly InstanceLocalUsageSnapshot[]>;
+  canReadLocalUsage?(auth: unknown): boolean;
   forbiddenEvalIdPrefixes?: readonly string[];
   hasWorkspaceDiff(botId: string, threadId: string): boolean;
   getWorkspaceDir?(botId: string, threadId: string): string | undefined;

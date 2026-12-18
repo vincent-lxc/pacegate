@@ -40,14 +40,6 @@ function parseManagedRoutingView(raw: unknown): ManagedRoutingStateView | undefi
   return candidate as ManagedRoutingStateView;
 }
 
-function storeBotEnabledFlag(botId: string, enabled: boolean): void {
-  if (enabled) {
-    botEnabledMap.delete(botId);
-  } else {
-    botEnabledMap.set(botId, false);
-  }
-}
-
 function applyBotStateFields(
   botId: string,
   payload: {
@@ -58,7 +50,7 @@ function applyBotStateFields(
 ): boolean {
   let changed = false;
   if (typeof payload.botEnabled === "boolean") {
-    storeBotEnabledFlag(botId, payload.botEnabled);
+    botEnabledMap.set(botId, payload.botEnabled);
     changed = true;
   }
   if (typeof payload.botOverride === "boolean" || payload.botOverride === null) {
@@ -84,7 +76,7 @@ function restoreBotStateFields(
     managedRouting: ManagedRoutingStateView | undefined;
   },
 ): void {
-  storeBotEnabledFlag(botId, snapshot.enabled);
+  botEnabledMap.set(botId, snapshot.enabled);
   if (snapshot.override === undefined) {
     botOverrideMap.delete(botId);
   } else {
@@ -179,7 +171,7 @@ export function isBotLifecycleSaving(botId?: string): boolean {
 
 export function setBotLifecycleEnabledLocal(botId: string, enabled: boolean): void {
   if (!botId) return;
-  storeBotEnabledFlag(botId, enabled);
+  botEnabledMap.set(botId, enabled);
   botHydrateAttempt.set(botId, Date.now());
   notify();
 }
@@ -257,7 +249,7 @@ export async function toggleBotLifecycleEnabled(
     managedRouting: botManagedRoutingMap.get(botId),
   };
   botSavingSet.add(botId);
-  storeBotEnabledFlag(botId, nextEnabled);
+  botEnabledMap.set(botId, nextEnabled);
   botOverrideMap.set(botId, nextEnabled);
   if (prevState.managedRouting) {
     botManagedRoutingMap.set(botId, {

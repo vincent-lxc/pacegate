@@ -409,28 +409,27 @@ function handleStateRoute(
   });
 }
 
-async function handleLocalUsageRoute(
+function isAuthorizedForLocalUsage(
   deps: SessionLifecycleHostDeps,
-  ctx: RouteAuthResponseCtx & { url: URL },
-): Promise<boolean> {
-  if (ctx.auth === null || ctx.auth === undefined) {
-    return ctx.json(ctx.res, 403, { error: "Forbidden." });
-  }
-  if (deps.canReadLocalUsage && !deps.canReadLocalUsage(ctx.auth)) {
-    return ctx.json(ctx.res, 403, { error: "Forbidden." });
-  }
-  const queryBotId = ctx.url.searchParams.get("botId")?.trim() || undefined;
-  if (queryBotId && !deps.mayChat(ctx.auth, queryBotId)) {
-    return ctx.json(ctx.res, 403, { error: "Forbidden." });
-  }
-  const requestedInstanceId = ctx.url.searchParams.get("instanceId")?.trim() || undefined;
+  auth: unknown,
+  queryBotId?: string,
+): boolean {
+  if (auth === null || auth === undefined) return false;
+  if (deps.canReadLocalUsage && !deps.canReadLocalUsage(auth)) return false;
+  if (queryBotId && !deps.mayChat(auth, queryBotId)) return false;
+  return true;
+}
+
+async function loadSanitizedLocalUsageSnapshots(
+  deps: SessionLifecycleHostDeps,
+  requestedInstanceId?: string,
+): Promise<InstanceLocalUsageSnapshot[]> {
+  if (!deps.getLocalUsageSnapshots) return [];
   let rawSnapshots: readonly InstanceLocalUsageSnapshot[] = [];
-  if (deps.getLocalUsageSnapshots) {
-    try {
-      rawSnapshots = (await deps.getLocalUsageSnapshots(requestedInstanceId)) ?? [];
-    } catch {
-      rawSnapshots = [];
-    }
+  try {
+    rawSnapshots = (await deps.getLocalUsageSnapshots(requestedInstanceId)) ?? [];
+  } catch {
+    return [];
   }
   const instances: InstanceLocalUsageSnapshot[] = [];
   for (const item of rawSnapshots) {
@@ -444,6 +443,19 @@ async function handleLocalUsageRoute(
     if (requestedInstanceId && safeInstanceId !== requestedInstanceId) continue;
     instances.push({ ...parsed.data, instanceId: safeInstanceId });
   }
+  return instances;
+}
+
+async function handleLocalUsageRoute(
+  deps: SessionLifecycleHostDeps,
+  ctx: RouteAuthResponseCtx & { url: URL },
+): Promise<boolean> {
+  const queryBotId = ctx.url.searchParams.get("botId")?.trim() || undefined;
+  if (!isAuthorizedForLocalUsage(deps, ctx.auth, queryBotId)) {
+    return ctx.json(ctx.res, 403, { error: "Forbidden." });
+  }
+  const requestedInstanceId = ctx.url.searchParams.get("instanceId")?.trim() || undefined;
+  const instances = await loadSanitizedLocalUsageSnapshots(deps, requestedInstanceId);
   return ctx.json(ctx.res, 200, {
     collectedAt: Date.now(),
     instances,

@@ -1,7 +1,4 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   createPaceGateHost,
@@ -12,51 +9,39 @@ import {
 } from "../../packages/core/index.ts";
 import { SessionLifecycleStore } from "../../packages/core/state-store.ts";
 import type { HarnessHostAdapter, InstanceLocalUsageSnapshot, ManagedRoutingStateView } from "../../packages/shared/index.ts";
+import {
+  createBaseLifecycleDeps,
+  createTempDirTracker,
+  invokeLifecycleRoute,
+  makeEmptyLocalUsageSnapshot,
+} from "./lifecycle-test-helpers.ts";
 
-const createdDirs: string[] = [];
-
-function makeTempDir(): string {
-  const dir = mkdtempSync(join(tmpdir(), "pacegate-stage2-"));
-  createdDirs.push(dir);
-  return dir;
-}
+const tempDirs = createTempDirTracker("pacegate-stage2-");
 
 afterEach(() => {
-  while (createdDirs.length > 0) {
-    rmSync(createdDirs.pop()!, { recursive: true, force: true });
-  }
+  tempDirs.cleanup();
 });
 
-async function invokeRoute(
-  lifecycle: ReturnType<typeof createSessionLifecycle>,
-  method: string,
+async function invokeHostGet(
+  host: ReturnType<typeof createPaceGateHost>,
   pathWithQuery: string,
-  auth: unknown = { allow: true },
+  auth: unknown,
 ) {
-  const url = new URL(`http://127.0.0.1${pathWithQuery}`);
-  let outStatus = 0;
-  let outBody: unknown = null;
-  const handled = await lifecycle.handleRoute({
+  const res = {} as ServerResponse & { status?: number; body?: unknown };
+  await host.routeHandler({
     req: {} as IncomingMessage,
-    res: {} as ServerResponse,
-    path: url.pathname,
-    url,
-    method,
+    res,
+    path: SESSION_LIFECYCLE_LOCAL_USAGE_PATH,
+    url: new URL(`http://127.0.0.1${pathWithQuery}`),
+    method: "GET",
     auth,
-    json: (_res, status, payload) => {
-      outStatus = status;
-      outBody = payload;
-      return true;
-    },
-    pass: Symbol("pass"),
   });
-  return { handled, status: outStatus, body: outBody as Record<string, unknown> };
+  return res;
 }
 
 describe("Stage 2 control plane: bot overrides, clearOverride, local-usage & eval sanitization", () => {
   it("supports tri-state bot overrides, clearOverride, Mobile invariants on /toggle & SSE, and managedRouting views", async () => {
-    const dir = makeTempDir();
-    const store = new SessionLifecycleStore(dir);
+    const store = new SessionLifecycleStore(tempDirs.makeTempDir());
     expect(store.getBotOverride("bot-1")).toBeUndefined();
     expect(store.isBotEnabled("bot-1")).toBe(true);
     expect(store.setBotEnabled("bot-1", true)).toBe(true);
@@ -68,7 +53,7 @@ describe("Stage 2 control plane: bot overrides, clearOverride, local-usage & eva
 
     let nextBody: unknown = null;
     let groupManaged = true;
-    let groupStrategy: "balanced" | "quality" | "speed" = "quality";
+    const groupStrategy = "quality" as const;
     const events: Array<{
       type: string;
       threadId: string;
@@ -78,7 +63,7 @@ describe("Stage 2 control plane: bot overrides, clearOverride, local-usage & eva
       managedRouting?: ManagedRoutingStateView;
     }> = [];
 
-    const resolveView = (_botId: string, override: boolean | undefined): ManagedRoutingStateView => {
+    const resolveView = (override: boolean | undefined): ManagedRoutingStateView => {
       if (override === false) {
         return {
           managed: false,
@@ -109,36 +94,19 @@ describe("Stage 2 control plane: bot overrides, clearOverride, local-usage & eva
       };
     };
 
-    let lcRef: ReturnType<typeof createSessionLifecycle>;
-    lcRef = createSessionLifecycle({
-      dataDir: makeTempDir(),
-      appVersion: () => "0.4.0",
-      controlPlaneUrl: () => null,
-      gatewayBaseUrl: () => null,
-      userToken: () => null,
-      getRecentExchanges: () => [],
-      getThreadMeta: () => ({ driverKind: "codex", model: "model-balanced", place: "cloud", contextPct: 10 }),
-      getManagedRoutingConfig: (botId) => resolveView(botId, lcRef.store.getBotOverride(botId)),
-      hasWorkspaceDiff: () => false,
-      startFresh: () => null,
-      spawnEphemeralWorker: async () => null,
-      sendToWorker: async () => false,
-      deleteWorkerTask: () => {},
-      appendMainNotice: () => {},
-      scheduleWarmCompact: () => {},
-      interruptWorker: async () => {},
-      replayWithPriorContext: async () => {},
-      broadcastLifecycle: (ev) => {
-        events.push(ev);
-      },
-      botIdForMainThread: () => "bot-dept",
-      readBody: async () => nextBody,
-      mayChat: () => true,
-      isOwnerOrAdmin: () => true,
-    });
+    const lcRef = createSessionLifecycle(
+      createBaseLifecycleDeps(tempDirs.makeTempDir(), {
+        getManagedRoutingConfig: (botId) => resolveView(lcRef.store.getBotOverride(botId)),
+        broadcastLifecycle: (ev) => {
+          events.push(ev);
+        },
+        botIdForMainThread: () => "bot-dept",
+        readBody: async () => nextBody,
+      }),
+    );
 
     // 1. Inherited department ON state
-    const initial = await invokeRoute(lcRef, "GET", "/api/ext/session-lifecycle/state?botId=bot-dept&threadId=t-1");
+    const initial = await invokeLifecycleRoute(lcRef, "GET", "/api/ext/session-lifecycle/state?botId=bot-dept&threadId=t-1");
     expect(initial.status).toBe(200);
     expect(initial.body).toMatchObject({
       botId: "bot-dept",
@@ -157,7 +125,7 @@ describe("Stage 2 control plane: bot overrides, clearOverride, local-usage & eva
     // 2. Explicit bot opt-out overrides department ON and skips clarifying
     lcRef.store.setPhase("t-1", "clarifying");
     nextBody = { botId: "bot-dept", threadId: "t-1", enabled: false };
-    const optOut = await invokeRoute(lcRef, "POST", "/api/ext/session-lifecycle/toggle?botId=bot-dept&threadId=t-1");
+    const optOut = await invokeLifecycleRoute(lcRef, "POST", "/api/ext/session-lifecycle/toggle?botId=bot-dept&threadId=t-1");
     expect(optOut.status).toBe(200);
     expect(optOut.body).toMatchObject({
       botId: "bot-dept",
@@ -175,7 +143,7 @@ describe("Stage 2 control plane: bot overrides, clearOverride, local-usage & eva
 
     // 3. clearOverride without enabled flag restores inheritance and ALWAYS returns non-empty botId + boolean botEnabled
     nextBody = { botId: "bot-dept", threadId: "t-1", clearOverride: true };
-    const cleared = await invokeRoute(lcRef, "POST", "/api/ext/session-lifecycle/toggle?botId=bot-dept&threadId=t-1");
+    const cleared = await invokeLifecycleRoute(lcRef, "POST", "/api/ext/session-lifecycle/toggle?botId=bot-dept&threadId=t-1");
     expect(cleared.status).toBe(200);
     expect(cleared.body).toMatchObject({
       botId: "bot-dept",
@@ -193,7 +161,11 @@ describe("Stage 2 control plane: bot overrides, clearOverride, local-usage & eva
     // 4. Department OFF makes inherited botEnabled false while preserving non-null boolean invariant
     groupManaged = false;
     nextBody = { botId: "bot-dept", threadId: "t-1", clearOverride: true };
-    const clearedWhenDeptOff = await invokeRoute(lcRef, "POST", "/api/ext/session-lifecycle/toggle?botId=bot-dept&threadId=t-1");
+    const clearedWhenDeptOff = await invokeLifecycleRoute(
+      lcRef,
+      "POST",
+      "/api/ext/session-lifecycle/toggle?botId=bot-dept&threadId=t-1",
+    );
     expect(clearedWhenDeptOff.status).toBe(200);
     expect(clearedWhenDeptOff.body).toMatchObject({
       botId: "bot-dept",
@@ -204,7 +176,7 @@ describe("Stage 2 control plane: bot overrides, clearOverride, local-usage & eva
 
     // 5. clearOverride without botId/threadId is rejected with 400
     nextBody = { clearOverride: true };
-    expect((await invokeRoute(lcRef, "POST", "/api/ext/session-lifecycle/toggle")).status).toBe(400);
+    expect((await invokeLifecycleRoute(lcRef, "POST", "/api/ext/session-lifecycle/toggle")).status).toBe(400);
   });
 
   it("exposes local-usage read route, validates auth & instanceId hygiene, and ignores extra query params", async () => {
@@ -245,70 +217,11 @@ describe("Stage 2 control plane: bot overrides, clearOverride, local-usage & eva
           consecutiveHits: 1,
         },
       },
-      {
-        instanceId: "user@example.com",
-        collectedAt: now,
-        windows: {
-          fiveHour: {
-            turnCount: 1,
-            inputTokens: null,
-            outputTokens: null,
-            cachedInputTokens: null,
-            rateLimitHits: 0,
-            lastCallAt: now,
-          },
-          twentyFourHour: {
-            turnCount: 1,
-            inputTokens: null,
-            outputTokens: null,
-            cachedInputTokens: null,
-            rateLimitHits: 0,
-            lastCallAt: now,
-          },
-        },
-        cooldown: {
-          active: false,
-          status: "ok",
-          limitedAt: null,
-          retryAfterAt: null,
-          remainingMs: null,
-          confidence: "unknown",
-          consecutiveHits: 0,
-        },
-      },
-      {
-        instanceId: "prv_secret_inst",
-        collectedAt: now,
-        windows: {
-          fiveHour: {
-            turnCount: 1,
-            inputTokens: null,
-            outputTokens: null,
-            cachedInputTokens: null,
-            rateLimitHits: 0,
-            lastCallAt: now,
-          },
-          twentyFourHour: {
-            turnCount: 1,
-            inputTokens: null,
-            outputTokens: null,
-            cachedInputTokens: null,
-            rateLimitHits: 0,
-            lastCallAt: now,
-          },
-        },
-        cooldown: {
-          active: false,
-          status: "ok",
-          limitedAt: null,
-          retryAfterAt: null,
-          remainingMs: null,
-          confidence: "unknown",
-          consecutiveHits: 0,
-        },
-      },
+      makeEmptyLocalUsageSnapshot("user@example.com", now, 1),
+      makeEmptyLocalUsageSnapshot("prv_secret_inst", now, 1),
     ];
 
+    let allowLocalUsage = true;
     const adapter: HarnessHostAdapter = {
       getAuthContext: () => ({
         gatewayBaseUrl: null,
@@ -325,6 +238,7 @@ describe("Stage 2 control plane: bot overrides, clearOverride, local-usage & eva
         overridden: false,
       }),
       getLocalUsageSnapshots: () => snapshots,
+      canReadLocalUsage: () => allowLocalUsage,
       forbiddenEvalIdPrefixes: ["prv_"],
       hasWorkspaceDiff: () => false,
       startFresh: () => null,
@@ -338,7 +252,7 @@ describe("Stage 2 control plane: bot overrides, clearOverride, local-usage & eva
     };
 
     const host = createPaceGateHost({
-      dataDir: makeTempDir(),
+      dataDir: tempDirs.makeTempDir(),
       adapter,
       botIdForMainThread: () => "bot-1",
       runTurn: async () => ({ id: "m1", at: 1, role: "bot", kind: "text", text: "ok" }),
@@ -352,100 +266,43 @@ describe("Stage 2 control plane: bot overrides, clearOverride, local-usage & eva
       isOwnerOrAdmin: () => true,
     });
 
-    // 1. Unauthenticated caller receives 403
-    const unauthRes = {} as ServerResponse & { status?: number; body?: unknown };
-    await host.routeHandler({
-      req: {} as IncomingMessage,
-      res: unauthRes,
-      path: SESSION_LIFECYCLE_LOCAL_USAGE_PATH,
-      url: new URL(`http://127.0.0.1${SESSION_LIFECYCLE_LOCAL_USAGE_PATH}`),
-      method: "GET",
-      auth: null,
-    });
-    expect(unauthRes.status).toBe(403);
+    // 1. Unauthenticated caller and blocked canReadLocalUsage both receive 403
+    expect((await invokeHostGet(host, SESSION_LIFECYCLE_LOCAL_USAGE_PATH, null)).status).toBe(403);
+    allowLocalUsage = false;
+    expect((await invokeHostGet(host, SESSION_LIFECYCLE_LOCAL_USAGE_PATH, { userId: "u1" })).status).toBe(403);
+    allowLocalUsage = true;
 
     // 2. Ignores extra `place` query param, filters unsafe instanceIds, and supports optional `instanceId`
-    const okRes = {} as ServerResponse & { status?: number; body?: { instances: InstanceLocalUsageSnapshot[] } };
-    await host.routeHandler({
-      req: {} as IncomingMessage,
-      res: okRes,
-      path: SESSION_LIFECYCLE_LOCAL_USAGE_PATH,
-      url: new URL(`http://127.0.0.1${SESSION_LIFECYCLE_LOCAL_USAGE_PATH}?place=vps-1&instanceId=inst-alpha`),
-      method: "GET",
-      auth: { userId: "u1" },
+    const okRes = await invokeHostGet(host, `${SESSION_LIFECYCLE_LOCAL_USAGE_PATH}?place=vps-1&instanceId=inst-alpha`, {
+      userId: "u1",
     });
     expect(okRes.status).toBe(200);
-    expect(okRes.body?.instances).toHaveLength(1);
-    expect(okRes.body?.instances[0]?.instanceId).toBe("inst-alpha");
+    expect((okRes.body as { instances: InstanceLocalUsageSnapshot[] }).instances.map((i) => i.instanceId)).toEqual([
+      "inst-alpha",
+    ]);
 
     // 3. Unfiltered response still strips email/forbidden instanceIds
-    const allRes = {} as ServerResponse & { status?: number; body?: { instances: InstanceLocalUsageSnapshot[] } };
-    await host.routeHandler({
-      req: {} as IncomingMessage,
-      res: allRes,
-      path: SESSION_LIFECYCLE_LOCAL_USAGE_PATH,
-      url: new URL(`http://127.0.0.1${SESSION_LIFECYCLE_LOCAL_USAGE_PATH}`),
-      method: "GET",
-      auth: { userId: "u1" },
-    });
+    const allRes = await invokeHostGet(host, SESSION_LIFECYCLE_LOCAL_USAGE_PATH, { userId: "u1" });
     expect(allRes.status).toBe(200);
-    expect(allRes.body?.instances.map((i) => i.instanceId)).toEqual(["inst-alpha"]);
+    expect((allRes.body as { instances: InstanceLocalUsageSnapshot[] }).instances.map((i) => i.instanceId)).toEqual([
+      "inst-alpha",
+    ]);
 
     // 4. Legacy host without getLocalUsageSnapshots returns empty list cleanly
-    const legacy = createSessionLifecycle({
-      dataDir: makeTempDir(),
-      appVersion: () => "0.1.0",
-      controlPlaneUrl: () => null,
-      gatewayBaseUrl: () => null,
-      userToken: () => null,
-      getRecentExchanges: () => [],
-      getThreadMeta: () => ({ driverKind: "codex", model: "model-balanced", place: "local", contextPct: 0 }),
-      hasWorkspaceDiff: () => false,
-      startFresh: () => null,
-      spawnEphemeralWorker: async () => null,
-      sendToWorker: async () => false,
-      deleteWorkerTask: () => {},
-      appendMainNotice: () => {},
-      scheduleWarmCompact: () => {},
-      interruptWorker: async () => {},
-      replayWithPriorContext: async () => {},
-      broadcastLifecycle: () => {},
-      botIdForMainThread: () => "bot-1",
-      readBody: async () => ({}),
-      mayChat: () => true,
-      isOwnerOrAdmin: () => true,
-    });
-    const legacyRes = await invokeRoute(legacy, "GET", SESSION_LIFECYCLE_LOCAL_USAGE_PATH);
+    const legacy = createSessionLifecycle(createBaseLifecycleDeps(tempDirs.makeTempDir()));
+    const legacyRes = await invokeLifecycleRoute(legacy, "GET", SESSION_LIFECYCLE_LOCAL_USAGE_PATH);
     expect(legacyRes.status).toBe(200);
     expect(legacyRes.body.instances).toEqual([]);
   });
 
   it("sanitizes client-fallback feature-eval channelLabel, reason, and nested :: routeKey segments", async () => {
     let nextBody: unknown = null;
-    const lc = createSessionLifecycle({
-      dataDir: makeTempDir(),
-      appVersion: () => "0.4.0",
-      controlPlaneUrl: () => null,
-      gatewayBaseUrl: () => null,
-      userToken: () => null,
-      getRecentExchanges: () => [],
-      forbiddenEvalIdPrefixes: ["cust_"],
-      getThreadMeta: () => ({ driverKind: "codex", model: "model-balanced", place: "local", contextPct: 12 }),
-      hasWorkspaceDiff: () => false,
-      startFresh: () => null,
-      spawnEphemeralWorker: async () => null,
-      sendToWorker: async () => false,
-      deleteWorkerTask: () => {},
-      appendMainNotice: () => {},
-      scheduleWarmCompact: () => {},
-      interruptWorker: async () => {},
-      replayWithPriorContext: async () => {},
-      broadcastLifecycle: () => {},
-      botIdForMainThread: () => "bot-1",
-      readBody: async () => nextBody,
-      mayChat: () => true,
-      isOwnerOrAdmin: () => true,
-    });
+    const lc = createSessionLifecycle(
+      createBaseLifecycleDeps(tempDirs.makeTempDir(), {
+        forbiddenEvalIdPrefixes: ["cust_"],
+        readBody: async () => nextBody,
+      }),
+    );
 
     nextBody = {
       featureKey: "session-lifecycle",
@@ -468,7 +325,7 @@ describe("Stage 2 control plane: bot overrides, clearOverride, local-usage & eva
         reason: "routed via sk_short_leak and cust_reason_99",
       },
     };
-    const res = await invokeRoute(lc, "POST", "/api/ext/feature-eval/feedback?threadId=th-1");
+    const res = await invokeLifecycleRoute(lc, "POST", "/api/ext/feature-eval/feedback?threadId=th-1");
     expect(res.status).toBe(200);
     const preview = res.body.preview as {
       meta: {
