@@ -191,8 +191,34 @@ const TIER_RANK: Record<ModelTier, number> = {
   flagship: 2,
 };
 
-const LABEL_SPLIT_RE = /([\s()[\]<>{}"'`,;:]+)/;
-const TRAILING_EDGE_SEPARATORS = new Set(["·", "-", "/", ":", ","]);
+const SEPARATOR_CHARS = new Set([
+  " ",
+  "\t",
+  "\n",
+  "\r",
+  "·",
+  "-",
+  "/",
+  "|",
+  "&",
+  "=",
+  ":",
+  ",",
+  ";",
+  "、",
+  "，",
+  "：",
+  "；",
+]);
+
+const DELIMITER_PAIRS: ReadonlyArray<readonly [string, string]> = [
+  ["(", ")"],
+  ["[", "]"],
+  ["{", "}"],
+  ["<", ">"],
+  ["（", "）"],
+  ["【", "】"],
+];
 
 function clamp01(value: number): number {
   if (!Number.isFinite(value)) return 0;
@@ -215,18 +241,123 @@ function sanitizeNonNeg(value: number | undefined, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : fallback;
 }
 
-function looksLikeEmailToken(token: string): boolean {
-  const atIdx = token.indexOf("@");
-  if (atIdx <= 0 || atIdx !== token.lastIndexOf("@")) return false;
-  const domain = token.slice(atIdx + 1);
-  const dotIdx = domain.indexOf(".");
-  return dotIdx > 0 && dotIdx < domain.length - 1;
+function isAsciiLetter(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isAsciiAlnum(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return isAsciiLetter(ch) || (code >= 48 && code <= 57);
+}
+
+function isEmailLocalChar(ch: string): boolean {
+  return isAsciiAlnum(ch) || ch === "." || ch === "_" || ch === "%" || ch === "+" || ch === "-";
+}
+
+function isEmailDomainChar(ch: string): boolean {
+  return isAsciiAlnum(ch) || ch === "." || ch === "-";
+}
+
+function isValidEmailDomain(domain: string): boolean {
+  if (!domain.includes(".")) return false;
+  const labels = domain.split(".");
+  if (labels.length < 2) return false;
+  for (const label of labels) {
+    if (!label || label.startsWith("-") || label.endsWith("-")) return false;
+  }
+  const tld = labels[labels.length - 1]!;
+  if (tld.length < 2) return false;
+  for (let i = 0; i < tld.length; i += 1) {
+    if (!isAsciiLetter(tld[i]!)) return false;
+  }
+  return true;
+}
+
+function findEmailRangeAt(text: string, atIndex: number): readonly [number, number] | null {
+  let start = atIndex;
+  while (start > 0 && isEmailLocalChar(text[start - 1]!)) {
+    start -= 1;
+  }
+  while (start < atIndex && text[start] === ".") {
+    start += 1;
+  }
+  if (start === atIndex) return null;
+
+  let end = atIndex + 1;
+  while (end < text.length && isEmailDomainChar(text[end]!)) {
+    end += 1;
+  }
+  while (end > atIndex + 1 && (text[end - 1] === "." || text[end - 1] === "-")) {
+    end -= 1;
+  }
+  if (!isValidEmailDomain(text.slice(atIndex + 1, end))) {
+    return null;
+  }
+
+  while (start > 0 && text[start - 1] === "@") {
+    start -= 1;
+  }
+  return [start, end];
+}
+
+function stripEmailsLinear(text: string): string {
+  if (!text.includes("@")) return text;
+  const chunks: string[] = [];
+  let cursor = 0;
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] === "@") {
+      const range = findEmailRangeAt(text, i);
+      if (range) {
+        const rangeStart = Math.max(cursor, range[0]);
+        if (rangeStart > cursor) {
+          chunks.push(text.slice(cursor, rangeStart));
+        }
+        cursor = Math.max(cursor, range[1]);
+        i = cursor;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  if (cursor < text.length) {
+    chunks.push(text.slice(cursor));
+  }
+  return chunks.join("");
+}
+
+function isSeparatorOnly(segment: string): boolean {
+  for (let i = 0; i < segment.length; i += 1) {
+    if (!SEPARATOR_CHARS.has(segment[i]!)) return false;
+  }
+  return true;
+}
+
+function stripOneEmptyPair(text: string, open: string, close: string): string {
+  const out: string[] = [];
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] === open) {
+      const closeIdx = text.indexOf(close, i + 1);
+      if (closeIdx > i && isSeparatorOnly(text.slice(i + 1, closeIdx))) {
+        i = closeIdx + 1;
+        continue;
+      }
+    }
+    out.push(text[i]!);
+    i += 1;
+  }
+  return out.join("");
 }
 
 function stripEmptyDelimiters(text: string): string {
   let current = text;
   while (true) {
-    const next = current.replace(/\(\s*\)|\[\s*\]|\{\s*\}/g, "");
+    let next = current;
+    for (const [open, close] of DELIMITER_PAIRS) {
+      next = stripOneEmptyPair(next, open, close);
+    }
     if (next === current) return current;
     current = next;
   }
@@ -235,10 +366,10 @@ function stripEmptyDelimiters(text: string): string {
 function trimEdgeSeparators(text: string): string {
   let start = 0;
   let end = text.length;
-  while (start < end && (text[start] === " " || TRAILING_EDGE_SEPARATORS.has(text[start]!))) {
+  while (start < end && SEPARATOR_CHARS.has(text[start]!)) {
     start += 1;
   }
-  while (end > start && (text[end - 1] === " " || TRAILING_EDGE_SEPARATORS.has(text[end - 1]!))) {
+  while (end > start && SEPARATOR_CHARS.has(text[end - 1]!)) {
     end -= 1;
   }
   return text.slice(start, end);
@@ -250,22 +381,17 @@ function trimEdgeSeparators(text: string): string {
  */
 export function sanitizeChannelLabel(raw: string | undefined, maxLength = 40): string | undefined {
   if (!raw) return undefined;
-  const tokens = raw.split(LABEL_SPLIT_RE);
-  const kept: string[] = [];
-  for (const token of tokens) {
-    if (!token || looksLikeEmailToken(token)) continue;
-    kept.push(token);
-  }
-  const redacted = redactSensitiveText(stripEmptyDelimiters(kept.join("")));
+  const withoutEmails = stripEmailsLinear(raw);
+  const redacted = redactSensitiveText(stripEmptyDelimiters(withoutEmails));
   let collapsed = redacted.replace(/\s+/g, " ").trim();
   while (collapsed.includes("· ·")) {
     collapsed = collapsed.replaceAll("· ·", "·");
   }
   collapsed = trimEdgeSeparators(collapsed);
   if (!collapsed) return undefined;
-  const safeMax = Number.isFinite(maxLength) && maxLength > 0 ? Math.floor(maxLength) : 40;
+  const safeMax = Number.isFinite(maxLength) && maxLength > 0 ? Math.max(1, Math.floor(maxLength)) : 40;
   if (collapsed.length <= safeMax) return collapsed;
-  return safeMax > 1 ? `${collapsed.slice(0, safeMax - 1).trimEnd()}…` : collapsed.slice(0, safeMax);
+  return safeMax > 1 ? `${collapsed.slice(0, safeMax - 1).trimEnd()}…` : collapsed.slice(0, 1);
 }
 
 function resolveObservedRate(
@@ -335,10 +461,14 @@ export function fuseRouteStats(
   const effectiveSamples = computeEffectiveSamples(observed, options?.decayHalfLifeMs);
   if (!observed || effectiveSamples <= 0) {
     return {
-      ...safePrior,
+      qualityScore: round4(safePrior.qualityScore),
+      successRate: round4(safePrior.successRate),
+      reworkRate: round4(safePrior.reworkRate),
+      infraFailureRate: 0,
       ttftMs: round2(safePrior.ttftMs),
       durationMs: round2(safePrior.durationMs),
-      infraFailureRate: 0,
+      cacheHitRatio: round4(safePrior.cacheHitRatio),
+      costScore: round4(safePrior.costScore),
       effectiveSamples: 0,
       observationWeight: 0,
       confidence: 0,
@@ -382,67 +512,122 @@ export function fuseRouteStats(
   };
 }
 
-function evaluateGroupMembership<T extends { routeKey: string; instanceId: string; exclusivityGroup?: string }>(
-  candidate: T,
+function resolveSourceGroup(
+  candidates: readonly { instanceId: string; exclusivityGroup?: string }[],
+  context?: ExclusivityFilterContext,
+): string {
+  const explicitGroup = context?.source?.exclusivityGroup?.trim();
+  if (explicitGroup) return explicitGroup;
+  const sourceInstanceId = context?.source?.instanceId?.trim();
+  if (!sourceInstanceId) return "";
+  for (const candidate of candidates) {
+    const candidateGroup = candidate.exclusivityGroup?.trim();
+    if (candidate.instanceId === sourceInstanceId && candidateGroup) {
+      return candidateGroup;
+    }
+  }
+  return "";
+}
+
+function resolveAnchorForGroup(
+  group: string,
+  candidateInstanceId: string,
   context: ExclusivityFilterContext | undefined,
-  resolvedGroupInstances: Record<string, string>,
-): ExclusivityExclusion | null {
-  const candidateGroup = candidate.exclusivityGroup?.trim() ?? "";
-  const sourceGroup = context?.source?.exclusivityGroup?.trim() ?? "";
-  const sourceInstanceId = context?.source?.instanceId;
+  sourceGroup: string,
+): string | undefined {
+  const pinned = context?.pinnedInstanceByGroup?.[group]?.trim();
+  if (pinned) return pinned;
+  const sourceInstanceId = context?.source?.instanceId?.trim();
+  if (sourceGroup === group && sourceInstanceId) return sourceInstanceId;
+  if (context?.enforceSingleInstancePerGroup !== false) return candidateInstanceId;
+  return undefined;
+}
 
-  if (context?.excludeSourceInstance && sourceInstanceId && candidate.instanceId === sourceInstanceId) {
-    return {
-      routeKey: candidate.routeKey,
-      instanceId: candidate.instanceId,
-      exclusivityGroup: candidateGroup || sourceGroup,
-      reason: "source_instance_excluded",
-    };
+function buildInitialGroupAnchors(
+  candidates: readonly { instanceId: string; exclusivityGroup?: string }[],
+  context: ExclusivityFilterContext | undefined,
+  sourceGroup: string,
+): Record<string, string> {
+  const relaxSourceGroup = context?.allowSameGroupSwitch === true && Boolean(sourceGroup);
+  const anchors: Record<string, string> = {};
+  for (const candidate of candidates) {
+    const group = candidate.exclusivityGroup?.trim() ?? "";
+    if (!group || anchors[group]) continue;
+    if (relaxSourceGroup && group === sourceGroup) continue;
+    const anchor = resolveAnchorForGroup(group, candidate.instanceId, context, sourceGroup);
+    if (anchor) {
+      anchors[group] = anchor;
+    }
   }
+  return anchors;
+}
 
-  if (context?.allowSameGroupSwitch === true || !candidateGroup) {
-    return null;
+function evaluateSingleGroupRule(
+  candidateInstanceId: string,
+  candidateGroup: string,
+  context: ExclusivityFilterContext | undefined,
+  sourceGroup: string,
+  anchors: Readonly<Record<string, string>>,
+): ExclusivityExclusionReason | null {
+  const sourceInstanceId = context?.source?.instanceId?.trim() ?? "";
+  if (sourceGroup && sourceGroup === candidateGroup && sourceInstanceId && candidateInstanceId !== sourceInstanceId) {
+    return "same_exclusivity_group_as_source";
   }
-
-  if (sourceGroup && sourceGroup === candidateGroup && sourceInstanceId && candidate.instanceId !== sourceInstanceId) {
-    return {
-      routeKey: candidate.routeKey,
-      instanceId: candidate.instanceId,
-      exclusivityGroup: candidateGroup,
-      reason: "same_exclusivity_group_as_source",
-    };
-  }
-
   const pinned = context?.pinnedInstanceByGroup?.[candidateGroup]?.trim();
   if (pinned) {
-    resolvedGroupInstances[candidateGroup] = pinned;
-    if (candidate.instanceId !== pinned) {
-      return {
-        routeKey: candidate.routeKey,
-        instanceId: candidate.instanceId,
-        exclusivityGroup: candidateGroup,
-        reason: "not_pinned_instance_in_group",
-      };
-    }
-    return null;
+    return candidateInstanceId !== pinned ? "not_pinned_instance_in_group" : null;
   }
-
   if (context?.enforceSingleInstancePerGroup !== false) {
-    if (!resolvedGroupInstances[candidateGroup]) {
-      resolvedGroupInstances[candidateGroup] =
-        sourceGroup === candidateGroup && sourceInstanceId ? sourceInstanceId : candidate.instanceId;
+    const anchor = anchors[candidateGroup];
+    if (anchor && candidateInstanceId !== anchor) {
+      return "secondary_instance_in_exclusivity_group";
     }
-    if (candidate.instanceId !== resolvedGroupInstances[candidateGroup]) {
-      return {
+  }
+  return null;
+}
+
+function filterExclusivityWithAnchors<
+  T extends { routeKey: string; instanceId: string; exclusivityGroup?: string },
+>(
+  candidates: readonly T[],
+  context: ExclusivityFilterContext | undefined,
+  sourceGroup: string,
+  anchors: Readonly<Record<string, string>>,
+): ExclusivityFilterResult<T> {
+  const eligible: T[] = [];
+  const excluded: ExclusivityExclusion[] = [];
+  const sourceInstanceId = context?.source?.instanceId?.trim() ?? "";
+  const relaxSourceGroup = context?.allowSameGroupSwitch === true && Boolean(sourceGroup);
+
+  for (const candidate of candidates) {
+    const candidateGroup = candidate.exclusivityGroup?.trim() ?? "";
+    if (context?.excludeSourceInstance && sourceInstanceId && candidate.instanceId === sourceInstanceId) {
+      excluded.push({
+        routeKey: candidate.routeKey,
+        instanceId: candidate.instanceId,
+        exclusivityGroup: candidateGroup || sourceGroup,
+        reason: "source_instance_excluded",
+      });
+      continue;
+    }
+    if (!candidateGroup || (relaxSourceGroup && candidateGroup === sourceGroup)) {
+      eligible.push(candidate);
+      continue;
+    }
+    const reason = evaluateSingleGroupRule(candidate.instanceId, candidateGroup, context, sourceGroup, anchors);
+    if (reason) {
+      excluded.push({
         routeKey: candidate.routeKey,
         instanceId: candidate.instanceId,
         exclusivityGroup: candidateGroup,
-        reason: "secondary_instance_in_exclusivity_group",
-      };
+        reason,
+      });
+    } else {
+      eligible.push(candidate);
     }
   }
 
-  return null;
+  return { eligible, excluded, resolvedGroupInstances: { ...anchors } };
 }
 
 /**
@@ -452,20 +637,21 @@ function evaluateGroupMembership<T extends { routeKey: string; instanceId: strin
 export function filterByExclusivityGroup<
   T extends { routeKey: string; instanceId: string; exclusivityGroup?: string },
 >(candidates: readonly T[], context?: ExclusivityFilterContext): ExclusivityFilterResult<T> {
-  const eligible: T[] = [];
-  const excluded: ExclusivityExclusion[] = [];
-  const resolvedGroupInstances: Record<string, string> = {};
+  const sourceGroup = resolveSourceGroup(candidates, context);
+  const anchors = buildInitialGroupAnchors(candidates, context, sourceGroup);
+  return filterExclusivityWithAnchors(candidates, context, sourceGroup, anchors);
+}
 
-  for (const candidate of candidates) {
-    const rejection = evaluateGroupMembership(candidate, context, resolvedGroupInstances);
-    if (rejection) {
-      excluded.push(rejection);
-    } else {
-      eligible.push(candidate);
-    }
-  }
-
-  return { eligible, excluded, resolvedGroupInstances };
+function makeHardExclusion(
+  candidate: RouteCandidate,
+  reason: "unavailable" | "context_window_exceeded" | "quota_exhausted",
+): RouteExclusion {
+  return {
+    routeKey: candidate.routeKey,
+    instanceId: candidate.instanceId,
+    reason,
+    ...(candidate.exclusivityGroup ? { exclusivityGroup: candidate.exclusivityGroup } : {}),
+  };
 }
 
 function checkHardEligibility(
@@ -475,12 +661,7 @@ function checkHardEligibility(
   excludeExhaustedQuota: boolean,
 ): RouteExclusion | null {
   if (candidate.available === false) {
-    return {
-      routeKey: candidate.routeKey,
-      instanceId: candidate.instanceId,
-      reason: "unavailable",
-      ...(candidate.exclusivityGroup ? { exclusivityGroup: candidate.exclusivityGroup } : {}),
-    };
+    return makeHardExclusion(candidate, "unavailable");
   }
   if (
     typeof contextTokens === "number" &&
@@ -491,12 +672,7 @@ function checkHardEligibility(
     candidate.contextWindow > 0 &&
     contextTokens > candidate.contextWindow * maxContextUtilization
   ) {
-    return {
-      routeKey: candidate.routeKey,
-      instanceId: candidate.instanceId,
-      reason: "context_window_exceeded",
-      ...(candidate.exclusivityGroup ? { exclusivityGroup: candidate.exclusivityGroup } : {}),
-    };
+    return makeHardExclusion(candidate, "context_window_exceeded");
   }
   if (
     excludeExhaustedQuota &&
@@ -504,12 +680,7 @@ function checkHardEligibility(
     Number.isFinite(candidate.quotaHeadroom) &&
     candidate.quotaHeadroom <= 0
   ) {
-    return {
-      routeKey: candidate.routeKey,
-      instanceId: candidate.instanceId,
-      reason: "quota_exhausted",
-      ...(candidate.exclusivityGroup ? { exclusivityGroup: candidate.exclusivityGroup } : {}),
-    };
+    return makeHardExclusion(candidate, "quota_exhausted");
   }
   return null;
 }
@@ -521,6 +692,30 @@ function resolveTargetTierRank(difficulty: TaskDifficulty, executionKind?: Execu
   return 2;
 }
 
+function computeQualityTierFit(rank: number, target: number): number {
+  if (target < 2) {
+    if (rank === 2) return 1;
+    return rank === 1 ? 0.85 : 0.5;
+  }
+  return rank >= target ? 1 : Math.max(0.2, 1 - 0.35 * (target - rank));
+}
+
+function computeSpeedTierFit(rank: number, target: number, difficulty: TaskDifficulty): number {
+  if (rank === target) return 1;
+  if (rank < target) return difficulty === "deep_reasoning" ? 0.45 : 0.9;
+  return 0.7;
+}
+
+function computeBalancedTierFit(rank: number, target: number, difficulty: TaskDifficulty): number {
+  if (rank === target) return 1;
+  const diff = Math.abs(rank - target);
+  if (rank < target) {
+    if (diff !== 1) return 0.15;
+    return difficulty === "deep_reasoning" ? 0.45 : 0.6;
+  }
+  return diff === 1 ? 0.75 : 0.4;
+}
+
 function computeTierFit(
   tier: ModelTier | undefined,
   strategy: RoutingStrategy,
@@ -529,27 +724,9 @@ function computeTierFit(
 ): number {
   const rank = TIER_RANK[tier ?? "balanced"];
   const target = resolveTargetTierRank(difficulty, executionKind);
-
-  if (strategy === "quality") {
-    if (target < 2) {
-      if (rank === 2) return 1;
-      return rank === 1 ? 0.85 : 0.5;
-    }
-    return rank >= target ? 1 : Math.max(0.2, 1 - 0.35 * (target - rank));
-  }
-
-  if (strategy === "speed") {
-    if (rank === target) return 1;
-    if (rank < target) return difficulty === "deep_reasoning" ? 0.45 : 0.9;
-    return 0.7;
-  }
-
-  if (rank === target) return 1;
-  const diff = Math.abs(rank - target);
-  if (rank < target) {
-    return diff === 1 ? (difficulty === "deep_reasoning" ? 0.45 : 0.6) : 0.15;
-  }
-  return diff === 1 ? 0.75 : 0.4;
+  if (strategy === "quality") return computeQualityTierFit(rank, target);
+  if (strategy === "speed") return computeSpeedTierFit(rank, target, difficulty);
+  return computeBalancedTierFit(rank, target, difficulty);
 }
 
 function computeQuotaFit(candidate: RouteCandidate): number {
@@ -662,7 +839,9 @@ function compareScoredRoutes(a: ScoredRouteCandidate, b: ScoredRouteCandidate): 
   if (Math.abs(modelDiff) > 1e-9) return modelDiff;
   const quotaDiff = b.score.components.quotaFit - a.score.components.quotaFit;
   if (Math.abs(quotaDiff) > 1e-9) return quotaDiff;
-  return a.candidate.routeKey.localeCompare(b.candidate.routeKey);
+  if (a.candidate.routeKey < b.candidate.routeKey) return -1;
+  if (a.candidate.routeKey > b.candidate.routeKey) return 1;
+  return 0;
 }
 
 /**
@@ -679,6 +858,12 @@ export function scoreRouteCandidates(input: RouteScoringInput): RouteScoringResu
       ? Math.min(1, input.maxContextUtilization)
       : 0.85;
   const excludeExhaustedQuota = input.excludeExhaustedQuota ?? true;
+
+  // Anchor exclusivity groups across the full pool before pre-filtering so an exhausted,
+  // unavailable, or over-context primary instance never triggers silent sibling rotation.
+  const fullMeta = input.candidates.map((entry) => entry.candidate);
+  const sourceGroup = resolveSourceGroup(fullMeta, input.exclusivity);
+  const groupAnchors = buildInitialGroupAnchors(fullMeta, input.exclusivity, sourceGroup);
 
   const excluded: RouteExclusion[] = [];
   const surviving: Array<{
@@ -707,7 +892,7 @@ export function scoreRouteCandidates(input: RouteScoringInput): RouteScoringResu
     }
   }
 
-  const groupFiltered = filterByExclusivityGroup(surviving, input.exclusivity);
+  const groupFiltered = filterExclusivityWithAnchors(surviving, input.exclusivity, sourceGroup, groupAnchors);
   for (const excl of groupFiltered.excluded) {
     excluded.push({
       routeKey: excl.routeKey,

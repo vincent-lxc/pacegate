@@ -108,6 +108,29 @@ describe("Stage 0 routing schemas and strict compatibility", () => {
       }).success,
     ).toBe(false);
 
+    expect(
+      TurnExecutionPolicySchema.safeParse({
+        planReadOnly: false,
+        modelOverride: {
+          model: "model-balanced",
+          tier: "balanced",
+          reason: "ok",
+          unexpectedOverrideField: "nope",
+        },
+      }).success,
+    ).toBe(false);
+
+    expect(
+      AutoRouteDecisionSchema.safeParse({
+        applied: false,
+        scope: "none",
+        difficulty: "trivial",
+        difficultyP: 0.9,
+        reason: "ok",
+        unexpectedDecisionField: 123,
+      }).success,
+    ).toBe(false);
+
     const legacyTelemetry = HarnessTelemetryEventSchema.safeParse({
       schemaVersion: 1,
       at: 1796709600000,
@@ -154,9 +177,9 @@ describe("Stage 0 routing schemas and strict compatibility", () => {
 
 describe("fuseRouteStats", () => {
   it("returns priors on cold start and blends partial observations with Bayesian shrinkage", () => {
-    const cold = fuseRouteStats({ qualityScore: 0.72, ttftMs: 900, durationMs: 8_000 });
+    const cold = fuseRouteStats({ qualityScore: 0.123456, ttftMs: 900, durationMs: 8_000 });
     expect(cold).toMatchObject({
-      qualityScore: 0.72,
+      qualityScore: 0.1235,
       successRate: 0.9,
       reworkRate: 0.1,
       infraFailureRate: 0,
@@ -276,6 +299,54 @@ describe("filterByExclusivityGroup", () => {
       allowSameGroupSwitch: true,
     });
     expect(overridden.eligible.map((c) => c.routeKey)).toEqual(["sub-b::m1", "other-sub::m1", "api-x::m1"]);
+
+    // P1-1(b): allowSameGroupSwitch only relaxes sourceGroup, never unrelated groups
+    const multiGroupCandidates = [
+      ...candidates,
+      { routeKey: "other-sub-2::m1", instanceId: "other-sub-2", exclusivityGroup: "vendor-y:sub" },
+      { routeKey: "third-a::m1", instanceId: "third-a", exclusivityGroup: "vendor-z:sub" },
+      { routeKey: "third-b::m1", instanceId: "third-b", exclusivityGroup: "vendor-z:sub" },
+    ];
+    const scopedRelax = filterByExclusivityGroup(multiGroupCandidates, {
+      source: { instanceId: "sub-a", exclusivityGroup: "vendor-x:sub" },
+      excludeSourceInstance: true,
+      allowSameGroupSwitch: true,
+      pinnedInstanceByGroup: { "vendor-y:sub": "other-sub-2" },
+    });
+    expect(scopedRelax.eligible.map((c) => c.routeKey)).toEqual([
+      "sub-b::m1",
+      "api-x::m1",
+      "other-sub-2::m1",
+      "third-a::m1",
+    ]);
+    expect(scopedRelax.excluded).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ routeKey: "other-sub::m1", reason: "not_pinned_instance_in_group" }),
+        expect.objectContaining({ routeKey: "third-b::m1", reason: "secondary_instance_in_exclusivity_group" }),
+      ]),
+    );
+
+    const noSourceOverride = filterByExclusivityGroup(candidates, {
+      allowSameGroupSwitch: true,
+    });
+    expect(noSourceOverride.eligible.map((c) => c.routeKey)).toEqual([
+      "sub-a::m1",
+      "sub-a::m2",
+      "other-sub::m1",
+      "api-x::m1",
+    ]);
+
+    // P1-1(c): auto-infers sourceGroup from candidates when source.exclusivityGroup is omitted
+    const inferredSource = filterByExclusivityGroup(candidates, {
+      source: { instanceId: "sub-a" },
+      excludeSourceInstance: true,
+    });
+    expect(inferredSource.eligible.map((c) => c.routeKey)).toEqual(["other-sub::m1", "api-x::m1"]);
+    expect(inferredSource.excluded).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ routeKey: "sub-b::m1", reason: "same_exclusivity_group_as_source" }),
+      ]),
+    );
   });
 });
 
@@ -426,6 +497,127 @@ describe("scoreRouteCandidates", () => {
     );
   });
 
+  it("pre-anchors exclusivity groups across full candidates before hard filtering and supports code-point tie-breaking", () => {
+    // P1-1(a) quota-exhausted pre-anchoring without explicit exclusivity context
+    const subAExhausted = {
+      candidate: mkCandidate({
+        routeKey: "sub-a::model-balanced",
+        instanceId: "sub-a",
+        exclusivityGroup: "vendor-x:sub",
+        billingKind: "subscription",
+        quotaHeadroom: 0,
+      }),
+    };
+    const subBHealthy = {
+      candidate: mkCandidate({
+        routeKey: "sub-b::model-balanced",
+        instanceId: "sub-b",
+        exclusivityGroup: "vendor-x:sub",
+        billingKind: "subscription",
+        quotaHeadroom: 0.95,
+      }),
+    };
+    const apiFallback = {
+      candidate: mkCandidate({
+        routeKey: "api-1::model-balanced",
+        instanceId: "api-1",
+        billingKind: "pay_per_use",
+        quotaHeadroom: 1,
+      }),
+    };
+
+    const quotaPreAnchor = scoreRouteCandidates({
+      candidates: [subAExhausted, subBHealthy, apiFallback],
+      strategy: "balanced",
+    });
+    expect(quotaPreAnchor.selected?.candidate.routeKey).toBe("api-1::model-balanced");
+    expect(quotaPreAnchor.resolvedGroupInstances).toEqual({ "vendor-x:sub": "sub-a" });
+    expect(quotaPreAnchor.excluded).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ routeKey: "sub-a::model-balanced", reason: "quota_exhausted" }),
+        expect.objectContaining({ routeKey: "sub-b::model-balanced", reason: "secondary_instance_in_exclusivity_group" }),
+      ]),
+    );
+
+    // P1-1(a) context-window pre-anchoring: anchors sub-a and picks sub-a::large rather than rotating to sub-b::large
+    const subASmall = {
+      candidate: mkCandidate({
+        routeKey: "sub-a::small",
+        instanceId: "sub-a",
+        exclusivityGroup: "vendor-x:sub",
+        contextWindow: 100_000,
+      }),
+    };
+    const subBLarge = {
+      candidate: mkCandidate({
+        routeKey: "sub-b::large",
+        instanceId: "sub-b",
+        exclusivityGroup: "vendor-x:sub",
+        contextWindow: 200_000,
+      }),
+    };
+    const subALarge = {
+      candidate: mkCandidate({
+        routeKey: "sub-a::large",
+        instanceId: "sub-a",
+        exclusivityGroup: "vendor-x:sub",
+        contextWindow: 200_000,
+      }),
+    };
+    const ctxPreAnchor = scoreRouteCandidates({
+      candidates: [subASmall, subBLarge, subALarge],
+      contextTokens: 90_000,
+    });
+    expect(ctxPreAnchor.selected?.candidate.routeKey).toBe("sub-a::large");
+    expect(ctxPreAnchor.resolvedGroupInstances).toEqual({ "vendor-x:sub": "sub-a" });
+    expect(ctxPreAnchor.excluded).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ routeKey: "sub-a::small", reason: "context_window_exceeded" }),
+        expect.objectContaining({ routeKey: "sub-b::large", reason: "secondary_instance_in_exclusivity_group" }),
+      ]),
+    );
+
+    // P1-1(a) unavailable pre-anchoring + P1-1(c) inferred sourceGroup when sub-a is exhausted
+    const unavailSubA = {
+      candidate: mkCandidate({
+        routeKey: "sub-a::off",
+        instanceId: "sub-a",
+        exclusivityGroup: "vendor-x:sub",
+        available: false,
+      }),
+    };
+    const unavailPreAnchor = scoreRouteCandidates({
+      candidates: [unavailSubA, subBHealthy, apiFallback],
+    });
+    expect(unavailPreAnchor.selected?.candidate.routeKey).toBe("api-1::model-balanced");
+    expect(unavailPreAnchor.excluded).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ routeKey: "sub-a::off", reason: "unavailable" }),
+        expect.objectContaining({ routeKey: "sub-b::model-balanced", reason: "secondary_instance_in_exclusivity_group" }),
+      ]),
+    );
+
+    const inferredSourceScore = scoreRouteCandidates({
+      candidates: [subAExhausted, subBHealthy, apiFallback],
+      exclusivity: { source: { instanceId: "sub-a" }, excludeSourceInstance: true },
+    });
+    expect(inferredSourceScore.selected?.candidate.routeKey).toBe("api-1::model-balanced");
+    expect(inferredSourceScore.excluded).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ routeKey: "sub-b::model-balanced", reason: "same_exclusivity_group_as_source" }),
+      ]),
+    );
+
+    // P2 deterministic UTF-16 code-point tie-breaking ("Z-route" < "a-route")
+    const tieA = { candidate: mkCandidate({ routeKey: "a-route", instanceId: "ia" }) };
+    const tieZ = { candidate: mkCandidate({ routeKey: "Z-route", instanceId: "iz" }) };
+    const tieRes = scoreRouteCandidates({
+      candidates: [tieA, tieZ],
+      exclusivity: { enforceSingleInstancePerGroup: false },
+    });
+    expect(tieRes.ranked.map((r) => r.candidate.routeKey)).toEqual(["Z-route", "a-route"]);
+  });
+
   it("applies hard context window limits, deterministic tie-breaking, and empty-pool fallback", () => {
     const smallCtx = {
       candidate: mkCandidate({ routeKey: "b-small", instanceId: "i1", contextWindow: 32_000 }),
@@ -460,6 +652,27 @@ describe("execution trace sanitization and read-only retry eligibility", () => {
     expect(sanitizeChannelLabel("alice@example.com")).toBeUndefined();
     expect(sanitizeChannelLabel("ProviderA · bob@corp.example · Team")).toBe("ProviderA · Team");
     expect(sanitizeChannelLabel("Pool · sk-1234567890abcdef1234")).toBe("Pool · [REDACTED_KEY]");
+
+    // P1-3 regression matrix (multi-@, separators, CJK punctuation, safeMax)
+    expect(sanitizeChannelLabel("alice@example.com/bob@example.com")).toBeUndefined();
+    expect(sanitizeChannelLabel("ProviderA (alice@example.com|bob@example.com)")).toBe("ProviderA");
+    expect(sanitizeChannelLabel("alice@example.com·bob@example.com")).toBeUndefined();
+    expect(sanitizeChannelLabel("@alice@example.com")).toBeUndefined();
+    expect(sanitizeChannelLabel("通道（alice@example.com、bob@example.com）")).toBe("通道");
+    expect(sanitizeChannelLabel("ProviderA（alice@example.com）")).toBe("ProviderA");
+    expect(sanitizeChannelLabel("ProviderA/alice@example.com")).toBe("ProviderA");
+    expect(sanitizeChannelLabel("ProviderA", 0.5)).toBe("P");
+    expect(sanitizeChannelLabel("ProviderA", 0)).toBe("ProviderA");
+    expect(sanitizeChannelLabel("ProviderA", -5)).toBe("ProviderA");
+    expect(sanitizeChannelLabel("ProviderA", Number.NaN)).toBe("ProviderA");
+
+    const reasonLeakCheck = buildExecutionTraceSummary({
+      model: "model-a",
+      reason: "failover:alice@example.com/bob@example.com",
+    });
+    expect(ExecutionTraceSummarySchema.safeParse(reasonLeakCheck).success).toBe(true);
+    expect(reasonLeakCheck.reason).toBe("failover");
+    expect(reasonLeakCheck.reason).not.toContain("@");
 
     const summary = buildExecutionTraceSummary({
       model: "model-balanced",
@@ -529,5 +742,54 @@ describe("execution trace sanitization and read-only retry eligibility", () => {
       "unknown_tool_side_effect",
     ]);
     expect(blocked.blockingTools).toEqual(["edit_file", "send_webhook", "mystery_tool"]);
+
+    // P1-2 fail-closed: omitted turnCompleted, blank tool names, and buildExecutionTraceSummary override guard
+    expect(evaluateReadOnlyRetryEligibility({})).toEqual({
+      eligible: false,
+      reasons: ["turn_not_completed"],
+      blockingTools: [],
+    });
+
+    expect(
+      evaluateReadOnlyRetryEligibility({
+        turnCompleted: true,
+        toolCalls: [{ name: "   " }, { name: "  ", effect: "read_only" }],
+        readOnlyToolAllowlist: ["unnamed_tool", ""],
+      }),
+    ).toEqual({
+      eligible: false,
+      reasons: ["unknown_tool_side_effect"],
+      blockingTools: ["unnamed_tool"],
+    });
+
+    expect(
+      evaluateReadOnlyRetryEligibility({
+        turnCompleted: true,
+        toolCalls: [
+          { name: "   ", effect: "write" },
+          { name: "", effect: "external" },
+        ],
+      }),
+    ).toEqual({
+      eligible: false,
+      reasons: ["mutating_tool_call", "external_side_effect_detected"],
+      blockingTools: ["unnamed_tool"],
+    });
+
+    expect(
+      buildExecutionTraceSummary({
+        model: "model-a",
+        readOnlyRetryable: true,
+        retryCheck: { turnCompleted: true, hasWorkspaceWrite: true },
+      }).readOnlyRetryable,
+    ).toBe(false);
+
+    expect(
+      buildExecutionTraceSummary({
+        model: "model-a",
+        readOnlyRetryable: false,
+        retryCheck: { turnCompleted: true, toolCalls: [] },
+      }).readOnlyRetryable,
+    ).toBe(false);
   });
 });

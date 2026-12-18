@@ -93,17 +93,21 @@ function classifyBlockingToolReason(
   call: ExecutedToolCallSummary,
   allowlist: ReadonlySet<string>,
 ): { reason: ReadOnlyRetryBlockReason; toolLabel: string } | null {
-  const toolLabel = call.name.trim() || "unnamed_tool";
+  const trimmedName = call.name.trim();
+  const toolLabel = trimmedName || "unnamed_tool";
   if (call.mutated === true || call.effect === "write") {
     return { reason: "mutating_tool_call", toolLabel };
   }
   if (call.effect === "external") {
     return { reason: "external_side_effect_detected", toolLabel };
   }
+  if (!trimmedName) {
+    return { reason: "unknown_tool_side_effect", toolLabel };
+  }
   if (call.effect === "read_only") {
     return null;
   }
-  if (call.effect === undefined && allowlist.has(toolLabel.toLowerCase())) {
+  if (call.effect === undefined && allowlist.has(trimmedName.toLowerCase())) {
     return null;
   }
   return { reason: "unknown_tool_side_effect", toolLabel };
@@ -138,7 +142,7 @@ export function evaluateReadOnlyRetryEligibility(input: ReadOnlyRetryCheckInput)
   const reasonSet = new Set<ReadOnlyRetryBlockReason>();
   const toolSet = new Set<string>();
 
-  if (input.turnCompleted === false) {
+  if (input.turnCompleted !== true) {
     recordBlockReason(reasons, reasonSet, "turn_not_completed");
   }
   if (input.hasWorkspaceWrite === true) {
@@ -169,6 +173,17 @@ export function evaluateReadOnlyRetryEligibility(input: ReadOnlyRetryCheckInput)
   };
 }
 
+function resolveReadOnlyRetryable(input: BuildExecutionTraceSummaryInput): boolean | undefined {
+  const checkEligible = input.retryCheck ? evaluateReadOnlyRetryEligibility(input.retryCheck).eligible : undefined;
+  if (typeof input.readOnlyRetryable === "boolean" && checkEligible !== undefined) {
+    return input.readOnlyRetryable && checkEligible;
+  }
+  if (checkEligible !== undefined) {
+    return checkEligible;
+  }
+  return input.readOnlyRetryable;
+}
+
 /** Builds a redacted, schema-compliant ExecutionTraceSummary for message attachment and feedback. */
 export function buildExecutionTraceSummary(input: BuildExecutionTraceSummaryInput): ExecutionTraceSummary {
   const model = redactSensitiveText(input.model).trim().slice(0, 160) || "unknown";
@@ -181,13 +196,7 @@ export function buildExecutionTraceSummary(input: BuildExecutionTraceSummaryInpu
   const outputTokens = normalizeNonNegInt(input.outputTokens);
   const cachedInputTokens = normalizeNonNegInt(input.cachedInputTokens);
   const reason = sanitizeChannelLabel(input.reason, 160);
-
-  const readOnlyRetryable =
-    typeof input.readOnlyRetryable === "boolean"
-      ? input.readOnlyRetryable
-      : input.retryCheck
-        ? evaluateReadOnlyRetryEligibility(input.retryCheck).eligible
-        : undefined;
+  const readOnlyRetryable = resolveReadOnlyRetryable(input);
 
   return {
     model,
