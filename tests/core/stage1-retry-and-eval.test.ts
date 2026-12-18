@@ -203,6 +203,29 @@ describe("Stage 1 retry-with-model route and message-scoped feature-eval attribu
     };
     expect((await invokeRoute(host, "POST", `${SESSION_LIFECYCLE_RETRY_WITH_MODEL_PATH}?threadId=th-1`)).status).toBe(400);
 
+    // Host 404 missing bot/thread/message pass-through (returned & thrown)
+    hostOutcome = {
+      ok: false,
+      status: 404,
+      error: "Target message not found.",
+      code: "message_not_found",
+    };
+    const res404Returned = await invokeRoute(host, "POST", `${SESSION_LIFECYCLE_RETRY_WITH_MODEL_PATH}?threadId=th-1`);
+    expect(res404Returned.status).toBe(404);
+    expect(res404Returned.body).toEqual({
+      ok: false,
+      error: "Target message not found.",
+      code: "message_not_found",
+    });
+
+    throwError = Object.assign(new Error("Thread not found."), { status: 404 });
+    const res404Thrown = await invokeRoute(host, "POST", `${SESSION_LIFECYCLE_RETRY_WITH_MODEL_PATH}?threadId=th-1`);
+    expect(res404Thrown.status).toBe(404);
+    expect(res404Thrown.body).toEqual({
+      ok: false,
+      error: "Thread not found.",
+    });
+
     // Unexpected throw returns sanitized 500
     throwError = new Error("internal secret stack");
     const res500 = await invokeRoute(host, "POST", `${SESSION_LIFECYCLE_RETRY_WITH_MODEL_PATH}?threadId=th-1`);

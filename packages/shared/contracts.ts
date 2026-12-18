@@ -318,11 +318,13 @@ export interface RetryReadOnlyReplyInput {
   auth: unknown;
 }
 
+export type RetryReadOnlyReplyErrorStatus = 400 | 404 | 409;
+
 export type RetryReadOnlyReplyResult =
   | { ok: true; parentId: string | null; messageId: string; retryMessageId?: string; branchCreated: true }
   | {
       ok: false;
-      status: 400 | 409;
+      status: RetryReadOnlyReplyErrorStatus;
       error: string;
       code?: string;
       reasons?: readonly string[];

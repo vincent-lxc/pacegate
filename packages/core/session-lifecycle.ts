@@ -5,6 +5,7 @@ import type {
   FeatureEvalTargetKind,
   HarnessPolicyBundle,
   HarnessThreadRuntimeContext,
+  RetryReadOnlyReplyErrorStatus,
   RetryReadOnlyReplyInput,
   RetryReadOnlyReplyResult,
   SessionLifecycleDecision,
@@ -193,6 +194,27 @@ const EvalCollectBodySchema = z.strictObject({
 type RetryWithModelBody = z.infer<typeof RetryWithModelBodySchema>;
 type ToggleBody = z.infer<typeof ToggleBodySchema>;
 type ThreadActionBody = z.infer<typeof ThreadActionBodySchema>;
+type RetryCatchStatus = RetryReadOnlyReplyErrorStatus | 500;
+
+interface RouteQueryCtx {
+  res: ServerResponse;
+  url: URL;
+  json: ExtensionRouteArgs["json"];
+}
+
+interface RouteAuthResponseCtx {
+  res: ServerResponse;
+  auth: unknown;
+  json: ExtensionRouteArgs["json"];
+}
+
+interface RouteRequestCtx extends RouteAuthResponseCtx {
+  req: IncomingMessage;
+}
+
+interface RouteRequestWithUrlCtx extends RouteRequestCtx {
+  url: URL;
+}
 
 const THREAD_ACTION_PATHS = new Set([
   "/api/ext/session-lifecycle/skip-clarify",
@@ -203,9 +225,16 @@ const THREAD_ACTION_PATHS = new Set([
   "/api/ext/session-lifecycle/undo-fresh",
 ]);
 
+function normalizeRetryErrorStatus(rawStatus: unknown): RetryReadOnlyReplyErrorStatus | null {
+  if (rawStatus === 400 || rawStatus === 404 || rawStatus === 409) {
+    return rawStatus;
+  }
+  return null;
+}
+
 async function parseAuthorizedRetryBody(
   deps: SessionLifecycleHostDeps,
-  ctx: Pick<ExtensionRouteArgs, "req" | "res" | "url" | "auth" | "json">,
+  ctx: RouteRequestWithUrlCtx,
 ): Promise<RetryWithModelBody | null> {
   const body = RetryWithModelBodySchema.safeParse(await deps.readBody(ctx.req, 8_192).catch(() => null));
   if (!body.success) {
@@ -230,11 +259,11 @@ async function parseAuthorizedRetryBody(
 }
 
 function serializeRetryFailure(result: Extract<RetryReadOnlyReplyResult, { ok: false }>): {
-  status: 400 | 409;
+  status: RetryReadOnlyReplyErrorStatus;
   payload: Record<string, unknown>;
 } {
   return {
-    status: result.status === 400 ? 400 : 409,
+    status: normalizeRetryErrorStatus(result.status) ?? 409,
     payload: {
       ok: false,
       error: result.error,
@@ -245,9 +274,9 @@ function serializeRetryFailure(result: Extract<RetryReadOnlyReplyResult, { ok: f
   };
 }
 
-function resolveRetryCatchError(err: unknown): { status: 400 | 409 | 500; message: string } {
+function resolveRetryCatchError(err: unknown): { status: RetryCatchStatus; message: string } {
   const rawStatus = err && typeof err === "object" && "status" in err ? err.status : undefined;
-  const status = rawStatus === 400 || rawStatus === 409 ? rawStatus : 500;
+  const status: RetryCatchStatus = normalizeRetryErrorStatus(rawStatus) ?? 500;
   const hasMessage = err instanceof Error && Boolean(err.message);
   const message = status !== 500 && hasMessage ? err.message : "Failed to retry reply with selected model.";
   return { status, message };
@@ -255,7 +284,7 @@ function resolveRetryCatchError(err: unknown): { status: 400 | 409 | 500; messag
 
 async function handleRetryWithModelRoute(
   deps: SessionLifecycleHostDeps,
-  ctx: Pick<ExtensionRouteArgs, "req" | "res" | "url" | "auth" | "json">,
+  ctx: RouteRequestWithUrlCtx,
 ): Promise<boolean> {
   const payload = await parseAuthorizedRetryBody(deps, ctx);
   if (!payload) return true;
@@ -292,7 +321,7 @@ function handleStateRoute(
   deps: SessionLifecycleHostDeps,
   store: SessionLifecycleStore,
   engine: SessionLifecycleEngine,
-  ctx: Pick<ExtensionRouteArgs, "res" | "url" | "json">,
+  ctx: RouteQueryCtx,
 ): boolean {
   const threadId = ctx.url.searchParams.get("threadId")?.trim() || undefined;
   const botId = ctx.url.searchParams.get("botId")?.trim() || (threadId ? deps.botIdForMainThread(threadId) : undefined);
@@ -332,7 +361,7 @@ function handleBotToggle(
   engine: SessionLifecycleEngine,
   target: { botId: string; threadId?: string },
   enabled: unknown,
-  ctx: Pick<ExtensionRouteArgs, "res" | "auth" | "json">,
+  ctx: RouteAuthResponseCtx,
 ): boolean {
   if (!deps.mayChat(ctx.auth, target.botId)) return ctx.json(ctx.res, 403, { error: "Forbidden." });
   if (typeof enabled !== "boolean") {
@@ -357,7 +386,7 @@ async function handleToggleRoute(
   deps: SessionLifecycleHostDeps,
   store: SessionLifecycleStore,
   engine: SessionLifecycleEngine,
-  ctx: Pick<ExtensionRouteArgs, "req" | "res" | "url" | "auth" | "json">,
+  ctx: RouteRequestWithUrlCtx,
 ): Promise<boolean> {
   const body = ToggleBodySchema.safeParse(await deps.readBody(ctx.req, 4_096).catch(() => null));
   if (!body.success) return ctx.json(ctx.res, 400, { error: "Invalid toggle payload." });
@@ -382,7 +411,7 @@ async function handleToggleRoute(
 
 async function parseAuthorizedThreadAction(
   deps: SessionLifecycleHostDeps,
-  ctx: Pick<ExtensionRouteArgs, "req" | "res" | "auth" | "json">,
+  ctx: RouteRequestCtx,
 ): Promise<ThreadActionBody | null> {
   const body = ThreadActionBodySchema.safeParse(await deps.readBody(ctx.req, 4_096).catch(() => null));
   if (!body.success) {
@@ -400,7 +429,7 @@ async function handleThreadActionRoute(
   deps: SessionLifecycleHostDeps,
   engine: SessionLifecycleEngine,
   path: string,
-  ctx: Pick<ExtensionRouteArgs, "req" | "res" | "auth" | "json">,
+  ctx: RouteRequestCtx,
 ): Promise<boolean> {
   const payload = await parseAuthorizedThreadAction(deps, ctx);
   if (!payload) return true;
@@ -428,7 +457,7 @@ async function handleFeatureEvalFeedbackRoute(
   deps: SessionLifecycleHostDeps,
   store: SessionLifecycleStore,
   evalClient: FeatureEvalClient,
-  ctx: Pick<ExtensionRouteArgs, "req" | "res" | "auth" | "json">,
+  ctx: RouteRequestCtx,
 ): Promise<boolean> {
   const body = EvalCollectBodySchema.safeParse(await deps.readBody(ctx.req, 64 * 1024).catch(() => null));
   if (!body.success) return ctx.json(ctx.res, 400, { error: "Invalid evaluation payload." });
