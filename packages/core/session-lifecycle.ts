@@ -13,7 +13,12 @@ import type {
   ThreadLifecycleSnapshot,
   TurnExecutionPolicy,
 } from "../shared/contracts.ts";
-import { ExecutionTraceSummarySchema, type ExecutionTraceSummary } from "../shared/execution-trace.ts";
+import {
+  buildExecutionTraceSummary,
+  ExecutionTraceSummarySchema,
+  sanitizeTraceId,
+  type ExecutionTraceSummary,
+} from "../shared/execution-trace.ts";
 import { collectSessionLifecycleContext, FeatureEvalClient } from "./eval-client.ts";
 import {
   SessionLifecycleJudgeClient,
@@ -194,6 +199,7 @@ const EvalCollectBodySchema = z.strictObject({
 type RetryWithModelBody = z.infer<typeof RetryWithModelBodySchema>;
 type ToggleBody = z.infer<typeof ToggleBodySchema>;
 type ThreadActionBody = z.infer<typeof ThreadActionBodySchema>;
+type EvalCollectBody = z.infer<typeof EvalCollectBodySchema>;
 type RetryCatchStatus = RetryReadOnlyReplyErrorStatus | 500;
 
 interface RouteQueryCtx {
@@ -453,6 +459,35 @@ async function handleThreadActionRoute(
   }
 }
 
+function resolveEvalExecutionAttribution(
+  deps: SessionLifecycleHostDeps,
+  data: EvalCollectBody,
+): { execution?: ExecutionTraceSummary; decisionId?: string } {
+  const hostRawExecution = data.messageId
+    ? deps.getMessageExecution?.(data.botId, data.threadId, data.messageId)
+    : undefined;
+  if (hostRawExecution !== undefined) {
+    const normalized = buildExecutionTraceSummary({
+      ...hostRawExecution,
+      forbiddenIdPrefixes: deps.forbiddenEvalIdPrefixes,
+    });
+    const parsed = ExecutionTraceSummarySchema.safeParse(normalized);
+    const execution = parsed.success ? parsed.data : undefined;
+    return {
+      execution,
+      decisionId: execution?.decisionId,
+    };
+  }
+  const safeClientExecDecisionId = sanitizeTraceId(data.execution?.decisionId, {
+    maxLength: 128,
+    forbiddenPrefixes: deps.forbiddenEvalIdPrefixes,
+  });
+  return {
+    execution: data.execution,
+    decisionId: safeClientExecDecisionId ?? data.decisionId,
+  };
+}
+
 async function handleFeatureEvalFeedbackRoute(
   deps: SessionLifecycleHostDeps,
   store: SessionLifecycleStore,
@@ -464,12 +499,10 @@ async function handleFeatureEvalFeedbackRoute(
   if (!deps.mayChat(ctx.auth, body.data.botId)) return ctx.json(ctx.res, 403, { error: "Forbidden." });
 
   const meta = deps.getThreadMeta(body.data.botId, body.data.threadId);
-  const hostRawExecution = body.data.messageId
-    ? deps.getMessageExecution?.(body.data.botId, body.data.threadId, body.data.messageId)
-    : undefined;
-  const parsedHostExecution = hostRawExecution ? ExecutionTraceSummarySchema.safeParse(hostRawExecution) : null;
-  const resolvedExecution = parsedHostExecution?.success ? parsedHostExecution.data : body.data.execution;
-  const resolvedDecisionId = resolvedExecution?.decisionId ?? body.data.decisionId;
+  const { execution: resolvedExecution, decisionId: resolvedDecisionId } = resolveEvalExecutionAttribution(
+    deps,
+    body.data,
+  );
 
   const capturedContext = collectSessionLifecycleContext({
     appVersion: deps.appVersion(),

@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { redactSensitiveText } from "./contracts.ts";
 import { ROUTING_STRATEGIES, type RoutingStrategy } from "./policy-schema.ts";
-import { sanitizeChannelLabel, stripEmails } from "./route-scoring.ts";
+import { sanitizeChannelLabel } from "./route-scoring.ts";
 
 export const ROUTE_SELECTION_SOURCES = ["user", "harness", "failover"] as const;
 export type RouteSelectionSource = (typeof ROUTE_SELECTION_SOURCES)[number];
@@ -77,6 +77,7 @@ export interface BuildExecutionTraceSummaryInput {
 
 export const DEFAULT_FORBIDDEN_TRACE_ID_PREFIXES = [
   "sk-",
+  "sk_",
   "rk_",
   "pg_",
   "tok_",
@@ -103,7 +104,7 @@ function hasControlCharsOrAt(text: string): boolean {
   if (text.includes("@")) return true;
   for (const ch of text) {
     const cp = ch.codePointAt(0) ?? 0;
-    if (cp === 0 || cp === 10 || cp === 13) return true;
+    if (cp <= 0x1f || cp === 0x7f) return true;
   }
   return false;
 }
@@ -122,9 +123,9 @@ function matchesForbiddenPrefix(lowerValue: string, prefixes?: readonly string[]
 
 /** Rejects emails, control characters, redaction markers, and secret-like prefixes from trace identifiers. */
 export function sanitizeTraceId(raw: string | undefined, options?: SanitizeTraceIdOptions): string | undefined {
-  if (typeof raw !== "string") return undefined;
+  if (typeof raw !== "string" || hasControlCharsOrAt(raw)) return undefined;
   const trimmed = raw.trim();
-  if (!trimmed || hasControlCharsOrAt(trimmed)) return undefined;
+  if (!trimmed) return undefined;
   const lower = trimmed.toLowerCase();
   if (lower.includes("[redacted") || matchesForbiddenPrefix(lower, options?.forbiddenPrefixes)) {
     return undefined;
@@ -244,7 +245,7 @@ function resolveReadOnlyRetryable(input: BuildExecutionTraceSummaryInput): boole
 
 /** Builds a redacted, schema-compliant ExecutionTraceSummary for message attachment and feedback. */
 export function buildExecutionTraceSummary(input: BuildExecutionTraceSummaryInput): ExecutionTraceSummary {
-  const model = redactSensitiveText(stripEmails(input.model)).trim().slice(0, 160) || "unknown";
+  const model = redactSensitiveText(input.model).trim().slice(0, 160) || "unknown";
   const channelLabel = sanitizeChannelLabel(input.channelLabel, 64);
   const routeKey = sanitizeTraceId(input.routeKey, { maxLength: 256, forbiddenPrefixes: input.forbiddenIdPrefixes });
   const decisionId = sanitizeTraceId(input.decisionId, { maxLength: 128, forbiddenPrefixes: input.forbiddenIdPrefixes });

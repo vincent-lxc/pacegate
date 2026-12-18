@@ -516,4 +516,290 @@ describe("Stage 1 retry-with-model route and message-scoped feature-eval attribu
       branchCreated: true,
     });
   });
+
+  it("enforces host execution priority, decisionId consistency, autoRoute redaction, and 3rd-tier <= 64 KiB meta cap", async () => {
+    const store = new SessionLifecycleStore(makeTempDir());
+
+    // P1-1 + P2-1: sanitize decision.model, autoRoute targetModel/reason/targetInstanceId, and keep decisionId consistent
+    const sanitizedCtx = collectSessionLifecycleContext({
+      appVersion: "0.3.0",
+      releaseVersion: "0.3.0",
+      driverKind: "codex",
+      model: "model-balanced",
+      place: "cloud",
+      targetKind: "message",
+      contextMode: "metadata_only",
+      snapshot: {
+        ...store.getThread("th-p1-1"),
+        lastDecision: {
+          at: 1,
+          layer: "layer1a_edge",
+          provider: "edge (alice@example.com)",
+          model: "judge-v1 (alice@example.com)",
+          latencyMs: 35,
+          intentClarity: "clear_actionable",
+          clarityP: 0.9,
+          topicShiftP: 0.05,
+          action: "passthrough",
+          autoRoute: {
+            applied: true,
+            scope: "fresh_turn",
+            difficulty: "standard",
+            difficultyP: 0.8,
+            targetModel: "model-pro (bob@corp.example)",
+            targetInstanceId: "prv_secret_inst",
+            routeKey: "inst-b::model-pro",
+            decisionId: "dec_auto_9",
+            reason: "routed for carol@example.org",
+          },
+        },
+      },
+      recentExchanges: [],
+      messageId: "msg-consistency",
+      decisionId: "sk-forbidden-input",
+      execution: {
+        model: "model-balanced",
+        decisionId: "dec_exec_valid",
+        selectionSource: "harness",
+      },
+      forbiddenIdPrefixes: ["prv_"],
+    });
+
+    const sanitizedMeta = sanitizedCtx.meta as {
+      decisionId?: string;
+      execution?: ExecutionTraceSummary;
+    };
+    const sanitizedDecision = sanitizedCtx.decision as {
+      model?: string;
+      provider?: string;
+      decisionId?: string;
+      autoRoute?: { targetModel?: string; targetInstanceId?: string; reason?: string; decisionId?: string };
+    };
+    expect(sanitizedMeta.decisionId).toBe("dec_exec_valid");
+    expect(sanitizedMeta.execution?.decisionId).toBe("dec_exec_valid");
+    expect(sanitizedDecision.decisionId).toBe("dec_exec_valid");
+    expect(sanitizedDecision.model).toBe("judge-v1 ()");
+    expect(sanitizedDecision.provider).toBe("edge ()");
+    expect(sanitizedDecision.autoRoute?.targetModel).toBe("model-pro ()");
+    expect(sanitizedDecision.autoRoute?.targetInstanceId).toBeUndefined();
+    expect(sanitizedDecision.autoRoute?.reason).toBe("routed for");
+    expect(JSON.stringify(sanitizedCtx)).not.toContain("alice@example.com");
+    expect(JSON.stringify(sanitizedCtx)).not.toContain("bob@corp.example");
+    expect(JSON.stringify(sanitizedCtx)).not.toContain("carol@example.org");
+
+    const reverseConsistencyCtx = collectSessionLifecycleContext({
+      appVersion: "0.3.0",
+      releaseVersion: "0.3.0",
+      driverKind: "codex",
+      model: "model-balanced",
+      place: "cloud",
+      targetKind: "message",
+      contextMode: "metadata_only",
+      snapshot: store.getThread("th-p2-1-rev"),
+      recentExchanges: [],
+      messageId: "msg-consistency-rev",
+      decisionId: "dec_input_valid",
+      execution: {
+        model: "model-balanced",
+        decisionId: "sk_forbidden_exec",
+        selectionSource: "user",
+      },
+    });
+    expect((reverseConsistencyCtx.meta as { decisionId?: string }).decisionId).toBe("dec_input_valid");
+    expect(
+      (reverseConsistencyCtx.meta as { execution?: ExecutionTraceSummary }).execution?.decisionId,
+    ).toBe("dec_input_valid");
+
+    // P1-2: Authoritative host execution with overlong reason/email is clipped (never falls back to client spoof),
+    // and authoritative host execution without decisionId is never polluted by client decisionId
+    let nextBody: unknown = null;
+    const lifecycle = createSessionLifecycle({
+      dataDir: makeTempDir(),
+      appVersion: () => "0.3.0",
+      controlPlaneUrl: () => null,
+      gatewayBaseUrl: () => null,
+      userToken: () => null,
+      getRecentExchanges: () => [],
+      getMessageExecution: (_b, _t, messageId) => {
+        if (messageId === "msg-overlong-host") {
+          return {
+            model: "model-host-auth",
+            channelLabel: `${"PoolOverflow ".repeat(8)}(alice@example.com)`,
+            reason: `${"Long host reason ".repeat(14)}bob@corp.example`,
+            decisionId: "dec_host_auth",
+            selectionSource: "harness",
+          };
+        }
+        if (messageId === "msg-manual-host") {
+          return {
+            model: "model-manual-auth",
+            selectionSource: "user",
+            readOnlyRetryable: false,
+          };
+        }
+        return undefined;
+      },
+      getThreadMeta: () => ({ driverKind: "codex", model: "model-balanced", place: "cloud", contextPct: 10 }),
+      hasWorkspaceDiff: () => false,
+      startFresh: () => null,
+      spawnEphemeralWorker: async () => null,
+      sendToWorker: async () => false,
+      deleteWorkerTask: () => {},
+      appendMainNotice: () => {},
+      scheduleWarmCompact: () => {},
+      interruptWorker: async () => {},
+      replayWithPriorContext: async () => {},
+      broadcastLifecycle: () => {},
+      botIdForMainThread: () => "bot-1",
+      readBody: async () => nextBody,
+      mayChat: () => true,
+      isOwnerOrAdmin: () => true,
+    });
+
+    nextBody = {
+      featureKey: "session-lifecycle",
+      releaseVersion: "0.3.0",
+      targetKind: "message",
+      botId: "bot-1",
+      threadId: "th-1",
+      contextMode: "metadata_only",
+      rating: "bad",
+      quickTags: [],
+      userComment: "",
+      previewOnly: true,
+      messageId: "msg-overlong-host",
+      decisionId: "dec_client_spoof",
+      execution: { model: "spoofed-client-model", selectionSource: "failover" },
+    };
+    const overlongPreview = await invokeRoute(lifecycle, "POST", "/api/ext/feature-eval/feedback?threadId=th-1");
+    expect(overlongPreview.status).toBe(200);
+    const overlongMeta = (overlongPreview.body.preview as { meta: { decisionId?: string; execution?: ExecutionTraceSummary } }).meta;
+    expect(overlongMeta.decisionId).toBe("dec_host_auth");
+    expect(overlongMeta.execution?.model).toBe("model-host-auth");
+    expect(overlongMeta.execution?.channelLabel?.length).toBeLessThanOrEqual(64);
+    expect(overlongMeta.execution?.reason?.length).toBeLessThanOrEqual(160);
+    expect(JSON.stringify(overlongPreview.body)).not.toContain("alice@example.com");
+    expect(JSON.stringify(overlongPreview.body)).not.toContain("bob@corp.example");
+
+    nextBody = {
+      featureKey: "session-lifecycle",
+      releaseVersion: "0.3.0",
+      targetKind: "message",
+      botId: "bot-1",
+      threadId: "th-1",
+      contextMode: "metadata_only",
+      rating: "good",
+      quickTags: [],
+      userComment: "",
+      previewOnly: true,
+      messageId: "msg-manual-host",
+      decisionId: "dec_client_spoof",
+      execution: { model: "spoofed-client-model", decisionId: "dec_client_spoof", selectionSource: "harness" },
+    };
+    const manualPreviewRes = await invokeRoute(lifecycle, "POST", "/api/ext/feature-eval/feedback?threadId=th-1");
+    expect(manualPreviewRes.status).toBe(200);
+    const manualPreview = manualPreviewRes.body.preview as {
+      meta: { decisionId?: string; execution?: ExecutionTraceSummary };
+      decision: { decisionId?: string } | null;
+    };
+    expect(manualPreview.meta.execution).toEqual({
+      model: "model-manual-auth",
+      selectionSource: "user",
+      readOnlyRetryable: false,
+    });
+    expect(manualPreview.meta.decisionId).toBeUndefined();
+    expect(manualPreview.meta.execution?.decisionId).toBeUndefined();
+    expect(manualPreview.decision?.decisionId).toBeUndefined();
+
+    // P1-1 + P2-2: Direct FeatureEvalClient.submitFeedback with oversized meta (> 64 KiB) + raw emails
+    const capturedBodies: string[] = [];
+    const directClient = new FeatureEvalClient({
+      controlPlaneUrl: () => "https://control.example.com/",
+      userToken: () => "tok_eval_1234567890",
+      fetchImpl: async (_url, init) => {
+        capturedBodies.push(String(init?.body ?? ""));
+        return new Response(JSON.stringify({ id: "fb-cap", createdAt: 3 }), { status: 201 });
+      },
+    });
+
+    const hugeMetaBlobs: Record<string, string> = {};
+    for (let i = 0; i < 30; i += 1) {
+      hugeMetaBlobs[`bloat_${i}`] = `owner=alice@example.com ${"Z".repeat(3_500)}`;
+    }
+    const oversizedMetaRes = await directClient.submitFeedback({
+      featureKey: "session-lifecycle",
+      releaseVersion: "0.3.0",
+      targetKind: "message",
+      rating: "bad",
+      quickTags: [],
+      userComment: "contact alice@example.com for logs",
+      contextMode: "full_redacted",
+      capturedContext: {
+        meta: {
+          appVersion: "0.3.0",
+          releaseVersion: "0.3.0",
+          driverKind: "codex",
+          model: "model-balanced (alice@example.com)",
+          place: "cloud",
+          targetKind: "message",
+          messageId: "msg-tier3",
+          decisionId: "dec_tier3",
+          execution: {
+            model: "model-balanced (bob@corp.example)",
+            channelLabel: "PoolA (carol@example.org)",
+            decisionId: "dec_tier3",
+            selectionSource: "harness",
+            inputTokens: 800,
+          },
+          ...hugeMetaBlobs,
+        },
+        decision: { decisionId: "dec_tier3" },
+      },
+    });
+    expect(oversizedMetaRes.ok).toBe(true);
+    expect(capturedBodies).toHaveLength(1);
+    const tier3Body = capturedBodies[0]!;
+    expect(Buffer.byteLength(tier3Body, "utf8")).toBeLessThanOrEqual(64 * 1024);
+    expect(tier3Body).not.toContain("alice@example.com");
+    expect(tier3Body).not.toContain("bob@corp.example");
+    expect(tier3Body).not.toContain("carol@example.org");
+    const parsedTier3 = JSON.parse(tier3Body) as {
+      userComment: string;
+      capturedContext: {
+        truncated: boolean;
+        meta: {
+          appVersion?: string;
+          releaseVersion?: string;
+          driverKind?: string;
+          model?: string;
+          place?: string;
+          targetKind?: string;
+          messageId?: string;
+          decisionId?: string;
+          bloat_0?: string;
+          execution?: ExecutionTraceSummary;
+        };
+      };
+    };
+    expect(parsedTier3.userComment).toBe("contact  for logs");
+    expect(parsedTier3.capturedContext.truncated).toBe(true);
+    expect(parsedTier3.capturedContext.meta).toMatchObject({
+      appVersion: "0.3.0",
+      releaseVersion: "0.3.0",
+      driverKind: "codex",
+      model: "model-balanced ()",
+      place: "cloud",
+      targetKind: "message",
+      messageId: "msg-tier3",
+      decisionId: "dec_tier3",
+      execution: {
+        model: "model-balanced ()",
+        channelLabel: "PoolA",
+        decisionId: "dec_tier3",
+        selectionSource: "harness",
+        inputTokens: 800,
+      },
+    });
+    expect(parsedTier3.capturedContext.meta.bloat_0).toBeUndefined();
+  });
 });

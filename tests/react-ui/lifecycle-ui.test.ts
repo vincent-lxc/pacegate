@@ -774,6 +774,43 @@ describe("pacegate react-ui", () => {
     });
     expect(container.querySelector('[data-testid="reply-execution-details"]')).toBeNull();
 
+    // 2b. Minimal execution with zero details never renders an empty <dl>, and hiding resets open state
+    await act(async () => {
+      root.render(
+        createElement(ReplyExecutionBadge, {
+          execution: { model: "model-minimal" },
+          managedRoutingEnabled: true,
+        }),
+      );
+    });
+    const minToggle = container.querySelector('[data-testid="reply-execution-toggle"]') as HTMLButtonElement;
+    await act(async () => minToggle.click());
+    const minDetails = container.querySelector('[data-testid="reply-execution-details"]') as HTMLElement | null;
+    expect(minDetails).not.toBeNull();
+    expect(minDetails?.querySelector("dl")).toBeNull();
+
+    await act(async () => {
+      root.render(
+        createElement(ReplyExecutionBadge, {
+          execution: { model: "model-minimal" },
+          managedRoutingEnabled: false,
+        }),
+      );
+    });
+    expect(container.querySelector('[data-testid="reply-execution-badge"]')).toBeNull();
+
+    await act(async () => {
+      root.render(
+        createElement(ReplyExecutionBadge, {
+          execution: { model: "model-minimal" },
+          managedRoutingEnabled: true,
+        }),
+      );
+    });
+    const reopenedToggle = container.querySelector('[data-testid="reply-execution-toggle"]') as HTMLButtonElement;
+    expect(reopenedToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(container.querySelector('[data-testid="reply-execution-details"]')).toBeNull();
+
     // 3. useReadOnlyRetryAction enforces !busy && readOnlyRetryable === true and submits via retryWithModel
     //    and useMessageEvalAction + FeatureEvalTrigger forward messageId, decisionId, and execution on preview & submit
     setFeatureEvalAssignments([

@@ -84,7 +84,11 @@ export function ReplyExecutionBadge({
   );
 
   useEffect(() => {
-    if (!open) return;
+    if (!visible) setOpen(false);
+  }, [visible]);
+
+  useEffect(() => {
+    if (!open || !visible) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") setOpen(false);
     };
@@ -100,7 +104,7 @@ export function ReplyExecutionBadge({
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("pointerdown", onPointerDown);
     };
-  }, [open]);
+  }, [open, visible]);
 
   if (!visible || !execution) return null;
 
@@ -112,6 +116,7 @@ export function ReplyExecutionBadge({
   const tokenSummary = formatTokenSummary(execution);
   const sourceLabel = resolveSourceLabel(execution.selectionSource);
   const safeReason = sanitizeChannelLabel(execution.reason, 160);
+  const hasDetails = Boolean(sourceLabel || durationLabel || ttftLabel || tokenSummary || safeReason);
 
   return (
     <div ref={rootRef} data-testid="reply-execution-badge" className={`relative mt-1 inline-flex flex-col items-start ${className}`}>
@@ -134,52 +139,54 @@ export function ReplyExecutionBadge({
           data-testid="reply-execution-details"
           className="mt-1.5 min-w-[220px] max-w-[340px] rounded-xl border border-hairline/60 bg-panel/95 px-3 py-2 text-[11px] text-ink-secondary shadow-lg"
         >
-          <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px] font-medium text-ink">
+          <div className={`${hasDetails ? "mb-1.5 " : ""}flex items-center justify-between gap-2 text-[11px] font-medium text-ink`}>
             <span>{tLifecycle("execution.detailsTitle")}</span>
             <span className="truncate font-mono text-[10px] text-ink-tertiary">{label}</span>
           </div>
-          <dl className="space-y-1">
-            {sourceLabel && (
-              <div className="flex items-baseline justify-between gap-3">
-                <dt className="shrink-0 text-ink-tertiary">{tLifecycle("execution.source")}</dt>
-                <dd data-testid="reply-execution-source" className="text-right text-ink">
-                  {sourceLabel}
-                </dd>
-              </div>
-            )}
-            {durationLabel && (
-              <div className="flex items-baseline justify-between gap-3">
-                <dt className="shrink-0 text-ink-tertiary">{tLifecycle("execution.duration")}</dt>
-                <dd data-testid="reply-execution-duration" className="font-mono text-right text-ink">
-                  {durationLabel}
-                </dd>
-              </div>
-            )}
-            {ttftLabel && (
-              <div className="flex items-baseline justify-between gap-3">
-                <dt className="shrink-0 text-ink-tertiary">{tLifecycle("execution.ttft")}</dt>
-                <dd data-testid="reply-execution-ttft" className="font-mono text-right text-ink">
-                  {ttftLabel}
-                </dd>
-              </div>
-            )}
-            {tokenSummary && (
-              <div className="flex items-baseline justify-between gap-3">
-                <dt className="shrink-0 text-ink-tertiary">{tLifecycle("execution.tokens")}</dt>
-                <dd data-testid="reply-execution-tokens" className="font-mono text-right text-ink">
-                  {tokenSummary}
-                </dd>
-              </div>
-            )}
-            {safeReason && (
-              <div className="flex flex-col gap-0.5 pt-1 border-t border-hairline/40">
-                <dt className="text-ink-tertiary">{tLifecycle("execution.reason")}</dt>
-                <dd data-testid="reply-execution-reason" className="break-words text-ink">
-                  {safeReason}
-                </dd>
-              </div>
-            )}
-          </dl>
+          {hasDetails && (
+            <dl className="space-y-1">
+              {sourceLabel && (
+                <div className="flex items-baseline justify-between gap-3">
+                  <dt className="shrink-0 text-ink-tertiary">{tLifecycle("execution.source")}</dt>
+                  <dd data-testid="reply-execution-source" className="text-right text-ink">
+                    {sourceLabel}
+                  </dd>
+                </div>
+              )}
+              {durationLabel && (
+                <div className="flex items-baseline justify-between gap-3">
+                  <dt className="shrink-0 text-ink-tertiary">{tLifecycle("execution.duration")}</dt>
+                  <dd data-testid="reply-execution-duration" className="font-mono text-right text-ink">
+                    {durationLabel}
+                  </dd>
+                </div>
+              )}
+              {ttftLabel && (
+                <div className="flex items-baseline justify-between gap-3">
+                  <dt className="shrink-0 text-ink-tertiary">{tLifecycle("execution.ttft")}</dt>
+                  <dd data-testid="reply-execution-ttft" className="font-mono text-right text-ink">
+                    {ttftLabel}
+                  </dd>
+                </div>
+              )}
+              {tokenSummary && (
+                <div className="flex items-baseline justify-between gap-3">
+                  <dt className="shrink-0 text-ink-tertiary">{tLifecycle("execution.tokens")}</dt>
+                  <dd data-testid="reply-execution-tokens" className="font-mono text-right text-ink">
+                    {tokenSummary}
+                  </dd>
+                </div>
+              )}
+              {safeReason && (
+                <div className="flex flex-col gap-0.5 pt-1 border-t border-hairline/40">
+                  <dt className="text-ink-tertiary">{tLifecycle("execution.reason")}</dt>
+                  <dd data-testid="reply-execution-reason" className="break-words text-ink">
+                    {safeReason}
+                  </dd>
+                </div>
+              )}
+            </dl>
+          )}
         </section>
       )}
     </div>
