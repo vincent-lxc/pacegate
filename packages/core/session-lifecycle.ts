@@ -190,35 +190,85 @@ const EvalCollectBodySchema = z.strictObject({
   execution: ExecutionTraceSummarySchema.optional(),
 });
 
+type RetryWithModelBody = z.infer<typeof RetryWithModelBodySchema>;
+type ToggleBody = z.infer<typeof ToggleBodySchema>;
+type ThreadActionBody = z.infer<typeof ThreadActionBodySchema>;
+
+const THREAD_ACTION_PATHS = new Set([
+  "/api/ext/session-lifecycle/skip-clarify",
+  "/api/ext/session-lifecycle/stop-isolated",
+  "/api/ext/session-lifecycle/abandon-isolated",
+  "/api/ext/session-lifecycle/accept-isolated",
+  "/api/ext/session-lifecycle/verify-isolated",
+  "/api/ext/session-lifecycle/undo-fresh",
+]);
+
+async function parseAuthorizedRetryBody(
+  deps: SessionLifecycleHostDeps,
+  ctx: Pick<ExtensionRouteArgs, "req" | "res" | "url" | "auth" | "json">,
+): Promise<RetryWithModelBody | null> {
+  const body = RetryWithModelBodySchema.safeParse(await deps.readBody(ctx.req, 8_192).catch(() => null));
+  if (!body.success) {
+    ctx.json(ctx.res, 400, { error: "Invalid retry payload." });
+    return null;
+  }
+  const queryBotId = ctx.url.searchParams.get("botId")?.trim() || undefined;
+  if (queryBotId && queryBotId !== body.data.botId) {
+    ctx.json(ctx.res, 400, { error: "Mismatched botId." });
+    return null;
+  }
+  const queryThreadId = ctx.url.searchParams.get("threadId")?.trim() || undefined;
+  if (queryThreadId && queryThreadId !== body.data.threadId) {
+    ctx.json(ctx.res, 400, { error: "Mismatched threadId." });
+    return null;
+  }
+  if (!deps.mayChat(ctx.auth, body.data.botId)) {
+    ctx.json(ctx.res, 403, { error: "Forbidden." });
+    return null;
+  }
+  return body.data;
+}
+
+function serializeRetryFailure(result: Extract<RetryReadOnlyReplyResult, { ok: false }>): {
+  status: 400 | 409;
+  payload: Record<string, unknown>;
+} {
+  return {
+    status: result.status === 400 ? 400 : 409,
+    payload: {
+      ok: false,
+      error: result.error,
+      ...(result.code ? { code: result.code } : {}),
+      ...(result.reasons ? { reasons: result.reasons } : {}),
+      ...(result.blockingTools ? { blockingTools: result.blockingTools } : {}),
+    },
+  };
+}
+
+function resolveRetryCatchError(err: unknown): { status: 400 | 409 | 500; message: string } {
+  const rawStatus = err && typeof err === "object" && "status" in err ? err.status : undefined;
+  const status = rawStatus === 400 || rawStatus === 409 ? rawStatus : 500;
+  const hasMessage = err instanceof Error && Boolean(err.message);
+  const message = status !== 500 && hasMessage ? err.message : "Failed to retry reply with selected model.";
+  return { status, message };
+}
+
 async function handleRetryWithModelRoute(
   deps: SessionLifecycleHostDeps,
   ctx: Pick<ExtensionRouteArgs, "req" | "res" | "url" | "auth" | "json">,
 ): Promise<boolean> {
-  const body = RetryWithModelBodySchema.safeParse(await deps.readBody(ctx.req, 8_192).catch(() => null));
-  if (!body.success) return ctx.json(ctx.res, 400, { error: "Invalid retry payload." });
-
-  const queryBotId = ctx.url.searchParams.get("botId")?.trim() || undefined;
-  if (queryBotId && queryBotId !== body.data.botId) {
-    return ctx.json(ctx.res, 400, { error: "Mismatched botId." });
-  }
-  const queryThreadId = ctx.url.searchParams.get("threadId")?.trim() || undefined;
-  if (queryThreadId && queryThreadId !== body.data.threadId) {
-    return ctx.json(ctx.res, 400, { error: "Mismatched threadId." });
-  }
-  if (!deps.mayChat(ctx.auth, body.data.botId)) {
-    return ctx.json(ctx.res, 403, { error: "Forbidden." });
-  }
+  const payload = await parseAuthorizedRetryBody(deps, ctx);
+  if (!payload) return true;
   if (!deps.retryReadOnlyReply) {
     return ctx.json(ctx.res, 501, { error: "Read-only retry with model is not supported by this host." });
   }
-
   try {
     const result = await deps.retryReadOnlyReply({
-      botId: body.data.botId,
-      threadId: body.data.threadId,
-      messageId: body.data.messageId,
-      modelSelection: body.data.modelSelection,
-      ...(body.data.routeKey ? { routeKey: body.data.routeKey } : {}),
+      botId: payload.botId,
+      threadId: payload.threadId,
+      messageId: payload.messageId,
+      modelSelection: payload.modelSelection,
+      ...(payload.routeKey ? { routeKey: payload.routeKey } : {}),
       auth: ctx.auth,
     });
     if (result.ok) {
@@ -230,24 +280,147 @@ async function handleRetryWithModelRoute(
         branchCreated: true,
       });
     }
-    const status = result.status === 400 ? 400 : 409;
-    return ctx.json(ctx.res, status, {
-      ok: false,
-      error: result.error,
-      ...(result.code ? { code: result.code } : {}),
-      ...(result.reasons ? { reasons: result.reasons } : {}),
-      ...(result.blockingTools ? { blockingTools: result.blockingTools } : {}),
-    });
+    const failure = serializeRetryFailure(result);
+    return ctx.json(ctx.res, failure.status, failure.payload);
   } catch (err) {
-    const statusCode =
-      err && typeof err === "object" && "status" in err && (err.status === 400 || err.status === 409)
-        ? err.status
-        : 500;
-    const message =
-      statusCode !== 500 && err instanceof Error && err.message
-        ? err.message
-        : "Failed to retry reply with selected model.";
-    return ctx.json(ctx.res, statusCode, { ok: false, error: message });
+    const { status, message } = resolveRetryCatchError(err);
+    return ctx.json(ctx.res, status, { ok: false, error: message });
+  }
+}
+
+function handleStateRoute(
+  deps: SessionLifecycleHostDeps,
+  store: SessionLifecycleStore,
+  engine: SessionLifecycleEngine,
+  ctx: Pick<ExtensionRouteArgs, "res" | "url" | "json">,
+): boolean {
+  const threadId = ctx.url.searchParams.get("threadId")?.trim() || undefined;
+  const botId = ctx.url.searchParams.get("botId")?.trim() || (threadId ? deps.botIdForMainThread(threadId) : undefined);
+  let snapshot: ThreadLifecycleSnapshot | undefined;
+  if (threadId) {
+    snapshot = botId ? engine.reconcileDeadWorker(botId, threadId) : store.getThread(threadId);
+  }
+  return ctx.json(ctx.res, 200, {
+    toggles: store.getToggles(),
+    metrics: store.getMetrics(),
+    ...(botId ? { botId, botEnabled: store.isBotEnabled(botId) } : {}),
+    ...(snapshot ? { snapshot } : {}),
+  });
+}
+
+function resolveToggleTarget(
+  deps: SessionLifecycleHostDeps,
+  body: ToggleBody,
+  url: URL,
+): { botId?: string; threadId?: string; error?: string } {
+  const queryBotId = url.searchParams.get("botId")?.trim() || undefined;
+  if (queryBotId && body.botId && queryBotId !== body.botId) {
+    return { error: "Mismatched botId." };
+  }
+  const threadId = body.threadId ?? (url.searchParams.get("threadId")?.trim() || undefined);
+  let botId = body.botId ?? queryBotId;
+  if (!botId && threadId) {
+    botId = deps.botIdForMainThread(threadId);
+    if (!botId) return { error: "Unknown threadId for bot toggle." };
+  }
+  return { botId, threadId };
+}
+
+function handleBotToggle(
+  deps: SessionLifecycleHostDeps,
+  store: SessionLifecycleStore,
+  engine: SessionLifecycleEngine,
+  target: { botId: string; threadId?: string },
+  enabled: unknown,
+  ctx: Pick<ExtensionRouteArgs, "res" | "auth" | "json">,
+): boolean {
+  if (!deps.mayChat(ctx.auth, target.botId)) return ctx.json(ctx.res, 403, { error: "Forbidden." });
+  if (typeof enabled !== "boolean") {
+    return ctx.json(ctx.res, 400, { error: "Missing boolean enabled flag for bot toggle." });
+  }
+  const botEnabled = store.setBotEnabled(target.botId, enabled);
+  if (!botEnabled && target.threadId && store.getThread(target.threadId).phase === "clarifying") {
+    engine.skipClarify(target.threadId);
+  }
+  if (target.threadId) {
+    deps.broadcastLifecycle({
+      type: "lifecycle.bot_toggle",
+      threadId: target.threadId,
+      botId: target.botId,
+      botEnabled,
+    });
+  }
+  return ctx.json(ctx.res, 200, { toggles: store.getToggles(), botId: target.botId, botEnabled });
+}
+
+async function handleToggleRoute(
+  deps: SessionLifecycleHostDeps,
+  store: SessionLifecycleStore,
+  engine: SessionLifecycleEngine,
+  ctx: Pick<ExtensionRouteArgs, "req" | "res" | "url" | "auth" | "json">,
+): Promise<boolean> {
+  const body = ToggleBodySchema.safeParse(await deps.readBody(ctx.req, 4_096).catch(() => null));
+  if (!body.success) return ctx.json(ctx.res, 400, { error: "Invalid toggle payload." });
+
+  const target = resolveToggleTarget(deps, body.data, ctx.url);
+  if (target.error) return ctx.json(ctx.res, 400, { error: target.error });
+  if (target.botId) {
+    return handleBotToggle(
+      deps,
+      store,
+      engine,
+      { botId: target.botId, threadId: target.threadId },
+      body.data.enabled,
+      ctx,
+    );
+  }
+  if (!deps.isOwnerOrAdmin(ctx.auth)) return ctx.json(ctx.res, 403, { error: "Forbidden." });
+  const { botId: _botId, threadId: _threadId, ...globalPatch } = body.data;
+  const toggles: SessionLifecycleToggles = store.updateToggles(globalPatch);
+  return ctx.json(ctx.res, 200, { toggles });
+}
+
+async function parseAuthorizedThreadAction(
+  deps: SessionLifecycleHostDeps,
+  ctx: Pick<ExtensionRouteArgs, "req" | "res" | "auth" | "json">,
+): Promise<ThreadActionBody | null> {
+  const body = ThreadActionBodySchema.safeParse(await deps.readBody(ctx.req, 4_096).catch(() => null));
+  if (!body.success) {
+    ctx.json(ctx.res, 400, { error: "Invalid thread payload." });
+    return null;
+  }
+  if (!deps.mayChat(ctx.auth, body.data.botId)) {
+    ctx.json(ctx.res, 403, { error: "Forbidden." });
+    return null;
+  }
+  return body.data;
+}
+
+async function handleThreadActionRoute(
+  deps: SessionLifecycleHostDeps,
+  engine: SessionLifecycleEngine,
+  path: string,
+  ctx: Pick<ExtensionRouteArgs, "req" | "res" | "auth" | "json">,
+): Promise<boolean> {
+  const payload = await parseAuthorizedThreadAction(deps, ctx);
+  if (!payload) return true;
+  switch (path) {
+    case "/api/ext/session-lifecycle/skip-clarify":
+      return ctx.json(ctx.res, 200, { snapshot: engine.skipClarify(payload.threadId) });
+    case "/api/ext/session-lifecycle/stop-isolated":
+      return ctx.json(ctx.res, 200, { snapshot: await engine.stopIsolated(payload.botId, payload.threadId) });
+    case "/api/ext/session-lifecycle/abandon-isolated":
+      return ctx.json(ctx.res, 200, { snapshot: engine.abandonIsolated(payload.botId, payload.threadId) });
+    case "/api/ext/session-lifecycle/accept-isolated":
+      return ctx.json(ctx.res, 200, { snapshot: engine.acceptIsolated(payload.botId, payload.threadId) });
+    case "/api/ext/session-lifecycle/verify-isolated":
+      return ctx.json(ctx.res, 200, { snapshot: await engine.reverifyIsolated(payload.botId, payload.threadId) });
+    case "/api/ext/session-lifecycle/undo-fresh": {
+      const result = await engine.undoAutoFresh(payload.botId, payload.threadId);
+      return ctx.json(ctx.res, result.ok ? 200 : 409, result);
+    }
+    default:
+      return false;
   }
 }
 
@@ -424,121 +597,29 @@ export function createSessionLifecycle(deps: SessionLifecycleHostDeps) {
       if (!path.startsWith("/api/ext/session-lifecycle/") && !path.startsWith("/api/ext/feature-eval/")) {
         return false;
       }
-
-      if (path === "/api/ext/session-lifecycle/state" && method === "GET") {
-        const threadId = url.searchParams.get("threadId")?.trim() || undefined;
-        const botId = url.searchParams.get("botId")?.trim() || (threadId ? deps.botIdForMainThread(threadId) : undefined);
-        let snapshot: ThreadLifecycleSnapshot | undefined;
-        if (threadId) {
-          snapshot = botId ? engine.reconcileDeadWorker(botId, threadId) : store.getThread(threadId);
+      if (method === "GET") {
+        if (path === "/api/ext/session-lifecycle/state") {
+          return handleStateRoute(deps, store, engine, { res, url, json });
         }
-        return json(res, 200, {
-          toggles: store.getToggles(),
-          metrics: store.getMetrics(),
-          ...(botId ? { botId, botEnabled: store.isBotEnabled(botId) } : {}),
-          ...(snapshot ? { snapshot } : {}),
-        });
-      }
-
-      if (path === "/api/ext/session-lifecycle/toggle" && method === "POST") {
-        const body = ToggleBodySchema.safeParse(await deps.readBody(req, 4_096).catch(() => null));
-        if (!body.success) return json(res, 400, { error: "Invalid toggle payload." });
-        const queryBotId = url.searchParams.get("botId")?.trim() || undefined;
-        if (queryBotId && body.data.botId && queryBotId !== body.data.botId) {
-          return json(res, 400, { error: "Mismatched botId." });
+        if (path === "/api/ext/feature-eval/assignments") {
+          const force = url.searchParams.get("refresh") === "1";
+          return json(res, 200, { assignments: await evalClient.getAssignments(force) });
         }
-        const effectiveThreadId = body.data.threadId ?? (url.searchParams.get("threadId")?.trim() || undefined);
-        let effectiveBotId = body.data.botId ?? queryBotId;
-        if (!effectiveBotId && effectiveThreadId) {
-          effectiveBotId = deps.botIdForMainThread(effectiveThreadId);
-          if (!effectiveBotId) {
-            return json(res, 400, { error: "Unknown threadId for bot toggle." });
-          }
-        }
-        if (effectiveBotId) {
-          if (!deps.mayChat(auth, effectiveBotId)) return json(res, 403, { error: "Forbidden." });
-          if (typeof body.data.enabled !== "boolean") {
-            return json(res, 400, { error: "Missing boolean enabled flag for bot toggle." });
-          }
-          const botEnabled = store.setBotEnabled(effectiveBotId, body.data.enabled);
-          if (!botEnabled && effectiveThreadId && store.getThread(effectiveThreadId).phase === "clarifying") {
-            engine.skipClarify(effectiveThreadId);
-          }
-          if (effectiveThreadId) {
-            deps.broadcastLifecycle({
-              type: "lifecycle.bot_toggle",
-              threadId: effectiveThreadId,
-              botId: effectiveBotId,
-              botEnabled,
-            });
-          }
-          return json(res, 200, { toggles: store.getToggles(), botId: effectiveBotId, botEnabled });
-        }
-        if (!deps.isOwnerOrAdmin(auth)) return json(res, 403, { error: "Forbidden." });
-        const { botId: _botId, threadId: _threadId, ...globalPatch } = body.data;
-        const toggles: SessionLifecycleToggles = store.updateToggles(globalPatch);
-        return json(res, 200, { toggles });
+        return false;
       }
-
-      if (path === "/api/ext/session-lifecycle/skip-clarify" && method === "POST") {
-        const body = ThreadActionBodySchema.safeParse(await deps.readBody(req, 4_096).catch(() => null));
-        if (!body.success) return json(res, 400, { error: "Invalid thread payload." });
-        if (!deps.mayChat(auth, body.data.botId)) return json(res, 403, { error: "Forbidden." });
-        return json(res, 200, { snapshot: engine.skipClarify(body.data.threadId) });
+      if (method !== "POST") return false;
+      if (path === "/api/ext/session-lifecycle/toggle") {
+        return handleToggleRoute(deps, store, engine, { req, res, url, auth, json });
       }
-
-      if (path === "/api/ext/session-lifecycle/stop-isolated" && method === "POST") {
-        const body = ThreadActionBodySchema.safeParse(await deps.readBody(req, 4_096).catch(() => null));
-        if (!body.success) return json(res, 400, { error: "Invalid thread payload." });
-        if (!deps.mayChat(auth, body.data.botId)) return json(res, 403, { error: "Forbidden." });
-        const snapshot = await engine.stopIsolated(body.data.botId, body.data.threadId);
-        return json(res, 200, { snapshot });
+      if (THREAD_ACTION_PATHS.has(path)) {
+        return handleThreadActionRoute(deps, engine, path, { req, res, auth, json });
       }
-
-      if (path === "/api/ext/session-lifecycle/abandon-isolated" && method === "POST") {
-        const body = ThreadActionBodySchema.safeParse(await deps.readBody(req, 4_096).catch(() => null));
-        if (!body.success) return json(res, 400, { error: "Invalid thread payload." });
-        if (!deps.mayChat(auth, body.data.botId)) return json(res, 403, { error: "Forbidden." });
-        return json(res, 200, { snapshot: engine.abandonIsolated(body.data.botId, body.data.threadId) });
-      }
-
-      if (path === "/api/ext/session-lifecycle/accept-isolated" && method === "POST") {
-        const body = ThreadActionBodySchema.safeParse(await deps.readBody(req, 4_096).catch(() => null));
-        if (!body.success) return json(res, 400, { error: "Invalid thread payload." });
-        if (!deps.mayChat(auth, body.data.botId)) return json(res, 403, { error: "Forbidden." });
-        return json(res, 200, { snapshot: engine.acceptIsolated(body.data.botId, body.data.threadId) });
-      }
-
-      if (path === "/api/ext/session-lifecycle/verify-isolated" && method === "POST") {
-        const body = ThreadActionBodySchema.safeParse(await deps.readBody(req, 4_096).catch(() => null));
-        if (!body.success) return json(res, 400, { error: "Invalid thread payload." });
-        if (!deps.mayChat(auth, body.data.botId)) return json(res, 403, { error: "Forbidden." });
-        const snapshot = await engine.reverifyIsolated(body.data.botId, body.data.threadId);
-        return json(res, 200, { snapshot });
-      }
-
-      if (path === "/api/ext/session-lifecycle/undo-fresh" && method === "POST") {
-        const body = ThreadActionBodySchema.safeParse(await deps.readBody(req, 4_096).catch(() => null));
-        if (!body.success) return json(res, 400, { error: "Invalid thread payload." });
-        if (!deps.mayChat(auth, body.data.botId)) return json(res, 403, { error: "Forbidden." });
-        const result = await engine.undoAutoFresh(body.data.botId, body.data.threadId);
-        return json(res, result.ok ? 200 : 409, result);
-      }
-
-      if (path === SESSION_LIFECYCLE_RETRY_WITH_MODEL_PATH && method === "POST") {
+      if (path === SESSION_LIFECYCLE_RETRY_WITH_MODEL_PATH) {
         return handleRetryWithModelRoute(deps, { req, res, url, auth, json });
       }
-
-      if (path === "/api/ext/feature-eval/assignments" && method === "GET") {
-        const force = url.searchParams.get("refresh") === "1";
-        const assignments = await evalClient.getAssignments(force);
-        return json(res, 200, { assignments });
-      }
-
-      if (path === "/api/ext/feature-eval/feedback" && method === "POST") {
+      if (path === "/api/ext/feature-eval/feedback") {
         return handleFeatureEvalFeedbackRoute(deps, store, evalClient, { req, res, auth, json });
       }
-
       return false;
     },
   };

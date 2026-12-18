@@ -128,9 +128,8 @@ export function ReplyExecutionBadge({
         <span>{label}</span>
       </button>
       {open && (
-        <div
+        <section
           id={detailsId}
-          role="region"
           aria-label={tLifecycle("execution.detailsTitle")}
           data-testid="reply-execution-details"
           className="mt-1.5 min-w-[220px] max-w-[340px] rounded-xl border border-hairline/60 bg-panel/95 px-3 py-2 text-[11px] text-ink-secondary shadow-lg"
@@ -181,7 +180,7 @@ export function ReplyExecutionBadge({
               </div>
             )}
           </dl>
-        </div>
+        </section>
       )}
     </div>
   );

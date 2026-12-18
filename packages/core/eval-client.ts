@@ -48,53 +48,67 @@ function sanitizeExecutionSummaryForEval(
   });
 }
 
+function sanitizeAutoRouteRecord(
+  autoRoute: NonNullable<ThreadLifecycleSnapshot["lastDecision"]>["autoRoute"],
+  forbiddenIdPrefixes?: readonly string[],
+): Record<string, unknown> | undefined {
+  if (!autoRoute) return undefined;
+  const nextAutoRoute: Record<string, unknown> = { ...autoRoute };
+  const autoDecisionId = sanitizeTraceId(autoRoute.decisionId, {
+    maxLength: 128,
+    forbiddenPrefixes: forbiddenIdPrefixes,
+  });
+  const autoRouteKey = sanitizeTraceId(autoRoute.routeKey, {
+    maxLength: 256,
+    forbiddenPrefixes: forbiddenIdPrefixes,
+  });
+  if (autoDecisionId) {
+    nextAutoRoute.decisionId = autoDecisionId;
+  } else {
+    delete nextAutoRoute.decisionId;
+  }
+  if (autoRouteKey) {
+    nextAutoRoute.routeKey = autoRouteKey;
+  } else {
+    delete nextAutoRoute.routeKey;
+  }
+  return nextAutoRoute;
+}
+
+function buildFallbackDecisionRecord(
+  safeDecisionId: string | undefined,
+  safeExecution: ExecutionTraceSummary | undefined,
+): Record<string, unknown> | null {
+  const record: Record<string, unknown> = {
+    ...(safeDecisionId ? { decisionId: safeDecisionId } : {}),
+    ...(safeExecution?.routeKey ? { routeKey: safeExecution.routeKey } : {}),
+    ...(safeExecution?.selectionSource ? { selectionSource: safeExecution.selectionSource } : {}),
+    ...(safeExecution?.strategy ? { strategy: safeExecution.strategy } : {}),
+  };
+  return Object.keys(record).length > 0 ? record : null;
+}
+
 function buildEvalDecisionRecord(
   lastDecision: ThreadLifecycleSnapshot["lastDecision"],
   safeDecisionId: string | undefined,
   safeExecution: ExecutionTraceSummary | undefined,
   forbiddenIdPrefixes?: readonly string[],
 ): Record<string, unknown> | null {
-  if (lastDecision) {
-    const cloned: Record<string, unknown> = { ...lastDecision };
-    if (lastDecision.autoRoute) {
-      const nextAutoRoute: Record<string, unknown> = { ...lastDecision.autoRoute };
-      const autoDecisionId = sanitizeTraceId(lastDecision.autoRoute.decisionId, {
-        maxLength: 128,
-        forbiddenPrefixes: forbiddenIdPrefixes,
-      });
-      const autoRouteKey = sanitizeTraceId(lastDecision.autoRoute.routeKey, {
-        maxLength: 256,
-        forbiddenPrefixes: forbiddenIdPrefixes,
-      });
-      if (autoDecisionId) {
-        nextAutoRoute.decisionId = autoDecisionId;
-      } else {
-        delete nextAutoRoute.decisionId;
-      }
-      if (autoRouteKey) {
-        nextAutoRoute.routeKey = autoRouteKey;
-      } else {
-        delete nextAutoRoute.routeKey;
-      }
-      cloned.autoRoute = nextAutoRoute;
-    }
-    if (safeDecisionId) {
-      cloned.decisionId = safeDecisionId;
-    }
-    if (safeExecution?.routeKey && cloned.routeKey === undefined) {
-      cloned.routeKey = safeExecution.routeKey;
-    }
-    return cloned;
+  if (!lastDecision) {
+    return buildFallbackDecisionRecord(safeDecisionId, safeExecution);
   }
-  if (safeDecisionId || safeExecution?.routeKey || safeExecution?.selectionSource || safeExecution?.strategy) {
-    return {
-      ...(safeDecisionId ? { decisionId: safeDecisionId } : {}),
-      ...(safeExecution?.routeKey ? { routeKey: safeExecution.routeKey } : {}),
-      ...(safeExecution?.selectionSource ? { selectionSource: safeExecution.selectionSource } : {}),
-      ...(safeExecution?.strategy ? { strategy: safeExecution.strategy } : {}),
-    };
+  const cloned: Record<string, unknown> = { ...lastDecision };
+  const nextAutoRoute = sanitizeAutoRouteRecord(lastDecision.autoRoute, forbiddenIdPrefixes);
+  if (nextAutoRoute) {
+    cloned.autoRoute = nextAutoRoute;
   }
-  return null;
+  if (safeDecisionId) {
+    cloned.decisionId = safeDecisionId;
+  }
+  if (safeExecution?.routeKey && cloned.routeKey === undefined) {
+    cloned.routeKey = safeExecution.routeKey;
+  }
+  return cloned;
 }
 
 export interface EvalClientDeps {
