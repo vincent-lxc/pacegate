@@ -13,6 +13,9 @@ export interface TelemetryBucketSummary {
   overthinking: number;
   underthinking: number;
   totalDurationMs: number;
+  cascaded?: number;
+  cascadeSucceeded?: number;
+  cascadeAwaitingAcceptance?: number;
 }
 
 function isSuccessOutcome(outcome: HarnessTelemetryEvent["outcome"]): boolean {
@@ -25,6 +28,23 @@ function isReworkOutcome(outcome: HarnessTelemetryEvent["outcome"]): boolean {
 
 function isInfraFailureEvent(event: HarnessTelemetryEvent): boolean {
   return event.outcome === "failed" && event.failureKind === "infra";
+}
+
+function isTerminalCascadeSuccessEvent(event: HarnessTelemetryEvent): boolean {
+  if ((event.cascadeHops ?? 0) <= 0) return false;
+  return (
+    event.outcome === "completed" ||
+    event.outcome === "accepted" ||
+    (event.outcome === "verified_pass" && event.action !== "await_acceptance")
+  );
+}
+
+function isCascadeAwaitingAcceptanceEvent(event: HarnessTelemetryEvent): boolean {
+  return (
+    (event.cascadeHops ?? 0) > 0 &&
+    event.outcome === "verified_pass" &&
+    event.action === "await_acceptance"
+  );
 }
 
 /** Records anonymized outcome & OptimalThinkingBench counters in KV (zero user prompt data). */
@@ -40,8 +60,11 @@ export async function recordHarnessTelemetry(
       model: event.model,
       effort: event.effort ?? null,
       difficulty: event.difficulty ?? null,
+      action: event.action,
       outcome: event.outcome,
       failureKind: event.failureKind ?? null,
+      cascadeHops: event.cascadeHops ?? 0,
+      cascadedFromTier: event.cascadedFromTier ?? null,
       thinkingBalance: event.thinkingBalance ?? null,
       durationMs: event.durationMs ?? null,
       cacheHitRatio: event.cacheHitRatio ?? null,
@@ -53,6 +76,11 @@ export async function recordHarnessTelemetry(
   const key = `harness:telemetry:${day}:${event.driverKind}:${event.model}:${event.effort ?? "default"}`;
   try {
     const existing = (await kv.get(key, "json")) as Partial<TelemetryBucketSummary> | null;
+    const cascaded = (existing?.cascaded ?? 0) + (event.action === "cascade_escalate" ? 1 : 0);
+    const cascadeSucceeded =
+      (existing?.cascadeSucceeded ?? 0) + (isTerminalCascadeSuccessEvent(event) ? 1 : 0);
+    const cascadeAwaitingAcceptance =
+      (existing?.cascadeAwaitingAcceptance ?? 0) + (isCascadeAwaitingAcceptanceEvent(event) ? 1 : 0);
     const next: TelemetryBucketSummary = {
       total: (existing?.total ?? 0) + 1,
       completed: (existing?.completed ?? 0) + (isSuccessOutcome(event.outcome) ? 1 : 0),
@@ -66,6 +94,9 @@ export async function recordHarnessTelemetry(
       overthinking: (existing?.overthinking ?? 0) + (event.thinkingBalance === "overthinking" ? 1 : 0),
       underthinking: (existing?.underthinking ?? 0) + (event.thinkingBalance === "underthinking" ? 1 : 0),
       totalDurationMs: (existing?.totalDurationMs ?? 0) + Math.round(event.durationMs ?? 0),
+      ...(cascaded > 0 ? { cascaded } : {}),
+      ...(cascadeSucceeded > 0 ? { cascadeSucceeded } : {}),
+      ...(cascadeAwaitingAcceptance > 0 ? { cascadeAwaitingAcceptance } : {}),
     };
     await kv.put(key, JSON.stringify(next), { expirationTtl: 14 * 86_400 });
   } catch {

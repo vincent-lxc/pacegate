@@ -12,6 +12,7 @@ import {
   ROUTE_SELECTION_SOURCES,
   buildExecutionTraceSummary,
   sanitizeTraceId,
+  stripForbiddenPrefixTokens,
   type ExecutionTraceSummary,
 } from "../shared/execution-trace.ts";
 import type { BriefExchange } from "./readonly-policy.ts";
@@ -299,6 +300,9 @@ export class FeatureEvalClient {
 
     const { contextMode, capturedContext, ...rest } = parsed.data;
     const redactedContext = redactSensitivePayload(capturedContext) as Record<string, unknown>;
+    delete redactedContext.handoffBrief;
+    delete redactedContext.fileExcerpts;
+    delete redactedContext.diffStatSummary;
     if (contextMode === "metadata_only") {
       delete redactedContext.exchanges;
       delete redactedContext.recentExchanges;
@@ -377,6 +381,21 @@ export function collectSessionLifecycleContext(input: {
     input.forbiddenIdPrefixes,
   );
 
+  const isolatedTask = input.snapshot.isolatedTask;
+  const safeCascadeReason = isolatedTask?.cascadeReason
+    ? sanitizeTextForEval(stripForbiddenPrefixTokens(isolatedTask.cascadeReason, input.forbiddenIdPrefixes))
+        .trim()
+        .slice(0, 160)
+    : undefined;
+  const cascadeMeta =
+    isolatedTask && typeof isolatedTask.cascadeHops === "number" && isolatedTask.cascadeHops > 0
+      ? {
+          cascadeHops: isolatedTask.cascadeHops,
+          ...(isolatedTask.cascadedFromTier ? { cascadedFromTier: isolatedTask.cascadedFromTier } : {}),
+          ...(safeCascadeReason ? { cascadeReason: safeCascadeReason } : {}),
+        }
+      : undefined;
+
   const base: Record<string, unknown> = {
     meta: {
       appVersion: sanitizeTextForEval(input.appVersion ?? "").trim() || "unknown",
@@ -393,8 +412,9 @@ export function collectSessionLifecycleContext(input: {
       phase: input.snapshot.phase,
       clarifyingRounds: input.snapshot.clarifyingRounds,
       turnsSinceFreshOrCompact: input.snapshot.turnsSinceFreshOrCompact,
-      isolatedStatus: input.snapshot.isolatedTask?.status ?? null,
+      isolatedStatus: isolatedTask?.status ?? null,
       autoFreshUndone: input.snapshot.autoFresh?.undone ?? null,
+      ...cascadeMeta,
     },
     decision: decisionRecord,
     contextStats: {

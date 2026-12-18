@@ -424,7 +424,13 @@ function clampProb(v: unknown, fallback = 0): number {
  * - Layer 2: Host own lightweight fallback
  */
 export class SessionLifecycleJudgeClient {
-  private cachedCap: { key: string; available: boolean; harnessDecide: boolean; fetchedAt: number } | null = null;
+  private cachedCap: {
+    key: string;
+    available: boolean;
+    harnessDecide: boolean;
+    statefulCascade: boolean;
+    fetchedAt: number;
+  } | null = null;
   private cachedPolicy: { key: string; bundle: HarnessPolicyBundle; fetchedAt: number } | null = null;
   private breakerUntil = 0;
   private consecutiveFailures = 0;
@@ -494,9 +500,11 @@ export class SessionLifecycleJudgeClient {
         signal: AbortSignal.timeout(2_000),
       });
       let harnessDecide = res.ok;
-      let data: { available?: unknown } | undefined;
+      let data: { available?: unknown; features?: { statefulCascade?: unknown } } | undefined;
       if (res.ok) {
-        data = (await res.json().catch(() => undefined)) as { available?: unknown } | undefined;
+        data = (await res.json().catch(() => undefined)) as
+          | { available?: unknown; features?: { statefulCascade?: unknown } }
+          | undefined;
       }
       if (this.legacyEnabled() && (res.status === 404 || (res.ok && typeof data?.available !== "boolean"))) {
         harnessDecide = false;
@@ -504,14 +512,19 @@ export class SessionLifecycleJudgeClient {
           headers: { authorization: `Bearer ${token}` },
           signal: AbortSignal.timeout(2_000),
         });
-        data = res.ok ? ((await res.json().catch(() => undefined)) as { available?: unknown } | undefined) : undefined;
+        data = res.ok
+          ? ((await res.json().catch(() => undefined)) as
+              | { available?: unknown; features?: { statefulCascade?: unknown } }
+              | undefined)
+          : undefined;
       }
       if (!res.ok) {
-        this.cachedCap = { key, available: false, harnessDecide: false, fetchedAt: now };
+        this.cachedCap = { key, available: false, harnessDecide: false, statefulCascade: false, fetchedAt: now };
         return false;
       }
       const available = data?.available === true;
-      this.cachedCap = { key, available, harnessDecide, fetchedAt: now };
+      const statefulCascade = available && harnessDecide && data?.features?.statefulCascade === true;
+      this.cachedCap = { key, available, harnessDecide, statefulCascade, fetchedAt: now };
       if (available && harnessDecide) {
         void this.refreshPolicy(base, token, key, now).catch(() => {});
       }
@@ -563,7 +576,13 @@ export class SessionLifecycleJudgeClient {
       const base = this.deps.gatewayBaseUrl()?.replace(/\/+$/, "") ?? "";
       const token = this.deps.gatewayToken()?.trim() ?? "";
       if (base && token) {
-        this.cachedCap = { key: `${base}::${token.slice(-12)}`, available: false, harnessDecide: false, fetchedAt: now };
+        this.cachedCap = {
+          key: `${base}::${token.slice(-12)}`,
+          available: false,
+          harnessDecide: false,
+          statefulCascade: false,
+          fetchedAt: now,
+        };
       }
       return;
     }
@@ -578,19 +597,44 @@ export class SessionLifecycleJudgeClient {
     }
   }
 
+  private supportsStatefulCascadeTelemetry(base: string, token: string): boolean {
+    const cap = this.cachedCap;
+    if (!cap) return false;
+    const key = `${base}::${token.slice(-12)}`;
+    if (cap.key !== key) return false;
+    if (this.now() - cap.fetchedAt >= CAPABILITIES_CACHE_TTL_MS) return false;
+    return cap.statefulCascade === true;
+  }
+
+  private async postTelemetry(gw: { base: string; token: string }, bodyPayload: HarnessTelemetryEvent): Promise<number> {
+    const res = await this.fetchFn()(`${gw.base}/harness/telemetry`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${gw.token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(bodyPayload),
+      signal: AbortSignal.timeout(1_500),
+    });
+    await res.body?.cancel().catch(() => {});
+    return res.status;
+  }
+
   async sendTelemetry(event: HarnessTelemetryEvent): Promise<void> {
     const gw = this.canUseGateway();
     if (!gw || !gw.useHarnessEndpoint) return;
+    const hasCascadeFields = event.cascadeHops !== undefined || event.cascadedFromTier !== undefined;
+    const supportsCascade = this.supportsStatefulCascadeTelemetry(gw.base, gw.token);
+    const { cascadeHops: _h, cascadedFromTier: _t, ...compatEvent } = event;
+    const initialPayload = !hasCascadeFields || supportsCascade ? event : compatEvent;
     try {
-      await this.fetchFn()(`${gw.base}/harness/telemetry`, {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${gw.token}`,
-          "content-type": "application/json",
-        },
-        body: JSON.stringify(event),
-        signal: AbortSignal.timeout(1_500),
-      });
+      const status = await this.postTelemetry(gw, initialPayload);
+      if (status === 400 && hasCascadeFields && supportsCascade) {
+        if (this.cachedCap && this.cachedCap.key === `${gw.base}::${gw.token.slice(-12)}`) {
+          this.cachedCap.statefulCascade = false;
+        }
+        await this.postTelemetry(gw, compatEvent);
+      }
     } catch {}
   }
 
@@ -659,8 +703,15 @@ export class SessionLifecycleJudgeClient {
           await res.body?.cancel().catch(() => {});
           if (this.cachedCap && this.cachedCap.key === key) {
             this.cachedCap.harnessDecide = false;
+            this.cachedCap.statefulCascade = false;
           } else {
-            this.cachedCap = { key, available: true, harnessDecide: false, fetchedAt: this.now() };
+            this.cachedCap = {
+              key,
+              available: true,
+              harnessDecide: false,
+              statefulCascade: false,
+              fetchedAt: this.now(),
+            };
           }
           res = await this.fetchFn()(`${gw.base}/systemone`, {
             method: "POST",
