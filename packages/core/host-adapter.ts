@@ -46,6 +46,8 @@ export function createPaceGateHost<TPass extends symbol>(input: {
     getRecentExchanges: adapter.getRecentExchanges,
     getMessageExecution: adapter.getMessageExecution,
     retryReadOnlyReply: adapter.retryReadOnlyReply,
+    getManagedRoutingConfig: adapter.getManagedRoutingConfig,
+    getLocalUsageSnapshots: adapter.getLocalUsageSnapshots,
     forbiddenEvalIdPrefixes: adapter.forbiddenEvalIdPrefixes,
     getThreadMeta: (botId, threadId) => adapter.getThreadContext(botId, threadId),
     getThreadRuntime: (botId, threadId) => adapter.getThreadContext(botId, threadId),
