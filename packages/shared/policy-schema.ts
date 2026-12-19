@@ -43,9 +43,7 @@ export function resolveCascadePolicy(verification?: VerificationPolicy): Cascade
   }
   return {
     ...parsed.data,
-    eligibleSourceTiers: parsed.data.eligibleSourceTiers.length
-      ? [...parsed.data.eligibleSourceTiers]
-      : [...DEFAULT_CASCADE_POLICY.eligibleSourceTiers],
+    eligibleSourceTiers: [...parsed.data.eligibleSourceTiers],
   };
 }
 

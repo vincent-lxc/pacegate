@@ -686,7 +686,7 @@ describe("pacegate-cloud Worker", () => {
       });
 
       const telemetryLogs = logSpy.mock.calls.filter((args) => args[0] === "[pacegate-telemetry]");
-      expect(telemetryLogs.length).toBe(4);
+      expect(telemetryLogs).toHaveLength(4);
       const firstLog = JSON.parse(String(telemetryLogs[0]?.[1])) as Record<string, unknown>;
       expect(firstLog).toMatchObject({
         action: "cascade_escalate",

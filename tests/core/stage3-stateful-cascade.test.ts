@@ -633,6 +633,9 @@ describe("Stage 3 Stateful Cascade core, handoff, telemetry & eval guards", () =
     expect(rbSnap.isolatedTask?.workerThreadId).toBe("w-1");
     expect(rbSnap.isolatedTask?.status).toBe("awaiting_fix");
     expect(rbSnap.isolatedTask?.verificationReport?.verdict).toBe("fail");
+    expect(hFailSpawn.interruptedWorkers).toContain("w-failed-2");
+    expect(hFailSpawn.deletedWorkers).toContain("w-failed-2");
+    expect(hFailSpawn.deletedWorkers).not.toContain("w-1");
     expect(hFailSpawn.sentTelemetry.some((e) => e.action === "cascade_escalate")).toBe(false);
 
     // Original baseline is preserved for manual reverify after w-1 fix!
@@ -807,5 +810,329 @@ describe("Stage 3 Stateful Cascade core, handoff, telemetry & eval guards", () =
     expect(sentCtx).not.toHaveProperty("handoffBrief");
     expect(sentCtx).not.toHaveProperty("fileExcerpts");
     expect(sentCtx).not.toHaveProperty("diffStatSummary");
+  });
+
+  it("cleans up orphaned workers on postCreateGen mismatch with null spawn, late onWorkerCreated, mismatched worker IDs, and spawn rejection (P1-1)", async () => {
+    // 1. postCreateGen mismatch when spawnEphemeralWorker returns null after onWorkerCreated.
+    let abandonEngine!: SessionLifecycleEngine;
+    const hNullMismatch = makeCascadeEngineHarness({
+      runtime: { model: "gpt-4.1" },
+      spawnEphemeralWorker: async (input) => {
+        if (input.brief.includes("[Stateful Cascade Handoff")) {
+          input.onWorkerCreated?.("w-orphan");
+          abandonEngine.abandonIsolated("b1", input.mainThreadId);
+          return null;
+        }
+        input.onWorkerCreated?.("w-1");
+        return { workerThreadId: "w-1" };
+      },
+    });
+    abandonEngine = hNullMismatch.engine;
+    await hNullMismatch.engine.beforeUserTurn({ botId: "b1", threadId: "th-null-race", text: "Create app.js" });
+    writeFileSync(join(hNullMismatch.workspaceDir, "app.js"), "const x = ;\n");
+    await hNullMismatch.engine.afterTurn({ botId: "b1", threadId: "w-1", ok: true, stopped: false, replyText: "Created app.js" });
+    expect(hNullMismatch.store.getThread("th-null-race").isolatedTask?.status).toBe("abandoned");
+    expect(hNullMismatch.interruptedWorkers).toContain("w-orphan");
+    expect(hNullMismatch.deletedWorkers).toContain("w-orphan");
+    expect(hNullMismatch.deletedWorkers).toContain("w-1");
+
+    // 2. Gen mismatch BEFORE onWorkerCreated fires, then spawn returns null.
+    let lateStopEngine!: SessionLifecycleEngine;
+    const hLateCreated = makeCascadeEngineHarness({
+      runtime: { model: "gpt-4.1" },
+      spawnEphemeralWorker: async (input) => {
+        if (input.brief.includes("[Stateful Cascade Handoff")) {
+          await lateStopEngine.stopIsolated("b1", input.mainThreadId);
+          input.onWorkerCreated?.("w-late");
+          return null;
+        }
+        input.onWorkerCreated?.("w-1");
+        return { workerThreadId: "w-1" };
+      },
+    });
+    lateStopEngine = hLateCreated.engine;
+    await hLateCreated.engine.beforeUserTurn({ botId: "b1", threadId: "th-late", text: "Create app.js" });
+    writeFileSync(join(hLateCreated.workspaceDir, "app.js"), "const x = ;\n");
+    await hLateCreated.engine.afterTurn({ botId: "b1", threadId: "w-1", ok: true, stopped: false, replyText: "Created app.js" });
+    expect(hLateCreated.store.getThread("th-late").isolatedTask?.status).toBe("stopped");
+    expect(hLateCreated.interruptedWorkers).toContain("w-late");
+    expect(hLateCreated.deletedWorkers).toContain("w-late");
+    expect(hLateCreated.deletedWorkers).not.toContain("w-1");
+
+    // 3. onWorkerCreated reports w-temp while spawn resolves to w-real (registeredWorkerId !== spawnedId).
+    const hMismatchId = makeCascadeEngineHarness({
+      runtime: { model: "gpt-4.1" },
+      spawnEphemeralWorker: async (input) => {
+        if (input.brief.includes("[Stateful Cascade Handoff")) {
+          input.onWorkerCreated?.("w-temp");
+          return { workerThreadId: "w-real" };
+        }
+        input.onWorkerCreated?.("w-1");
+        return { workerThreadId: "w-1" };
+      },
+    });
+    await hMismatchId.engine.beforeUserTurn({ botId: "b1", threadId: "th-id-diff", text: "Create app.js" });
+    writeFileSync(join(hMismatchId.workspaceDir, "app.js"), "const x = ;\n");
+    await hMismatchId.engine.afterTurn({ botId: "b1", threadId: "w-1", ok: true, stopped: false, replyText: "Created app.js" });
+    expect(hMismatchId.store.getThread("th-id-diff").isolatedTask?.workerThreadId).toBe("w-real");
+    expect(hMismatchId.interruptedWorkers).toContain("w-temp");
+    expect(hMismatchId.deletedWorkers).toContain("w-temp");
+    expect(hMismatchId.deletedWorkers).toContain("w-1");
+
+    // 4. spawnEphemeralWorker rejects after onWorkerCreated -> interrupts/deletes w-throw and rolls back cleanly.
+    const hThrow = makeCascadeEngineHarness({
+      runtime: { model: "gpt-4.1" },
+      spawnEphemeralWorker: async (input) => {
+        if (input.brief.includes("[Stateful Cascade Handoff")) {
+          input.onWorkerCreated?.("w-throw");
+          throw new Error("spawn boom");
+        }
+        input.onWorkerCreated?.("w-1");
+        return { workerThreadId: "w-1" };
+      },
+    });
+    await hThrow.engine.beforeUserTurn({ botId: "b1", threadId: "th-throw", text: "Create app.js" });
+    writeFileSync(join(hThrow.workspaceDir, "app.js"), "const x = ;\n");
+    await hThrow.engine.afterTurn({ botId: "b1", threadId: "w-1", ok: true, stopped: false, replyText: "Created app.js" });
+    const throwSnap = hThrow.store.getThread("th-throw");
+    expect(throwSnap.phase).toBe("awaiting_fix");
+    expect(throwSnap.isolatedTask?.workerThreadId).toBe("w-1");
+    expect(hThrow.interruptedWorkers).toContain("w-throw");
+    expect(hThrow.deletedWorkers).toContain("w-throw");
+    expect(hThrow.deletedWorkers).not.toContain("w-1");
+  });
+
+  it("resolves current model from unfiltered catalog when filterCascadeCandidates removes it or leaves one flagship (P1-2)", async () => {
+    // 1. Selector with 1 candidate left after excluding currentModel.
+    const singleFlagship = selectCascadeEscalationPolicy({
+      policy: DEFAULT_HARNESS_POLICY,
+      driverKind: "codex",
+      instanceId: "inst-openai-1",
+      currentModel: "gpt-4.1",
+      catalogModels: SAMPLE_CATALOG,
+      candidateModels: [{ id: "gpt-5", provider: "openai", tier: "flagship", effortLevels: ["low", "medium", "high"] }],
+    });
+    expect(singleFlagship?.toModel).toBe("gpt-5");
+    expect(singleFlagship?.fromTier).toBe("balanced");
+
+    // 2. Selector with 2 flagship candidates left after excluding currentModel prefers preferredForIsolated.
+    const policyWithPreferredFlagship: HarnessPolicyBundle = {
+      ...DEFAULT_HARNESS_POLICY,
+      models: DEFAULT_HARNESS_POLICY.models.map((m) =>
+        m.id === "gpt-5" ? { ...m, preferredForIsolated: true } : m,
+      ),
+    };
+    const twoFlagships = selectCascadeEscalationPolicy({
+      policy: policyWithPreferredFlagship,
+      driverKind: "codex",
+      instanceId: "inst-openai-1",
+      currentModel: "gpt-4.1",
+      catalogModels: SAMPLE_CATALOG,
+      candidateModels: [
+        { id: "gpt-5-alpha", provider: "openai", tier: "flagship", effortLevels: ["high"] },
+        { id: "gpt-5", provider: "openai", tier: "flagship", effortLevels: ["high"] },
+      ],
+    });
+    expect(twoFlagships?.toModel).toBe("gpt-5");
+
+    // 3. Engine with catalog-only unknown vendor/tier model where filter excludes currentModel leaving 1 flagship.
+    const acmeCatalog: readonly HarnessCatalogModel[] = [
+      { id: "acme-mid", provider: "acme", tier: "balanced", effortLevels: ["low", "medium", "high"] },
+      { id: "acme-pro", provider: "acme", tier: "flagship", effortLevels: ["low", "medium", "high"] },
+    ];
+    const hAcme = makeCascadeEngineHarness({
+      runtime: { model: "acme-mid", catalogModels: acmeCatalog },
+      filterCascadeCandidates: ({ candidates, currentModel }) =>
+        candidates.filter((c) => c.id !== currentModel && c.tier === "flagship"),
+    });
+    await hAcme.engine.beforeUserTurn({ botId: "b1", threadId: "th-acme", text: "Create app.js" });
+    writeFileSync(join(hAcme.workspaceDir, "app.js"), "const broken = ;\n");
+    await hAcme.engine.afterTurn({ botId: "b1", threadId: "w-1", ok: true, stopped: false, replyText: "Created app.js" });
+    const acmeSnap = hAcme.store.getThread("th-acme");
+    expect(acmeSnap.phase).toBe("executing_isolated");
+    expect(acmeSnap.isolatedTask?.workerThreadId).toBe("w-2");
+    expect(acmeSnap.isolatedTask?.routeModel).toBe("acme-pro");
+    expect(acmeSnap.isolatedTask?.cascadedFromTier).toBe("balanced");
+  });
+
+  it("preserves explicit empty eligibleSourceTiers as fail-closed across schema, selector, and engine (P1-3)", async () => {
+    const resolved = resolveCascadePolicy({
+      enabled: true,
+      checkpointMaxAutoFixRounds: 0,
+      fullSignoffMaxAutoFixRounds: 0,
+      fullSignoffMinConfidence: 0.55,
+      softRetainMs: 1_800_000,
+      verifierTimeoutMs: 45_000,
+      cascade: {
+        ...DEFAULT_CASCADE_POLICY,
+        eligibleSourceTiers: [],
+      },
+    });
+    expect(resolved.eligibleSourceTiers).toEqual([]);
+
+    const blocked = selectCascadeEscalationPolicy({
+      policy: DEFAULT_HARNESS_POLICY,
+      driverKind: "codex",
+      currentModel: "gpt-4.1",
+      catalogModels: SAMPLE_CATALOG,
+      eligibleSourceTiers: [],
+    });
+    expect(blocked).toBeNull();
+
+    const hEmpty = makeCascadeEngineHarness({
+      runtime: { model: "gpt-4.1" },
+      policy: makeStage3Policy({ eligibleSourceTiers: [] }, { checkpointMaxAutoFixRounds: 0 }),
+    });
+    await hEmpty.engine.beforeUserTurn({ botId: "b1", threadId: "th-empty-tiers", text: "Create app.js" });
+    writeFileSync(join(hEmpty.workspaceDir, "app.js"), "const broken = ;\n");
+    await hEmpty.engine.afterTurn({ botId: "b1", threadId: "w-1", ok: true, stopped: false, replyText: "Created app.js" });
+    expect(hEmpty.spawned).toHaveLength(1);
+    expect(hEmpty.store.getThread("th-empty-tiers").phase).toBe("awaiting_fix");
+  });
+
+  it("preserves failure-first excerpt order, planAnchor goal priority, and fail-before-warn check sorting (P2-1/P2-2/P2-3)", async () => {
+    const ws = tempDirs.makeTempDir();
+    writeFileSync(join(ws, "preview.html"), `<div>${"x".repeat(10_500)}</div>\n`);
+    writeFileSync(join(ws, "broken.ts"), "export const answer = ;\n");
+    writeFileSync(join(ws, "config.json"), '{"mode":"strict"}\n');
+    const baseline = await captureWorkspaceBaseline(ws);
+    writeFileSync(join(ws, "preview.html"), `<div>${"y".repeat(10_505)}</div>\n`);
+    writeFileSync(join(ws, "broken.ts"), "export const answer = 42;\n");
+    writeFileSync(join(ws, "config.json"), '{"mode":"updated"}\n');
+
+    const warnChecks = Array.from({ length: 10 }, (_, idx) => ({
+      id: `warn-${idx}`,
+      label: `Warning item ${idx}`,
+      category: "artifact" as const,
+      status: "warn" as const,
+    }));
+    const report: VerificationReport = {
+      tier: "checkpoint",
+      verdict: "fail",
+      round: 1,
+      maxAutoFixRounds: 0,
+      auditorProvider: "local",
+      summary: "Syntax and config errors",
+      checks: [
+        ...warnChecks,
+        { id: "fail-1", label: "Syntax error in broken.ts", category: "syntax", status: "fail", detail: "Unexpected token" },
+        { id: "fail-2", label: "Invalid value in config.json", category: "artifact", status: "fail" },
+      ],
+      gaps: ["Fix broken.ts and config.json"],
+      evaluatedAt: 1,
+    };
+    const card: IsolatedTaskCardState = {
+      mainThreadId: "th-pkt",
+      workerThreadId: "w-1",
+      brief: "Brief fallback text",
+      triggerText: "Trigger fallback text",
+      status: "verifying",
+      recentSteps: [],
+      updatedAt: 1,
+    };
+
+    const packet = await buildCascadeHandoffPacket({
+      hop: 1,
+      cwd: ws,
+      baseline,
+      fromModel: "gpt-4.1",
+      fromTier: "balanced",
+      toModel: "gpt-5",
+      toTier: "flagship",
+      card,
+      planAnchor: {
+        userRequirements: ["Build CSV export prv_token_1", "Support UTF-8 BOM"],
+        planText: "Plan details",
+        savedAtTurn: 1,
+        updatedAt: 1,
+      },
+      report,
+      acceptanceCriteria: ["CSV downloads cleanly"],
+      maxExcerptFiles: 3,
+      forbiddenIdPrefixes: ["prv_"],
+    });
+
+    // P2-1: failing code/json excerpts appear ahead of unrelated large preview.html.
+    expect(packet.fileExcerpts[0]?.path).toBe("broken.ts");
+    expect(packet.fileExcerpts[1]?.path).toBe("config.json");
+    // P2-2: planAnchor.userRequirements takes precedence over triggerText/brief and is sanitized.
+    expect(packet.originalUserGoal).toBe("Build CSV export; Support UTF-8 BOM");
+    // P2-3: fail items are strictly prioritized ahead of warn items before slicing to 10.
+    expect(packet.failedChecks).toHaveLength(10);
+    expect(packet.failedChecks[0]?.id).toBe("fail-1");
+    expect(packet.failedChecks[1]?.id).toBe("fail-2");
+    expect(packet.failedChecks[0]?.status).toBe("fail");
+    expect(packet.failedChecks[1]?.status).toBe("fail");
+    expect(packet.failedChecks[2]?.status).toBe("warn");
+  });
+
+  it("does not overwrite user abandon state when sendToWorker yields and returns false (P2-4)", async () => {
+    let sendRaceEngine!: SessionLifecycleEngine;
+    const hSendRace = makeCascadeEngineHarness({
+      runtime: { model: "gpt-4.1" },
+      policy: makeStage3Policy({}, { checkpointMaxAutoFixRounds: 1 }),
+      sendToWorker: async () => {
+        sendRaceEngine.abandonIsolated("b1", "th-send-race");
+        return false;
+      },
+    });
+    sendRaceEngine = hSendRace.engine;
+
+    await hSendRace.engine.beforeUserTurn({ botId: "b1", threadId: "th-send-race", text: "Create app.js" });
+    writeFileSync(join(hSendRace.workspaceDir, "app.js"), "const x = ;\n");
+    await hSendRace.engine.afterTurn({ botId: "b1", threadId: "w-1", ok: true, stopped: false, replyText: "Created app.js" });
+
+    const snap = hSendRace.store.getThread("th-send-race");
+    expect(snap.phase).toBe("direct");
+    expect(snap.isolatedTask?.status).toBe("abandoned");
+    expect(hSendRace.spawned).toHaveLength(1);
+  });
+
+  it("recursively strips forbidden cascade keys from nested feedback payloads in both context modes (P2-5)", async () => {
+    const submittedPayloads: Record<string, unknown>[] = [];
+    const evalClient = new FeatureEvalClient({
+      controlPlaneUrl: () => "https://cp.example.com",
+      userToken: () => "usr-tok",
+      fetchImpl: vi.fn<typeof fetch>(async (_u, init) => {
+        submittedPayloads.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return new Response(JSON.stringify({ id: "fb_nested", createdAt: 1 }), { status: 201 });
+      }),
+    });
+
+    for (const contextMode of ["full_redacted", "metadata_only"] as const) {
+      await evalClient.submitFeedback({
+        featureKey: "session-lifecycle",
+        releaseVersion: "0.2.0",
+        targetKind: "isolated_task",
+        rating: "good",
+        quickTags: [],
+        userComment: "",
+        contextMode,
+        capturedContext: {
+          meta: { model: "gpt-5" },
+          nested: {
+            handoffBrief: "SECRET_NESTED_BRIEF",
+            items: [
+              {
+                fileExcerpts: [{ path: "secret.ts", excerpt: "secret" }],
+                diffStatSummary: "2 files changed",
+                keep: "ok",
+              },
+            ],
+          },
+        },
+      });
+    }
+
+    expect(submittedPayloads).toHaveLength(2);
+    for (const body of submittedPayloads) {
+      const ctx = body.capturedContext as {
+        nested: { items: Array<Record<string, unknown>> } & Record<string, unknown>;
+      };
+      expect(ctx.nested).not.toHaveProperty("handoffBrief");
+      expect(ctx.nested.items[0]).not.toHaveProperty("fileExcerpts");
+      expect(ctx.nested.items[0]).not.toHaveProperty("diffStatSummary");
+      expect(ctx.nested.items[0]?.keep).toBe("ok");
+    }
   });
 });

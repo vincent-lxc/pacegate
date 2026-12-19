@@ -1085,7 +1085,7 @@ export class SessionLifecycleEngine {
       reworkCount,
       ...(hasExistingProject !== undefined ? { hasExistingProject } : {}),
     });
-    const effortVal = params.effortOverride !== undefined ? params.effortOverride : card.routeEffort;
+    const effortVal = params.effortOverride ?? card.routeEffort;
     const cascadeHops =
       params.cascadeHops ?? (typeof card.cascadeHops === "number" && card.cascadeHops > 0 ? card.cascadeHops : undefined);
     const cascadedFromTier =
@@ -1450,12 +1450,13 @@ export class SessionLifecycleEngine {
     const workerInstanceId = preCascadeCard.routeInstanceId ?? runtime.instanceId;
     if (!workerModel) return { aborted: false, plan: null };
 
+    const rawCatalog = runtime.catalogModels ?? [];
     const catalogRes = await this.resolveCascadeCatalog({
       botId,
       mainThreadId,
       workerInstanceId,
       workerModel,
-      candidates: runtime.catalogModels ?? [],
+      candidates: rawCatalog,
       gen,
     });
     if (catalogRes.aborted) return { aborted: true };
@@ -1473,7 +1474,8 @@ export class SessionLifecycleEngine {
       offeredEffortLevels: runtime.offeredEffortLevels,
       offeredVariants: runtime.offeredVariants,
       supportsModelVariants: runtime.supportsModelVariants,
-      catalogModels: catalogRes.candidates,
+      catalogModels: rawCatalog,
+      candidateModels: catalogRes.candidates,
       eligibleSourceTiers: cascadePolicy.eligibleSourceTiers,
       targetTier: cascadePolicy.targetTier,
     });
@@ -1544,51 +1546,58 @@ export class SessionLifecycleEngine {
     return bumpedGen;
   }
 
+  private cleanupOrphanedWorkers(
+    botId: string,
+    ids: Iterable<string | null | undefined>,
+    excludeIds: readonly string[],
+  ): void {
+    const excluded = new Set(excludeIds);
+    const cleaned = new Set<string>();
+    for (const raw of ids) {
+      const cleanId = raw?.trim();
+      if (!cleanId || excluded.has(cleanId) || cleaned.has(cleanId)) continue;
+      cleaned.add(cleanId);
+      this.preRunBaselines.delete(cleanId);
+      this.pendingBaselineCaptures.delete(cleanId);
+      void this.deps.interruptWorker(botId, cleanId).catch(() => {});
+      this.deps.deleteWorkerTask(botId, cleanId);
+    }
+  }
+
   private cleanupPostCreateMismatch(params: {
     botId: string;
     oldWorkerThreadId: string;
     cardSwitched: boolean;
-    registeredWorkerId: string | null;
-    spawnedId?: string;
+    orphanWorkerIds: Iterable<string | null | undefined>;
   }): void {
-    const { botId, oldWorkerThreadId, cardSwitched, registeredWorkerId, spawnedId } = params;
+    const { botId, oldWorkerThreadId, cardSwitched, orphanWorkerIds } = params;
     // Clean up oldWorkerThreadId only after commitCascadedWorkerCard switched the card away from it;
     // pre-switch mismatches (e.g. user stopIsolated) retain oldWorkerThreadId intact.
     if (cardSwitched) {
       this.cleanupSupersededWorker(botId, oldWorkerThreadId);
     }
-    if (registeredWorkerId) {
-      this.preRunBaselines.delete(registeredWorkerId);
-      this.pendingBaselineCaptures.delete(registeredWorkerId);
-    }
-    if (spawnedId) {
-      this.preRunBaselines.delete(spawnedId);
-      this.pendingBaselineCaptures.delete(spawnedId);
-      void this.deps.interruptWorker(botId, spawnedId).catch(() => {});
-      this.deps.deleteWorkerTask(botId, spawnedId);
-    }
+    this.cleanupOrphanedWorkers(botId, orphanWorkerIds, [oldWorkerThreadId]);
   }
 
   private rollbackFailedCascadeSpawn(params: {
+    botId: string;
     mainThreadId: string;
     oldWorkerThreadId: string;
-    registeredWorkerId: string | null;
+    orphanWorkerIds: Iterable<string | null | undefined>;
     originalBaseline?: WorkspaceBaseline;
     preCascadeSnap: ThreadLifecycleSnapshot;
     preCascadeCard: IsolatedTaskCardState;
   }): void {
     const {
+      botId,
       mainThreadId,
       oldWorkerThreadId,
-      registeredWorkerId,
+      orphanWorkerIds,
       originalBaseline,
       preCascadeSnap,
       preCascadeCard,
     } = params;
-    if (registeredWorkerId) {
-      this.preRunBaselines.delete(registeredWorkerId);
-      this.pendingBaselineCaptures.delete(registeredWorkerId);
-    }
+    this.cleanupOrphanedWorkers(botId, orphanWorkerIds, [oldWorkerThreadId]);
     if (originalBaseline) {
       this.preRunBaselines.set(oldWorkerThreadId, originalBaseline);
     }
@@ -1598,6 +1607,93 @@ export class SessionLifecycleEngine {
       ...(preCascadeSnap.lastDecision ? { lastDecision: preCascadeSnap.lastDecision } : {}),
       ...(preCascadeSnap.lastTurnPolicy ? { lastTurnPolicy: preCascadeSnap.lastTurnPolicy } : {}),
     });
+  }
+
+  private buildCascadeDecision(params: {
+    cascadeNow: number;
+    preCascadeCard: IsolatedTaskCardState;
+    preCascadeSnap: ThreadLifecycleSnapshot;
+    tier: VerificationTier;
+    autoRoute: TurnExecutionPolicy["autoRoute"];
+  }): SessionLifecycleDecision {
+    const difficulty = params.preCascadeCard.taskDifficulty ?? params.preCascadeSnap.lastDecision?.taskDifficulty;
+    const executionKind = params.preCascadeCard.executionKind ?? params.preCascadeSnap.lastDecision?.executionKind;
+    return {
+      at: params.cascadeNow,
+      layer: "layer0",
+      provider: "state_machine",
+      latencyMs: 0,
+      intentClarity: "clear_actionable",
+      clarityP: 1,
+      topicShiftP: 0,
+      ...(difficulty ? { taskDifficulty: difficulty } : {}),
+      ...(executionKind ? { executionKind } : {}),
+      verificationTier: params.tier,
+      autoRoute: params.autoRoute,
+      action: "cascade_escalate",
+    };
+  }
+
+  private async spawnCascadeWorker(params: {
+    botId: string;
+    mainThreadId: string;
+    safeMainThreadId: string;
+    handoffBrief: string;
+    originalBaseline?: WorkspaceBaseline;
+    preCascadeCard: IsolatedTaskCardState;
+    escalation: CascadeEscalationPolicyResult;
+    workerInstanceId?: string;
+    nextHop: number;
+    hopRecord: CascadeHopRecord;
+    cascadeDecision: SessionLifecycleDecision;
+    cascadeNow: number;
+    gen: number;
+  }): Promise<{
+    spawnedId?: string;
+    createdWorkerIds: Set<string>;
+    registeredWorkerId: string | null;
+    postCreateGen: number | null;
+  }> {
+    const createdWorkerIds = new Set<string>();
+    let registeredWorkerId: string | null = null;
+    let postCreateGen: number | null = null;
+    let spawned: { workerThreadId: string } | null = null;
+    try {
+      spawned = await this.deps.spawnEphemeralWorker({
+        botId: params.botId,
+        mainThreadId: params.safeMainThreadId,
+        brief: params.handoffBrief,
+        policy: params.escalation.policy,
+        onWorkerCreated: (newWorkerThreadId) => {
+          const cleanNewId = newWorkerThreadId.trim();
+          if (!cleanNewId) return;
+          createdWorkerIds.add(cleanNewId);
+          if (this.getVerifyGen(params.mainThreadId) !== params.gen) return;
+          postCreateGen = this.commitCascadedWorkerCard({
+            mainThreadId: params.mainThreadId,
+            safeMainThreadId: params.safeMainThreadId,
+            cleanNewWorkerId: cleanNewId,
+            originalBaseline: params.originalBaseline,
+            preCascadeCard: params.preCascadeCard,
+            escalation: params.escalation,
+            workerInstanceId: params.workerInstanceId,
+            nextHop: params.nextHop,
+            hopRecord: params.hopRecord,
+            cascadeDecision: params.cascadeDecision,
+            cascadeNow: params.cascadeNow,
+          });
+          registeredWorkerId = cleanNewId;
+        },
+      });
+    } catch {
+      spawned = null;
+    }
+    return {
+      spawnedId: spawned?.workerThreadId?.trim(),
+      createdWorkerIds,
+      registeredWorkerId,
+      postCreateGen,
+    };
   }
 
   private async tryCascadeEscalation(params: {
@@ -1611,7 +1707,7 @@ export class SessionLifecycleEngine {
     acceptanceCriteria: readonly string[];
     gen: number;
     doneNow: number;
-  }): Promise<{ handled: true; snapshot: ThreadLifecycleSnapshot } | { handled: false }> {
+  }): Promise<{ handled: true; snapshot: ThreadLifecycleSnapshot } | { handled: false; expectedGen: number }> {
     const {
       botId,
       mainThreadId,
@@ -1637,7 +1733,7 @@ export class SessionLifecycleEngine {
       return { handled: true, snapshot: this.deps.store.getThread(mainThreadId) };
     }
     if (!prep.plan) {
-      return { handled: false };
+      return { handled: false, expectedGen: gen };
     }
 
     const { cascadePolicy, escalation, workerInstanceId } = prep.plan;
@@ -1654,6 +1750,7 @@ export class SessionLifecycleEngine {
       toModel: escalation.toModel,
       toTier: escalation.toTier,
       card: preCascadeCard,
+      planAnchor: preCascadeSnap.planAnchor,
       report,
       acceptanceCriteria,
       maxExcerptFiles: cascadePolicy.maxExcerptFiles,
@@ -1679,82 +1776,60 @@ export class SessionLifecycleEngine {
       failedChecks: packet.failedChecks.length,
       at: cascadeNow,
     };
-    const cascadeDecision: SessionLifecycleDecision = {
-      at: cascadeNow,
-      layer: "layer0",
-      provider: "state_machine",
-      latencyMs: 0,
-      intentClarity: "clear_actionable",
-      clarityP: 1,
-      topicShiftP: 0,
-      ...(preCascadeCard.taskDifficulty || preCascadeSnap.lastDecision?.taskDifficulty
-        ? { taskDifficulty: preCascadeCard.taskDifficulty ?? preCascadeSnap.lastDecision?.taskDifficulty }
-        : {}),
-      ...(preCascadeCard.executionKind || preCascadeSnap.lastDecision?.executionKind
-        ? { executionKind: preCascadeCard.executionKind ?? preCascadeSnap.lastDecision?.executionKind }
-        : {}),
-      verificationTier: tier,
+    const cascadeDecision = this.buildCascadeDecision({
+      cascadeNow,
+      preCascadeCard,
+      preCascadeSnap,
+      tier,
       autoRoute: escalation.policy.autoRoute,
-      action: "cascade_escalate",
-    };
-
-    let registeredWorkerId: string | null = null;
-    let postCreateGen: number | null = null;
-    const spawned = await this.deps.spawnEphemeralWorker({
-      botId,
-      mainThreadId: safeMainThreadId,
-      brief: handoffBrief,
-      policy: escalation.policy,
-      onWorkerCreated: (newWorkerThreadId) => {
-        const cleanNewId = newWorkerThreadId.trim();
-        if (!cleanNewId || this.getVerifyGen(mainThreadId) !== gen) return;
-        postCreateGen = this.commitCascadedWorkerCard({
-          mainThreadId,
-          safeMainThreadId,
-          cleanNewWorkerId: cleanNewId,
-          originalBaseline,
-          preCascadeCard,
-          escalation,
-          workerInstanceId,
-          nextHop,
-          hopRecord,
-          cascadeDecision,
-          cascadeNow,
-        });
-        registeredWorkerId = cleanNewId;
-      },
     });
 
-    const expectedGen = postCreateGen ?? gen;
-    const spawnedId = spawned?.workerThreadId?.trim();
+    const spawnRes = await this.spawnCascadeWorker({
+      botId,
+      mainThreadId,
+      safeMainThreadId,
+      handoffBrief,
+      originalBaseline,
+      preCascadeCard,
+      escalation,
+      workerInstanceId,
+      nextHop,
+      hopRecord,
+      cascadeDecision,
+      cascadeNow,
+      gen,
+    });
+
+    const expectedGen = spawnRes.postCreateGen ?? gen;
     if (this.getVerifyGen(mainThreadId) !== expectedGen) {
       this.cleanupPostCreateMismatch({
         botId,
         oldWorkerThreadId,
-        cardSwitched: postCreateGen !== null,
-        registeredWorkerId,
-        spawnedId,
+        cardSwitched: spawnRes.postCreateGen !== null,
+        orphanWorkerIds: [...spawnRes.createdWorkerIds, spawnRes.spawnedId],
       });
       return { handled: true, snapshot: this.deps.store.getThread(mainThreadId) };
     }
 
-    if (!spawned || !spawnedId) {
+    if (!spawnRes.spawnedId) {
       this.rollbackFailedCascadeSpawn({
+        botId,
         mainThreadId,
         oldWorkerThreadId,
-        registeredWorkerId,
+        orphanWorkerIds: spawnRes.createdWorkerIds,
         originalBaseline,
         preCascadeSnap,
         preCascadeCard,
       });
-      return { handled: false };
+      return { handled: false, expectedGen };
     }
 
-    if (registeredWorkerId !== spawnedId) {
+    this.cleanupOrphanedWorkers(botId, spawnRes.createdWorkerIds, [oldWorkerThreadId, spawnRes.spawnedId]);
+    if (spawnRes.registeredWorkerId !== spawnRes.spawnedId) {
       this.commitCascadedWorkerCard({
         mainThreadId,
         safeMainThreadId,
-        cleanNewWorkerId: spawnedId,
+        cleanNewWorkerId: spawnRes.spawnedId,
         originalBaseline,
         preCascadeCard,
         escalation,
@@ -1818,6 +1893,7 @@ export class SessionLifecycleEngine {
       gen,
       doneNow,
     } = params;
+    let activeGen = gen;
     if (allowAutoRework && nextRound <= maxAutoFixRounds) {
       const reworkPrompt = buildVerificationReworkPrompt(report, acceptanceCriteria, executionKind);
       const reworkCard: IsolatedTaskCardState = {
@@ -1863,6 +1939,9 @@ export class SessionLifecycleEngine {
         policy: currentSnap.lastTurnPolicy,
       });
       if (sent) return this.deps.store.getThread(mainThreadId);
+      if (this.getVerifyGen(mainThreadId) !== activeGen) {
+        return this.deps.store.getThread(mainThreadId);
+      }
     }
 
     if (allowAutoRework) {
@@ -1875,12 +1954,17 @@ export class SessionLifecycleEngine {
         report,
         tier,
         acceptanceCriteria,
-        gen,
+        gen: activeGen,
         doneNow,
       });
       if (cascadeOutcome.handled) {
         return cascadeOutcome.snapshot;
       }
+      activeGen = cascadeOutcome.expectedGen;
+    }
+
+    if (this.getVerifyGen(mainThreadId) !== activeGen) {
+      return this.deps.store.getThread(mainThreadId);
     }
 
     const failedCard: IsolatedTaskCardState = {

@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import {
   redactSensitiveText,
+  type ClarifyingPlanAnchor,
   type IsolatedTaskCardState,
   type ModelTier,
   type VerificationCheckItem,
@@ -47,6 +48,7 @@ export interface BuildCascadeHandoffInput {
   toModel: string;
   toTier: ModelTier;
   card: IsolatedTaskCardState;
+  planAnchor?: ClarifyingPlanAnchor | null;
   report: VerificationReport;
   acceptanceCriteria: readonly string[];
   maxExcerptFiles?: number;
@@ -72,8 +74,15 @@ function sanitizeHandoffText(
 
 function extractOriginalGoal(
   card: IsolatedTaskCardState,
+  planAnchor: ClarifyingPlanAnchor | null | undefined,
   forbiddenIdPrefixes?: readonly string[],
 ): string {
+  const anchoredReqs = (planAnchor?.userRequirements ?? [])
+    .map((req) => sanitizeHandoffText(req, 300, forbiddenIdPrefixes))
+    .filter(Boolean);
+  if (anchoredReqs.length > 0) {
+    return anchoredReqs.join("; ").slice(0, 800).trim();
+  }
   const trigger = card.triggerText?.trim();
   if (trigger) {
     return sanitizeHandoffText(trigger, 600, forbiddenIdPrefixes) || "Complete the assigned workspace task.";
@@ -155,8 +164,9 @@ export async function buildCascadeHandoffPacket(
     hasRootGit = diff.hasRootGit;
   }
 
-  const failedChecks = input.report.checks
-    .filter((c) => c.status === "fail" || c.status === "warn")
+  const failedOnly = input.report.checks.filter((c) => c.status === "fail");
+  const warnOnly = input.report.checks.filter((c) => c.status === "warn");
+  const failedChecks = [...failedOnly, ...warnOnly]
     .slice(0, 10)
     .map((c) => ({
       ...c,
@@ -180,7 +190,9 @@ export async function buildCascadeHandoffPacket(
 
   const prioritizedPaths = prioritizeFilesForFailures(changedFiles, failedChecks, residualGaps, maxExcerptFiles);
   const rawExcerpts =
-    cwd && prioritizedPaths.length > 0 ? readGroundedFileExcerpts(cwd, prioritizedPaths, 9_000) : [];
+    cwd && prioritizedPaths.length > 0
+      ? readGroundedFileExcerpts(cwd, prioritizedPaths, 9_000, { preserveOrder: true })
+      : [];
 
   return {
     hop: Math.max(1, Math.floor(input.hop)),
@@ -190,7 +202,7 @@ export async function buildCascadeHandoffPacket(
     toTier: input.toTier,
     verificationTier: input.report.tier,
     verificationRound: input.report.round,
-    originalUserGoal: extractOriginalGoal(input.card, prefixes),
+    originalUserGoal: extractOriginalGoal(input.card, input.planAnchor, prefixes),
     acceptanceCriteria,
     changedFiles,
     ...(diffStatSummary ? { diffStatSummary } : {}),
@@ -199,6 +211,37 @@ export async function buildCascadeHandoffPacket(
     residualGaps,
     continuationDirective: HANDOFF_CONTINUATION_DIRECTIVE,
   };
+}
+
+function formatFailedCheckLine(chk: VerificationCheckItem): string {
+  const statusTag = chk.status.toUpperCase();
+  const detailSuffix = chk.detail ? `: ${chk.detail}` : "";
+  return `[${statusTag}] ${chk.label}${detailSuffix}`;
+}
+
+function appendBulletSection(
+  lines: string[],
+  heading: string,
+  items: readonly string[],
+  emptyFallback?: string,
+): void {
+  if (items.length === 0 && !emptyFallback) return;
+  lines.push("", heading);
+  if (items.length === 0 && emptyFallback) {
+    lines.push(`- ${emptyFallback}`);
+    return;
+  }
+  for (const item of items) {
+    lines.push(`- ${item}`);
+  }
+}
+
+function appendExcerptSection(lines: string[], excerpts: readonly CascadeHandoffFileExcerpt[]): void {
+  if (excerpts.length === 0) return;
+  lines.push("", "### Grounded File Excerpts");
+  for (const item of excerpts) {
+    lines.push(`#### ${item.path}`, "```text", item.excerpt, "```");
+  }
 }
 
 function renderHandoffText(params: {
@@ -215,55 +258,30 @@ function renderHandoffText(params: {
     "",
     "### Continuation Directive",
     packet.continuationDirective,
-    "",
-    `### Failed Verification Checks (${packet.verificationTier}, round ${packet.verificationRound})`,
   ];
 
-  if (packet.failedChecks.length === 0) {
-    lines.push("- Verification failed without structured check items.");
-  } else {
-    for (const chk of packet.failedChecks) {
-      lines.push(`- [${chk.status.toUpperCase()}] ${chk.label}${chk.detail ? `: ${chk.detail}` : ""}`);
-    }
-  }
-
-  lines.push("", "### Residual Gaps");
-  if (packet.residualGaps.length === 0) {
-    lines.push("- Resolve the failing verification items listed above.");
-  } else {
-    for (const gap of packet.residualGaps) {
-      lines.push(`- ${gap}`);
-    }
-  }
-
-  if (changedFiles.length > 0) {
-    lines.push("", "### Workspace Changed Files (since task start)");
-    for (const rel of changedFiles) {
-      lines.push(`- ${rel}`);
-    }
-  }
-
-  if (criteria.length > 0) {
-    lines.push("", "### Acceptance Criteria");
-    for (const item of criteria) {
-      lines.push(`- ${item}`);
-    }
-  }
+  appendBulletSection(
+    lines,
+    `### Failed Verification Checks (${packet.verificationTier}, round ${packet.verificationRound})`,
+    packet.failedChecks.map(formatFailedCheckLine),
+    "Verification failed without structured check items.",
+  );
+  appendBulletSection(
+    lines,
+    "### Residual Gaps",
+    packet.residualGaps,
+    "Resolve the failing verification items listed above.",
+  );
+  appendBulletSection(lines, "### Workspace Changed Files (since task start)", changedFiles);
+  appendBulletSection(lines, "### Acceptance Criteria", criteria);
 
   if (goal) {
     lines.push("", "### Original Task Goal", goal);
   }
-
   if (diffStatSummary) {
     lines.push("", "### Git Diff Summary", "```text", diffStatSummary, "```");
   }
-
-  if (excerpts.length > 0) {
-    lines.push("", "### Grounded File Excerpts");
-    for (const item of excerpts) {
-      lines.push(`#### ${item.path}`, "```text", item.excerpt, "```");
-    }
-  }
+  appendExcerptSection(lines, excerpts);
 
   return lines.join("\n").trim();
 }

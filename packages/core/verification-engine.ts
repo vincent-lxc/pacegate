@@ -884,11 +884,14 @@ export function readGroundedFileExcerpts(
   cwd: string,
   relPaths: readonly string[],
   maxTotalBytes = 18_000,
+  options?: { preserveOrder?: boolean },
 ): Array<{ path: string; excerpt: string }> {
-  const sorted = [...relPaths].sort((a, b) => excerptPriority(a) - excerptPriority(b) || a.localeCompare(b));
+  const orderedPaths = options?.preserveOrder
+    ? [...relPaths]
+    : [...relPaths].sort((a, b) => excerptPriority(a) - excerptPriority(b) || a.localeCompare(b));
   const out: Array<{ path: string; excerpt: string }> = [];
   let remaining = maxTotalBytes;
-  for (const rel of sorted) {
+  for (const rel of orderedPaths) {
     if (remaining <= 200) break;
     const ext = path.extname(rel).toLowerCase();
     if (!EXCERPT_EXTS.has(ext)) continue;

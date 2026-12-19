@@ -547,6 +547,7 @@ export interface CascadeEscalationPolicyInput {
   offeredVariants?: readonly string[];
   supportsModelVariants?: boolean;
   catalogModels?: readonly HarnessCatalogModel[];
+  candidateModels?: readonly HarnessCatalogModel[];
   eligibleSourceTiers?: readonly CascadeSourceTier[];
   targetTier?: "flagship";
 }
@@ -586,6 +587,124 @@ function resolveCascadeEffortOrVariant(params: {
   return {};
 }
 
+function pickFirstNonEmpty<T>(
+  ...lists: ReadonlyArray<readonly T[] | undefined>
+): readonly T[] | undefined {
+  for (const list of lists) {
+    if (list && list.length > 0) return list;
+  }
+  return undefined;
+}
+
+function resolveCascadeSourceTier(params: {
+  policy: HarnessPolicyBundle;
+  currentModel: string;
+  currentCatalogOpt?: HarnessCatalogModel;
+  targetTier: "flagship";
+  eligibleSourceTiers?: readonly CascadeSourceTier[];
+}): CascadeSourceTier | null {
+  if (params.currentCatalogOpt?.custom) return null;
+  const allowedSources: readonly CascadeSourceTier[] =
+    params.eligibleSourceTiers ?? ["fast", "balanced"];
+  // Never trust caller tierHint when classifying Worker 1's actual model.
+  const currentInfo = resolveTierInfo(
+    params.policy,
+    params.currentModel,
+    params.currentCatalogOpt?.tier,
+  );
+  if (
+    !currentInfo.known ||
+    currentInfo.tier === "flagship" ||
+    TIER_RANK[currentInfo.tier] >= TIER_RANK[params.targetTier]
+  ) {
+    return null;
+  }
+  return allowedSources.includes(currentInfo.tier) ? currentInfo.tier : null;
+}
+
+function selectCascadeTargetModel(params: {
+  policy: HarnessPolicyBundle;
+  targetTier: "flagship";
+  currentModel: string;
+  currentOpt?: HarnessCatalogModel;
+  candidateModels: readonly HarnessCatalogModel[];
+  contextTokens?: number;
+}): {
+  model: string;
+  tier: "flagship";
+  effortLevels?: readonly string[];
+  variants?: ReadonlyArray<{ id: string }>;
+} | null {
+  if (params.candidateModels.length === 0) return null;
+  const currentVendor = modelVendor(params.currentModel);
+  if (!params.currentOpt?.provider && !currentVendor) {
+    return null;
+  }
+  const candidates = filterCrossBoundaryCandidates({
+    catalogModels: params.candidateModels,
+    currentModel: params.currentModel,
+    currentOpt: params.currentOpt,
+    currentVendor,
+    policy: params.policy,
+    contextTokens: params.contextTokens,
+  }).filter((opt) => opt.id !== params.currentModel);
+  if (candidates.length === 0) return null;
+
+  const picked = candidates
+    .map((opt) => {
+      const info = resolveTierInfo(params.policy, opt.id, opt.tier);
+      const preferredIso = info.profile?.preferredForIsolated === true ? 1 : 0;
+      return { opt, tier: info.tier, preferredIso };
+    })
+    .filter((item) => item.tier === params.targetTier)
+    .sort((a, b) => b.preferredIso - a.preferredIso)[0];
+
+  if (!picked) return null;
+  return {
+    model: picked.opt.id,
+    tier: "flagship",
+    effortLevels: picked.opt.effortLevels,
+    variants: picked.opt.variants,
+  };
+}
+
+function buildCascadeTurnPolicy(params: {
+  targetModel: string;
+  targetTier: "flagship";
+  reason: string;
+  difficulty: TaskDifficulty;
+  difficultyP: number;
+  effortOverride?: HarnessEffortLevel;
+  variantOverride?: string;
+  pinnedEffort?: boolean;
+  safeInstanceId?: string;
+}): TurnExecutionPolicy {
+  return {
+    planReadOnly: false,
+    modelOverride: {
+      model: params.targetModel,
+      tier: params.targetTier,
+      reason: params.reason,
+      ...(params.safeInstanceId ? { instanceId: params.safeInstanceId } : {}),
+    },
+    ...(params.effortOverride ? { effortOverride: params.effortOverride } : {}),
+    ...(params.variantOverride ? { variantOverride: params.variantOverride } : {}),
+    autoRoute: {
+      applied: true,
+      scope: "isolated_worker",
+      difficulty: params.difficulty,
+      difficultyP: params.difficultyP,
+      targetModel: params.targetModel,
+      targetTier: params.targetTier,
+      ...(params.effortOverride ? { targetEffort: params.effortOverride } : {}),
+      ...(params.variantOverride ? { targetVariant: params.variantOverride } : {}),
+      ...(params.pinnedEffort ? { pinnedByUser: true } : {}),
+      ...(params.safeInstanceId ? { targetInstanceId: params.safeInstanceId } : {}),
+      reason: params.reason,
+    },
+  };
+}
+
 /**
  * Pure cache-safe selector for Stage 3 isolated-worker cascade escalation.
  * Evaluates Worker 1's actual model without main-thread `tierHint` interference
@@ -601,41 +720,41 @@ export function selectCascadeEscalationPolicy(
 
   const policy = input.policy ?? DEFAULT_HARNESS_POLICY;
   const targetTier = input.targetTier ?? "flagship";
-  const allowedSources: readonly CascadeSourceTier[] =
-    input.eligibleSourceTiers?.length ? input.eligibleSourceTiers : ["fast", "balanced"];
   const catalog = input.catalogModels ?? [];
-  const currentCatalogOpt = catalog.find((c) => c.id === currentModel);
+  const candidatePool = input.candidateModels ?? catalog;
+  const currentCatalogOpt =
+    catalog.find((c) => c.id === currentModel) ?? candidatePool.find((c) => c.id === currentModel);
 
-  // Never trust caller tierHint when classifying Worker 1's actual model.
-  const currentInfo = resolveTierInfo(policy, currentModel, currentCatalogOpt?.tier);
-  if (!currentInfo.known || currentInfo.tier === "flagship") return null;
-  if (TIER_RANK[currentInfo.tier] >= TIER_RANK[targetTier]) return null;
-  const fromTier: CascadeSourceTier = currentInfo.tier;
-  if (!allowedSources.includes(fromTier)) return null;
-
-  const selected = selectCrossBoundaryModel({
+  const fromTier = resolveCascadeSourceTier({
     policy,
-    wantedTier: targetTier,
     currentModel,
-    catalogModels: catalog,
-    contextTokens: input.contextTokens,
-    scope: "isolated_worker",
+    currentCatalogOpt,
+    targetTier,
+    eligibleSourceTiers: input.eligibleSourceTiers,
   });
-  if (!selected || selected.model === currentModel || selected.tier !== "flagship") {
-    return null;
-  }
+  if (!fromTier) return null;
+
+  const selected = selectCascadeTargetModel({
+    policy,
+    targetTier,
+    currentModel,
+    currentOpt: currentCatalogOpt,
+    candidateModels: candidatePool,
+    contextTokens: input.contextTokens,
+  });
+  if (!selected) return null;
 
   const targetProfile = findPolicyProfile(policy, selected.model);
-  const targetEfforts = selected.effortLevels?.length
-    ? selected.effortLevels
-    : targetProfile?.effortLevels?.length
-      ? targetProfile.effortLevels
-      : input.offeredEffortLevels;
-  const targetVariants = selected.variants?.length
-    ? selected.variants.map((v) => v.id)
-    : targetProfile?.variants?.length
-      ? targetProfile.variants
-      : input.offeredVariants;
+  const targetEfforts = pickFirstNonEmpty(
+    selected.effortLevels,
+    targetProfile?.effortLevels,
+    input.offeredEffortLevels,
+  );
+  const targetVariants = pickFirstNonEmpty(
+    selected.variants?.map((v) => v.id),
+    targetProfile?.variants,
+    input.offeredVariants,
+  );
   const guardrail = policy.engineGuardrails.find((g) => g.driverKind === input.driverKind);
   const { effortOverride, variantOverride } = resolveCascadeEffortOrVariant({
     guardrail,
@@ -654,30 +773,17 @@ export function selectCascadeEscalationPolicy(
       ? Math.min(1, Math.max(0, input.difficultyP))
       : 0.8;
 
-  const turnPolicy: TurnExecutionPolicy = {
-    planReadOnly: false,
-    modelOverride: {
-      model: selected.model,
-      tier: selected.tier,
-      reason,
-      ...(safeInstanceId ? { instanceId: safeInstanceId } : {}),
-    },
-    ...(effortOverride ? { effortOverride } : {}),
-    ...(variantOverride ? { variantOverride } : {}),
-    autoRoute: {
-      applied: true,
-      scope: "isolated_worker",
-      difficulty,
-      difficultyP,
-      targetModel: selected.model,
-      targetTier: selected.tier,
-      ...(effortOverride ? { targetEffort: effortOverride } : {}),
-      ...(variantOverride ? { targetVariant: variantOverride } : {}),
-      ...(input.pinnedEffort ? { pinnedByUser: true } : {}),
-      ...(safeInstanceId ? { targetInstanceId: safeInstanceId } : {}),
-      reason,
-    },
-  };
+  const turnPolicy = buildCascadeTurnPolicy({
+    targetModel: selected.model,
+    targetTier: selected.tier,
+    reason,
+    difficulty,
+    difficultyP,
+    effortOverride,
+    variantOverride,
+    pinnedEffort: input.pinnedEffort,
+    safeInstanceId,
+  });
 
   return {
     fromModel: currentModel,
