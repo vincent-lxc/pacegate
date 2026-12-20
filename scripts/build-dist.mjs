@@ -67,6 +67,10 @@ function emitLocaleModules() {
   }
 }
 
+function hasModuleOrDtsTarget(basePath, isDts) {
+  return fs.existsSync(`${basePath}.js`) || (isDts && fs.existsSync(`${basePath}.d.ts`));
+}
+
 function resolveRewrittenSpecifier(filePath, specifier) {
   if (specifier.endsWith(".json")) {
     return `${specifier.slice(0, -5)}.js`;
@@ -77,11 +81,12 @@ function resolveRewrittenSpecifier(filePath, specifier) {
   if (specifier.endsWith(".js") || specifier.endsWith(".mjs") || specifier.endsWith(".cjs")) {
     return specifier;
   }
+  const isDts = filePath.endsWith(".d.ts");
   const absTarget = path.resolve(path.dirname(filePath), specifier);
-  if (fs.existsSync(`${absTarget}.js`)) {
+  if (hasModuleOrDtsTarget(absTarget, isDts)) {
     return `${specifier}.js`;
   }
-  if (fs.existsSync(path.join(absTarget, "index.js"))) {
+  if (hasModuleOrDtsTarget(path.join(absTarget, "index"), isDts)) {
     return `${specifier}/index.js`;
   }
   return specifier;

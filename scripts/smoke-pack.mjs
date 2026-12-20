@@ -25,10 +25,13 @@ const REQUIRED_TAR_ENTRIES = [
   "package/dist/react-ui/index.js",
   "package/dist/react-ui/index.d.ts",
   "package/dist/react-ui/locales/en.js",
+  "package/dist/react-ui/locales/en.json",
   "package/dist/react-ui/locales/en.d.ts",
   "package/dist/react-ui/locales/zh-Hans.js",
+  "package/dist/react-ui/locales/zh-Hans.json",
   "package/dist/react-ui/locales/zh-Hans.d.ts",
   "package/dist/react-ui/locales/zh-Hant.js",
+  "package/dist/react-ui/locales/zh-Hant.json",
   "package/dist/react-ui/locales/zh-Hant.d.ts",
 ];
 
@@ -115,6 +118,12 @@ function isRegularFileType(typeFlag) {
   return typeFlag === "0" || typeFlag === "\0";
 }
 
+function assertNotLinkEntry(typeFlag, header, pendingLongName) {
+  if (typeFlag !== "1" && typeFlag !== "2") return;
+  const linkName = resolveTarEntryName(header, pendingLongName);
+  throw new Error(`Tarball contains disallowed link entry (type ${typeFlag}): ${linkName}`);
+}
+
 function parseTarEntries(tgzPath) {
   const tarBuf = zlib.gunzipSync(fs.readFileSync(tgzPath));
   const entries = [];
@@ -136,6 +145,7 @@ function parseTarEntries(tgzPath) {
       continue;
     }
 
+    assertNotLinkEntry(typeFlag, header, pendingLongName);
     const name = resolveTarEntryName(header, pendingLongName);
     pendingLongName = undefined;
     if (isRegularFileType(typeFlag)) {
@@ -217,6 +227,40 @@ function resolvePackagerCli() {
   throw new Error("Could not locate an absolute npm/pnpm JavaScript CLI entrypoint.");
 }
 
+function printDiagnosticLines(header, lines) {
+  console.error(header);
+  for (const line of lines) {
+    console.error(`  ${line}`);
+  }
+}
+
+function handleStrictTscFailure(err, mode, pkgName) {
+  const out = `${err.stdout ?? ""}\n${err.stderr ?? ""}`;
+  const pkgMarker = `node_modules/${pkgName}/`;
+  const lines = out.split(/\r?\n/).map((line) => line.replaceAll("\\", "/"));
+  const pkgDiagnostics = lines.filter((line) => line.includes(pkgMarker));
+  const allTsErrors = lines.filter((line) => line.includes("error TS"));
+  const nonThirdPartyTsErrors = allTsErrors.filter(
+    (line) => line.includes(pkgMarker) || !line.includes("node_modules/"),
+  );
+
+  if (pkgDiagnostics.length > 0) {
+    printDiagnosticLines(`Declaration diagnostics found in ${pkgMarker} (${mode}):`, pkgDiagnostics);
+    process.exit(1);
+  }
+  if (nonThirdPartyTsErrors.length > 0) {
+    printDiagnosticLines(`Non-third-party TypeScript diagnostics found (${mode}):`, nonThirdPartyTsErrors);
+    process.exit(1);
+  }
+  if (allTsErrors.length === 0) {
+    console.error(`Strict TypeScript check failed unexpectedly (${mode}) without TS diagnostics:\n${out}`);
+    process.exit(1);
+  }
+  console.log(
+    `TypeScript strict declaration check PASSED (${mode}, 0 diagnostics in ${pkgMarker}; ${allTsErrors.length} upstream third-party lib diagnostics ignored).`,
+  );
+}
+
 function runTscCheck(consumerDir, mode, configObj, pkgName) {
   const tsconfigPath = path.join(consumerDir, `tsconfig.${mode}.json`);
   fs.writeFileSync(tsconfigPath, JSON.stringify(configObj, null, 2), "utf8");
@@ -241,24 +285,7 @@ function runTscCheck(consumerDir, mode, configObj, pkgName) {
     });
     console.log(`TypeScript strict declaration check PASSED (${mode}, skipLibCheck=false, 0 total diagnostics).`);
   } catch (err) {
-    const out = `${err.stdout ?? ""}\n${err.stderr ?? ""}`;
-    const pkgMarker = `node_modules/${pkgName}/`;
-    const pkgDiagnostics = out
-      .split(/\r?\n/)
-      .filter((line) => line.includes(pkgMarker));
-    if (pkgDiagnostics.length > 0) {
-      console.error(`Declaration diagnostics found in ${pkgMarker} (${mode}):`);
-      for (const line of pkgDiagnostics) {
-        console.error(`  ${line}`);
-      }
-      process.exit(1);
-    }
-    const thirdPartyCount = out
-      .split(/\r?\n/)
-      .filter((line) => line.includes("error TS")).length;
-    console.log(
-      `TypeScript strict declaration check PASSED (${mode}, 0 diagnostics in ${pkgMarker}; ${thirdPartyCount} upstream third-party lib diagnostics ignored).`,
-    );
+    handleStrictTscFailure(err, mode, pkgName);
   }
 }
 

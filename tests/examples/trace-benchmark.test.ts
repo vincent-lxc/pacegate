@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
@@ -126,6 +127,132 @@ describe("trace-benchmark schema & evaluator", () => {
 
     const md = formatTraceReportMarkdown(report);
     expect(md).toContain("SYNTHETIC FIXTURE");
+  });
+
+  it("rejects PKCS#8 private keys and secrets anywhere in the dataset", () => {
+    const pkcs8Leak = buildBaseDataset({
+      methodology: "-----BEGIN PRIVATE KEY----- redacted-test",
+    });
+    expect(TraceDatasetSchema.safeParse(pkcs8Leak).success).toBe(false);
+
+    const secret = "sk-abcdefghijklmnop1234";
+    const collectedAtLeak = buildBaseDataset({ collectedAt: secret });
+    expect(TraceDatasetSchema.safeParse(collectedAtLeak).success).toBe(false);
+
+    const providerLeak = buildBaseDataset();
+    providerLeak.models[0]!.provider = secret;
+    expect(TraceDatasetSchema.safeParse(providerLeak).success).toBe(false);
+
+    const datasetLeak = buildBaseDataset();
+    datasetLeak.sessions[0]!.dataset = secret;
+    expect(TraceDatasetSchema.safeParse(datasetLeak).success).toBe(false);
+
+    const sessionIdLeak = buildBaseDataset();
+    sessionIdLeak.sessions[0]!.id = secret;
+    expect(TraceDatasetSchema.safeParse(sessionIdLeak).success).toBe(false);
+  });
+
+  it("rejects whitespace-only strings without throwing RangeError", () => {
+    expect(TraceDatasetSchema.safeParse(buildBaseDataset({ name: "   " })).success).toBe(false);
+    expect(TraceDatasetSchema.safeParse(buildBaseDataset({ providers: ["  "] })).success).toBe(false);
+    expect(TraceDatasetSchema.safeParse(buildBaseDataset({ methodology: "\t\n" })).success).toBe(false);
+
+    const blankDataset = buildBaseDataset();
+    blankDataset.sessions[0]!.dataset = "   ";
+    expect(TraceDatasetSchema.safeParse(blankDataset).success).toBe(false);
+
+    const blankModelId = buildBaseDataset();
+    blankModelId.models[0]!.id = "   ";
+    expect(TraceDatasetSchema.safeParse(blankModelId).success).toBe(false);
+  });
+
+  it("attributes Axis A+B sessions to highest escalated tier and favors worker ties", () => {
+    const axisAB: TraceDataset = {
+      schemaVersion: 1,
+      name: "axis-ab-attribution",
+      provenance: "synthetic",
+      providers: [],
+      models: [
+        { id: "cheap", provider: "p1", tier: "fast", inputUsdPer1M: 1, cachedInputUsdPer1M: 0.1, outputUsdPer1M: 2 },
+        { id: "balanced", provider: "p1", tier: "balanced", inputUsdPer1M: 3, cachedInputUsdPer1M: 0.3, outputUsdPer1M: 10 },
+        { id: "strong", provider: "p1", tier: "flagship", inputUsdPer1M: 10, cachedInputUsdPer1M: 1, outputUsdPer1M: 20 },
+      ],
+      sessions: [
+        {
+          id: "ab-1",
+          dataset: "d1",
+          difficulty: "complex",
+          bucket: "underthinking_check",
+          flagshipModelId: "strong",
+          modelOutcomes: { cheap: false, balanced: false, strong: true },
+          statelessCompleted: false,
+          pacegateCompleted: true,
+          falseClarifyOrIsolate: false,
+          reworkCount: 0,
+          turns: [
+            { turnIndex: 0, boundary: "main_thread", promptTokens: 1000, stablePrefixTokens: 500, outputTokens: 100, hasWorkspaceSideEffect: false, statelessModelId: "balanced", statelessBlindRetry: false, pacegateModelId: "balanced" },
+            { turnIndex: 1, boundary: "isolated_worker", promptTokens: 1000, stablePrefixTokens: 0, outputTokens: 100, hasWorkspaceSideEffect: true, statelessModelId: "strong", statelessBlindRetry: false, pacegateModelId: "strong" },
+            { turnIndex: 2, boundary: "main_thread", promptTokens: 1000, stablePrefixTokens: 500, outputTokens: 100, hasWorkspaceSideEffect: false, statelessModelId: "balanced", statelessBlindRetry: false, pacegateModelId: "balanced" },
+          ],
+        },
+      ],
+    };
+    expect(evaluateTraceDataset(axisAB).routingBenchmark.avgAcc).toBe(1);
+
+    const sameTierTie: TraceDataset = {
+      schemaVersion: 1,
+      name: "same-tier-worker-tie",
+      provenance: "synthetic",
+      providers: [],
+      models: [
+        { id: "balanced-a", provider: "p1", tier: "balanced", inputUsdPer1M: 3, cachedInputUsdPer1M: 0.3, outputUsdPer1M: 10 },
+        { id: "balanced-b", provider: "p2", tier: "balanced", inputUsdPer1M: 3, cachedInputUsdPer1M: 0.3, outputUsdPer1M: 10 },
+      ],
+      sessions: [
+        {
+          id: "tie-1",
+          dataset: "d1",
+          difficulty: "standard",
+          bucket: "underthinking_check",
+          flagshipModelId: "balanced-b",
+          modelOutcomes: { "balanced-a": false, "balanced-b": true },
+          statelessCompleted: true,
+          pacegateCompleted: true,
+          falseClarifyOrIsolate: false,
+          reworkCount: 0,
+          turns: [
+            { turnIndex: 0, boundary: "main_thread", promptTokens: 1000, stablePrefixTokens: 500, outputTokens: 100, hasWorkspaceSideEffect: false, statelessModelId: "balanced-a", statelessBlindRetry: false, pacegateModelId: "balanced-a" },
+            { turnIndex: 1, boundary: "isolated_worker", promptTokens: 1000, stablePrefixTokens: 0, outputTokens: 100, hasWorkspaceSideEffect: true, statelessModelId: "balanced-b", statelessBlindRetry: false, pacegateModelId: "balanced-b" },
+            { turnIndex: 2, boundary: "main_thread", promptTokens: 1000, stablePrefixTokens: 500, outputTokens: 100, hasWorkspaceSideEffect: false, statelessModelId: "balanced-a", statelessBlindRetry: false, pacegateModelId: "balanced-a" },
+          ],
+        },
+      ],
+    };
+    expect(evaluateTraceDataset(sameTierTie).routingBenchmark.avgAcc).toBe(1);
+  });
+
+  it("counts same-turn dirty retries, skips read-only retries, and evaluates default fixture accurately", () => {
+    const sameTurnDirty = buildBaseDataset();
+    sameTurnDirty.sessions[0]!.turns[0]!.statelessBlindRetry = true;
+    sameTurnDirty.sessions[0]!.turns[1]!.statelessBlindRetry = false;
+    expect(evaluateTraceDataset(sameTurnDirty).statelessMidThreadRouter.dirtyWorkspaceRetryEvents).toBe(1);
+
+    const readOnlyRetry = buildBaseDataset();
+    readOnlyRetry.sessions[0]!.turns[0]!.hasWorkspaceSideEffect = false;
+    readOnlyRetry.sessions[0]!.turns[1]!.hasWorkspaceSideEffect = false;
+    readOnlyRetry.sessions[0]!.turns[1]!.statelessBlindRetry = true;
+    expect(evaluateTraceDataset(readOnlyRetry).statelessMidThreadRouter.dirtyWorkspaceRetryEvents).toBe(0);
+
+    const fixtureRaw = fs.readFileSync(
+      path.resolve("examples/trace-benchmark/sample-synthetic.trace.json"),
+      "utf8",
+    );
+    const report = evaluateTraceDataset(JSON.parse(fixtureRaw));
+    expect(report.isEmpirical).toBe(false);
+    expect(report.statelessMidThreadRouter.dirtyWorkspaceRetryEvents).toBe(4);
+    expect(report.routingBenchmark.avgAcc).toBe(1);
+    expect(report.pacegateCacheSafe.completionRate).toBe(1);
+    expect(report.pacegateCacheSafe.cacheBustEvents).toBe(0);
   });
 
   it("prints explicit SYNTHETIC banner from CLI default sample fixture", () => {

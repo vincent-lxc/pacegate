@@ -11,7 +11,7 @@ const SECRET_LIKE_PATTERNS: readonly RegExp[] = [
   /\bghp_[a-z0-9]{20,}\b/i,
   /\bnpm_[a-z0-9]{20,}\b/i,
   /\bAKIA[0-9A-Z]{16}\b/,
-  /-----BEGIN [A-Z ]{1,32}PRIVATE KEY-----/,
+  /-----BEGIN [A-Z ]{0,32}PRIVATE KEY-----/,
   /\bBearer\s+[a-z0-9._-]{16,}/i,
 ];
 
@@ -19,11 +19,53 @@ function containsSecretLikeText(text: string): boolean {
   return SECRET_LIKE_PATTERNS.some((pattern) => pattern.test(text));
 }
 
+function findSecretInArray(
+  items: readonly unknown[],
+  currentPath: (string | number)[],
+): (string | number)[] | null {
+  for (const [idx, item] of items.entries()) {
+    const match = findSecretPath(item, [...currentPath, idx]);
+    if (match !== null) return match;
+  }
+  return null;
+}
+
+function findSecretInObject(
+  obj: Record<string, unknown>,
+  currentPath: (string | number)[],
+): (string | number)[] | null {
+  for (const [key, val] of Object.entries(obj)) {
+    const nextPath = [...currentPath, key];
+    if (containsSecretLikeText(key)) return nextPath;
+    const match = findSecretPath(val, nextPath);
+    if (match !== null) return match;
+  }
+  return null;
+}
+
+function findSecretPath(
+  value: unknown,
+  currentPath: (string | number)[] = [],
+): (string | number)[] | null {
+  if (typeof value === "string") {
+    return containsSecretLikeText(value) ? currentPath : null;
+  }
+  if (Array.isArray(value)) {
+    return findSecretInArray(value, currentPath);
+  }
+  if (typeof value === "object" && value !== null) {
+    return findSecretInObject(value as Record<string, unknown>, currentPath);
+  }
+  return null;
+}
+
+const NonEmptyStringSchema = z.string().trim().min(1);
+
 export const TraceProvenanceSchema = z.enum(["synthetic", "real-trace"]);
 
 export const TraceModelPricingSchema = z.object({
-  id: z.string().min(1),
-  provider: z.string().min(1),
+  id: NonEmptyStringSchema,
+  provider: NonEmptyStringSchema,
   tier: z.enum(["fast", "balanced", "flagship"]),
   inputUsdPer1M: z.number().finite().nonnegative(),
   cachedInputUsdPer1M: z.number().finite().nonnegative(),
@@ -38,18 +80,18 @@ export const TraceTurnSchema = z.object({
   outputTokens: z.number().int().nonnegative(),
   thinkingTokens: z.number().int().nonnegative().optional(),
   hasWorkspaceSideEffect: z.boolean().default(false),
-  statelessModelId: z.string().min(1),
+  statelessModelId: NonEmptyStringSchema,
   statelessBlindRetry: z.boolean().default(false),
-  pacegateModelId: z.string().min(1),
+  pacegateModelId: NonEmptyStringSchema,
 });
 
 export const TraceSessionSchema = z.object({
-  id: z.string().min(1),
-  dataset: z.string().min(1),
+  id: NonEmptyStringSchema,
+  dataset: NonEmptyStringSchema,
   difficulty: z.enum(["trivial", "standard", "complex", "deep_reasoning"]),
   bucket: z.enum(["overthinking_check", "underthinking_check"]),
-  flagshipModelId: z.string().min(1),
-  modelOutcomes: z.record(z.string().min(1), z.boolean()),
+  flagshipModelId: NonEmptyStringSchema,
+  modelOutcomes: z.record(NonEmptyStringSchema, z.boolean()),
   statelessCompleted: z.boolean(),
   pacegateCompleted: z.boolean(),
   falseClarifyOrIsolate: z.boolean().default(false),
@@ -60,26 +102,27 @@ export const TraceSessionSchema = z.object({
 type TraceTurn = z.infer<typeof TraceTurnSchema>;
 type TraceSession = z.infer<typeof TraceSessionSchema>;
 
-interface TraceMetadataSlice {
-  name: string;
-  provenance: "synthetic" | "real-trace";
-  disclaimer?: string;
-  methodology?: string;
-  providers: string[];
-}
+const TraceDatasetBaseSchema = z.object({
+  schemaVersion: z.literal(1),
+  name: NonEmptyStringSchema,
+  provenance: TraceProvenanceSchema,
+  disclaimer: NonEmptyStringSchema.optional(),
+  providers: z.array(NonEmptyStringSchema).default([]),
+  methodology: NonEmptyStringSchema.optional(),
+  collectedAt: NonEmptyStringSchema.optional(),
+  models: z.array(TraceModelPricingSchema).min(2),
+  sessions: z.array(TraceSessionSchema).min(1),
+});
 
-function validateDatasetMetadata(data: TraceMetadataSlice, ctx: z.RefinementCtx): void {
-  const serialized = JSON.stringify({
-    name: data.name,
-    disclaimer: data.disclaimer,
-    methodology: data.methodology,
-    providers: data.providers,
-  });
-  if (containsSecretLikeText(serialized)) {
+type TraceDatasetBase = z.infer<typeof TraceDatasetBaseSchema>;
+
+function validateDatasetMetadata(data: TraceDatasetBase, ctx: z.RefinementCtx): void {
+  const secretPath = findSecretPath(data);
+  if (secretPath !== null) {
     ctx.addIssue({
       code: "custom",
-      path: ["methodology"],
-      message: "Trace metadata appears to contain secret/credential-like strings.",
+      path: secretPath,
+      message: "Trace dataset appears to contain secret/credential-like strings.",
     });
   }
   if (data.provenance !== "real-trace") return;
@@ -152,28 +195,16 @@ function validateSessionReferences(
   }
 }
 
-export const TraceDatasetSchema = z
-  .object({
-    schemaVersion: z.literal(1),
-    name: z.string().min(1),
-    provenance: TraceProvenanceSchema,
-    disclaimer: z.string().min(1).optional(),
-    providers: z.array(z.string().min(1)).default([]),
-    methodology: z.string().min(1).optional(),
-    collectedAt: z.string().min(1).optional(),
-    models: z.array(TraceModelPricingSchema).min(2),
-    sessions: z.array(TraceSessionSchema).min(1),
-  })
-  .superRefine((data, ctx) => {
-    validateDatasetMetadata(data, ctx);
-    const modelIds = new Set(data.models.map((m) => m.id));
-    if (modelIds.size !== data.models.length) {
-      ctx.addIssue({ code: "custom", path: ["models"], message: "Duplicate model id found." });
-    }
-    for (const [sIdx, session] of data.sessions.entries()) {
-      validateSessionReferences(session, sIdx, modelIds, ctx);
-    }
-  });
+export const TraceDatasetSchema = TraceDatasetBaseSchema.superRefine((data, ctx) => {
+  validateDatasetMetadata(data, ctx);
+  const modelIds = new Set(data.models.map((m) => m.id));
+  if (modelIds.size !== data.models.length) {
+    ctx.addIssue({ code: "custom", path: ["models"], message: "Duplicate model id found." });
+  }
+  for (const [sIdx, session] of data.sessions.entries()) {
+    validateSessionReferences(session, sIdx, modelIds, ctx);
+  }
+});
 
 export type TraceDataset = z.infer<typeof TraceDatasetSchema>;
 export type TraceModelPricing = z.infer<typeof TraceModelPricingSchema>;
@@ -380,6 +411,38 @@ function buildThinkingSample(params: ThinkingSampleParams): ThinkingEvalSample {
   };
 }
 
+const TIER_RANK: Readonly<Record<TraceModelPricing["tier"], number>> = {
+  fast: 0,
+  balanced: 1,
+  flagship: 2,
+};
+
+function turnSelectionRank(
+  turn: TraceTurn,
+  modelMap: ReadonlyMap<string, TraceModelPricing>,
+): [number, number] {
+  const tier = modelMap.get(turn.pacegateModelId)!.tier;
+  const workerRank = turn.boundary === "main_thread" ? 0 : 1;
+  return [TIER_RANK[tier], workerRank];
+}
+
+function selectEffectivePaceGateModelId(
+  sortedTurns: readonly TraceTurn[],
+  modelMap: ReadonlyMap<string, TraceModelPricing>,
+): string {
+  let bestTurn = sortedTurns[0]!;
+  let [bestTier, bestWorker] = turnSelectionRank(bestTurn, modelMap);
+  for (const turn of sortedTurns.slice(1)) {
+    const [tier, worker] = turnSelectionRank(turn, modelMap);
+    if (tier > bestTier || (tier === bestTier && worker >= bestWorker)) {
+      bestTurn = turn;
+      bestTier = tier;
+      bestWorker = worker;
+    }
+  }
+  return bestTurn.pacegateModelId;
+}
+
 function evaluateSession(
   session: TraceSession,
   ctx: SessionEvalContext,
@@ -408,6 +471,9 @@ function evaluateSession(
       perModelCosts,
       ctx,
     );
+    if (turn.hasWorkspaceSideEffect) {
+      sawWorkspaceWrite = true;
+    }
     prevStatelessModel = evaluateStatelessTurn(
       turn,
       isWarmPrefix,
@@ -426,17 +492,14 @@ function evaluateSession(
       hasExplicitThinking = true;
       sessionPgThinking += turn.thinkingTokens;
     }
-    if (turn.hasWorkspaceSideEffect) {
-      sawWorkspaceWrite = true;
-    }
   }
 
   if (session.modelOutcomes[session.flagshipModelId]) ctx.flagship.completed += 1;
   if (session.statelessCompleted) ctx.stateless.completed += 1;
   if (session.pacegateCompleted) ctx.pacegate.completed += 1;
 
-  const finalTurnModel = sortedTurns.at(-1)!.pacegateModelId;
-  const selected = Math.max(ctx.modelOrder.indexOf(finalTurnModel), 0);
+  const effectiveModel = selectEffectivePaceGateModelId(sortedTurns, ctx.modelMap);
+  const selected = Math.max(ctx.modelOrder.indexOf(effectiveModel), 0);
 
   return {
     turnCount: sortedTurns.length,
