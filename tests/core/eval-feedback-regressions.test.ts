@@ -27,6 +27,7 @@ import {
 import { SessionLifecycleStore } from "../../packages/core/state-store.ts";
 import type { ExecutionKind, TaskDifficulty, VerificationTier } from "../../packages/shared/contracts.ts";
 import { DEFAULT_HARNESS_POLICY } from "../../packages/shared/default-policy.ts";
+import { createBaseLifecycleDeps } from "./lifecycle-test-helpers.ts";
 
 const createdDirs: string[] = [];
 
@@ -44,31 +45,16 @@ function makeEvalAssignmentsResponse(featureKey: string, releaseVersion: string)
 }
 
 function createTestLifecycle(overrides?: Partial<Parameters<typeof createSessionLifecycle>[0]>) {
-  return createSessionLifecycle({
-    dataDir: makeTempDir(),
-    appVersion: () => "0.2.0",
-    controlPlaneUrl: () => null,
-    gatewayBaseUrl: () => null,
-    userToken: () => null,
-    defaultPolicy: DEFAULT_HARNESS_POLICY,
-    getRecentExchanges: () => [],
-    getThreadMeta: () => ({ driverKind: "codex", model: "gpt-4.1", place: "local", contextPct: 10 }),
-    hasWorkspaceDiff: () => false,
-    startFresh: () => null,
-    spawnEphemeralWorker: async () => null,
-    sendToWorker: async () => false,
-    deleteWorkerTask: () => {},
-    appendMainNotice: () => {},
-    scheduleWarmCompact: () => {},
-    interruptWorker: async () => {},
-    replayWithPriorContext: async () => {},
-    broadcastLifecycle: () => {},
-    botIdForMainThread: () => "bot-a",
-    readBody: async () => ({}),
-    mayChat: () => true,
-    isOwnerOrAdmin: (auth) => Boolean((auth as { admin?: boolean } | null)?.admin),
-    ...overrides,
-  });
+  return createSessionLifecycle(
+    createBaseLifecycleDeps(makeTempDir(), {
+      appVersion: () => "0.2.0",
+      defaultPolicy: DEFAULT_HARNESS_POLICY,
+      getThreadMeta: () => ({ driverKind: "codex", model: "gpt-4.1", place: "local", contextPct: 10 }),
+      botIdForMainThread: () => "bot-a",
+      isOwnerOrAdmin: (auth) => Boolean((auth as { admin?: boolean } | null)?.admin),
+      ...overrides,
+    }),
+  );
 }
 
 afterEach(() => {

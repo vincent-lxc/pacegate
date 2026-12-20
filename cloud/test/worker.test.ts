@@ -38,33 +38,51 @@ function withAuthEnv(env: Record<string, unknown>): Env {
   return { HARNESS_HMAC_SECRET: TEST_HMAC_SECRET, ...env } as unknown as Env;
 }
 
+async function postSignedDecide(
+  worker: ReturnType<typeof createPaceGateCloudWorker>,
+  env: Env,
+  opts: {
+    userId?: string;
+    plan?: "free" | "pro" | "pro_plus";
+    phase?: "direct" | "clarifying";
+    currentMessage?: string;
+    runtime?: Record<string, unknown>;
+  },
+) {
+  return worker.fetch(
+    new Request("https://internal/v1/harness/decide", {
+      method: "POST",
+      headers: await signedHeaders("POST", "/v1/harness/decide", opts.userId ?? "usr_dyn", opts.plan ?? "pro", {
+        "content-type": "application/json",
+      }),
+      body: JSON.stringify({
+        seam: "sessionLifecycle",
+        phase: opts.phase ?? "direct",
+        state: { currentMessage: opts.currentMessage ?? "Analyze concurrency bottleneck" },
+        questions: {
+          intentClarity: { type: "choice", instructions: "classify", criteria: { clear_small: "s", clear_actionable: "a" } },
+          topicShift: { type: "noul", instructions: "shift" },
+          ...(opts.runtime
+            ? {
+                needsIsolatedExec: { type: "noul", instructions: "iso" },
+                taskDifficulty: { type: "choice", instructions: "diff", criteria: { standard: "st", deep_reasoning: "d" } },
+              }
+            : {}),
+        },
+        ...(opts.runtime ? { runtime: opts.runtime } : {}),
+      }),
+    }),
+    env,
+  );
+}
+
 async function postDecide(
   worker: ReturnType<typeof createPaceGateCloudWorker>,
   env: Env,
   runtime: Record<string, unknown>,
   phase: "direct" | "clarifying" = "direct",
 ) {
-  const res = await worker.fetch(
-    new Request("https://internal/v1/harness/decide", {
-      method: "POST",
-      headers: await signedHeaders("POST", "/v1/harness/decide", "usr_dyn", "pro", {
-        "content-type": "application/json",
-      }),
-      body: JSON.stringify({
-        seam: "sessionLifecycle",
-        phase,
-        state: { currentMessage: "Analyze concurrency bottleneck" },
-        questions: {
-          intentClarity: { type: "choice", instructions: "classify", criteria: { clear_small: "s", clear_actionable: "a" } },
-          topicShift: { type: "noul", instructions: "shift" },
-          needsIsolatedExec: { type: "noul", instructions: "iso" },
-          taskDifficulty: { type: "choice", instructions: "diff", criteria: { standard: "st", deep_reasoning: "d" } },
-        },
-        runtime,
-      }),
-    }),
-    env,
-  );
+  const res = await postSignedDecide(worker, env, { runtime, phase });
   expect(res.status).toBe(200);
   return (await res.json()) as {
     policyVersion: string;
@@ -1295,24 +1313,11 @@ describe("pacegate-cloud Worker", () => {
     expect(await limitedRes?.json()).toMatchObject({ error: "telemetry_rate_limited" });
 
     // /v1/harness/decide quota remains unaffected for the same caller
-    const decideRes = await worker.fetch(
-      new Request("https://internal/v1/harness/decide", {
-        method: "POST",
-        headers: await signedHeaders("POST", "/v1/harness/decide", "usr_tel_rl", "free", {
-          "content-type": "application/json",
-        }),
-        body: JSON.stringify({
-          seam: "sessionLifecycle",
-          phase: "direct",
-          state: { currentMessage: "hello" },
-          questions: {
-            intentClarity: { type: "choice", instructions: "classify", criteria: { clear_small: "s", clear_actionable: "a" } },
-            topicShift: { type: "noul", instructions: "shift" },
-          },
-        }),
-      }),
-      env,
-    );
+    const decideRes = await postSignedDecide(worker, env, {
+      userId: "usr_tel_rl",
+      plan: "free",
+      currentMessage: "hello",
+    });
     expect(decideRes.status).toBe(200);
   });
 });
