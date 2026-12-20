@@ -1226,4 +1226,180 @@ describe("Stage 3 Stateful Cascade core, handoff, telemetry & eval guards", () =
     expect(escalatedSnap.lastDecision?.action).toBe("cascade_escalate");
     expect(escalatedSnap.lastDecision?.taskDifficulty).toBe("deep_reasoning");
   });
+
+  it("preserves difficultyProbs across verifying/rework into cascade escalation and stays backward compatible with legacy cards (P2-1)", async () => {
+    const dataDir = tempDirs.makeTempDir();
+    const workspaceDir = tempDirs.makeTempDir();
+    const store = new SessionLifecycleStore(dataDir);
+    let workerCounter = 0;
+    const basePolicy = makeStage3Policy({}, { checkpointMaxAutoFixRounds: 0, fullSignoffMaxAutoFixRounds: 0 });
+    const stricterPolicy: HarnessPolicyBundle = {
+      ...basePolicy,
+      thresholds: {
+        ...basePolicy.thresholds,
+        difficultyMinConfidence: 0.65,
+      },
+      difficultyRules: basePolicy.difficultyRules.map((rule) => {
+        if (rule.difficulty === "complex") return { ...rule, minConfidence: 0.65 };
+        if (rule.difficulty === "deep_reasoning") return { ...rule, minConfidence: 0.7 };
+        return rule;
+      }),
+    };
+    const probs = { standard: 0.2, complex: 0.45, deep_reasoning: 0.35 };
+
+    // Contrast: without difficultyProbs, top-p 0.45 < 0.65 degrades complex -> standard -> promotes only to complex.
+    const withoutProbs = selectCascadeEscalationPolicy({
+      policy: stricterPolicy,
+      driverKind: "codex",
+      instanceId: "inst-openai-main",
+      currentModel: "gpt-4.1",
+      difficulty: "complex",
+      difficultyP: 0.45,
+      catalogModels: SAMPLE_CATALOG,
+    });
+    expect(withoutProbs?.policy.autoRoute?.difficulty).toBe("complex");
+
+    const withProbs = selectCascadeEscalationPolicy({
+      policy: stricterPolicy,
+      driverKind: "codex",
+      instanceId: "inst-openai-main",
+      currentModel: "gpt-4.1",
+      difficulty: "complex",
+      difficultyP: 0.45,
+      difficultyProbs: probs,
+      catalogModels: SAMPLE_CATALOG,
+    });
+    expect(withProbs?.policy.autoRoute?.difficulty).toBe("deep_reasoning");
+
+    const judge = new SessionLifecycleJudgeClient({
+      gatewayBaseUrl: () => null,
+      gatewayToken: () => null,
+      defaultPolicy: stricterPolicy,
+      localDecide: async () => ({
+        ok: true,
+        provider: "local",
+        answers: {
+          intentClarity: { choice: "clear_actionable", pTop: 0.95 },
+          topicShift: { p: 0.05 },
+          needsIsolatedExec: { p: 0.95 },
+          taskDifficulty: { choice: "complex", pTop: 0.45, probabilities: probs },
+          executionKind: { choice: "workspace_build", pTop: 0.9 },
+          verificationTier: { choice: "checkpoint", pTop: 0.9 },
+        },
+      }),
+    });
+    const runtime: HarnessThreadRuntimeContext = {
+      driverKind: "codex",
+      instanceId: "inst-openai-main",
+      model: "gpt-4.1",
+      place: "local",
+      contextPct: 25,
+      offeredEffortLevels: ["low", "medium", "high", "xhigh"],
+      catalogModels: SAMPLE_CATALOG,
+    };
+    const engine = new SessionLifecycleEngine({
+      store,
+      judge,
+      getRecentExchanges: () => [
+        { role: "user", text: "prior context" },
+        { role: "assistant", text: "ready" },
+      ],
+      getContextUsagePct: () => ({ pct: runtime.contextPct, instanceId: runtime.instanceId }),
+      getThreadRuntime: () => runtime,
+      hasWorkspaceDiff: () => false,
+      getWorkspaceDir: () => workspaceDir,
+      startFresh: () => null,
+      spawnEphemeralWorker: async (input) => {
+        workerCounter += 1;
+        const workerId = `w-probs-${workerCounter}`;
+        input.onWorkerCreated?.(workerId);
+        return { workerThreadId: workerId };
+      },
+      sendToWorker: async () => false,
+      deleteWorkerTask: () => {},
+      appendMainNotice: () => {},
+      scheduleWarmCompact: () => {},
+      interruptWorker: async () => {},
+      replayWithPriorContext: async () => {},
+      broadcastState: () => {},
+    });
+
+    const start = await engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "th-probs",
+      text: "Create module.js and verify syntax",
+    });
+    expect(start.kind).toBe("handled_by_worker");
+    expect(start.decision?.taskDifficulty).toBe("complex");
+    expect(start.decision?.taskDifficultyP).toBe(0.45);
+    expect(start.decision?.taskDifficultyProbs).toEqual(probs);
+    expect(store.getThread("th-probs").isolatedTask).toMatchObject({
+      taskDifficulty: "complex",
+      taskDifficultyP: 0.45,
+      taskDifficultyProbs: probs,
+      routeModel: "gpt-4.1",
+    });
+
+    writeFileSync(join(workspaceDir, "module.js"), "const broken = ;\n");
+    await engine.afterTurn({
+      botId: "b1",
+      threadId: "w-probs-1",
+      ok: true,
+      stopped: false,
+      replyText: "Created `module.js`.",
+    });
+
+    const escalatedSnap = store.getThread("th-probs");
+    expect(escalatedSnap.isolatedTask?.workerThreadId).toBe("w-probs-2");
+    expect(escalatedSnap.isolatedTask?.routeModel).toBe("gpt-5");
+    expect(escalatedSnap.isolatedTask?.routeTier).toBe("flagship");
+    expect(escalatedSnap.isolatedTask?.taskDifficulty).toBe("deep_reasoning");
+    expect(escalatedSnap.isolatedTask?.taskDifficultyP).toBe(0.45);
+    expect(escalatedSnap.isolatedTask?.taskDifficultyProbs).toEqual(probs);
+    expect(escalatedSnap.lastDecision?.action).toBe("cascade_escalate");
+    expect(escalatedSnap.lastDecision?.taskDifficulty).toBe("deep_reasoning");
+    expect(escalatedSnap.lastDecision?.taskDifficultyProbs).toEqual(probs);
+
+    // Backward compatibility: legacy isolatedTask without taskDifficultyP/taskDifficultyProbs still escalates.
+    const legacyCard: IsolatedTaskCardState = {
+      mainThreadId: "th-legacy",
+      workerThreadId: "w-legacy-1",
+      brief: "Create legacy.js",
+      status: "running",
+      recentSteps: [],
+      verificationTier: "checkpoint",
+      verificationRound: 0,
+      routeModel: "gpt-4.1",
+      routeTier: "balanced",
+      taskDifficulty: "complex",
+      updatedAt: 100,
+    };
+    store.patchThread("th-legacy", {
+      phase: "executing_isolated",
+      isolatedTask: legacyCard,
+      lastDecision: {
+        at: 100,
+        layer: "layer0",
+        provider: "local",
+        latencyMs: 0,
+        intentClarity: "clear_actionable",
+        clarityP: 0.9,
+        topicShiftP: 0,
+        taskDifficulty: "complex",
+        action: "spawn_isolated",
+      },
+    });
+    writeFileSync(join(workspaceDir, "legacy.js"), "const oops = ;\n");
+    await engine.afterTurn({
+      botId: "b1",
+      threadId: "w-legacy-1",
+      ok: true,
+      stopped: false,
+      replyText: "Created `legacy.js`.",
+    });
+    const legacyEscalated = store.getThread("th-legacy");
+    expect(legacyEscalated.isolatedTask?.routeModel).toBe("gpt-5");
+    expect(legacyEscalated.isolatedTask?.routeTier).toBe("flagship");
+    expect(legacyEscalated.lastDecision?.action).toBe("cascade_escalate");
+  });
 });
