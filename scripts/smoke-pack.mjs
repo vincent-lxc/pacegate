@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import zlib from "node:zlib";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const REPO_NODE_MODULES = path.join(ROOT, "node_modules");
@@ -50,12 +51,126 @@ function linkDep(targetModulesDir, depName) {
   fs.symlinkSync(src, dest, "dir");
 }
 
-function verifyTarballContents(tarballPath) {
-  const raw = execFileSync("tar", ["-tzf", tarballPath], { encoding: "utf8" });
-  const entries = raw
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
+function isAllZeroBlock(buf, offset) {
+  for (let i = 0; i < 512; i += 1) {
+    if (buf[offset + i] !== 0) return false;
+  }
+  return true;
+}
+
+function readTarString(buf, start, end) {
+  let stop = start;
+  while (stop < end && buf[stop] !== 0) {
+    stop += 1;
+  }
+  return buf.subarray(start, stop).toString("utf8");
+}
+
+function readTarHeaderSize(header) {
+  const raw = readTarString(header, 124, 136).trim();
+  return raw ? Number.parseInt(raw, 8) || 0 : 0;
+}
+
+function parsePaxPath(payload) {
+  for (const line of payload.split("\n")) {
+    const spaceIdx = line.indexOf(" ");
+    if (spaceIdx === -1) continue;
+    const kv = line.slice(spaceIdx + 1).trimEnd();
+    if (kv.startsWith("path=")) {
+      return kv.slice(5);
+    }
+  }
+  return undefined;
+}
+
+function nextPendingLongName(typeFlag, payload, current) {
+  if (typeFlag === "x") {
+    return parsePaxPath(payload) ?? current;
+  }
+  if (typeFlag === "L") {
+    return payload.replace(/\0+$/, "").trimEnd();
+  }
+  return undefined;
+}
+
+function resolveTarEntryName(header, pendingLongName) {
+  if (pendingLongName) {
+    return pendingLongName.replace(/^\.\//, "");
+  }
+  const name = readTarString(header, 0, 100);
+  const prefix = readTarString(header, 345, 500);
+  const combined = prefix ? `${prefix}/${name}` : name;
+  return combined.replace(/^\.\//, "");
+}
+
+function isRegularFileType(typeFlag) {
+  return typeFlag === "0" || typeFlag === "\0";
+}
+
+function parseTarEntries(tgzPath) {
+  const tarBuf = zlib.gunzipSync(fs.readFileSync(tgzPath));
+  const entries = [];
+  let offset = 0;
+  let pendingLongName;
+
+  while (offset + 512 <= tarBuf.length) {
+    if (isAllZeroBlock(tarBuf, offset)) break;
+    const header = tarBuf.subarray(offset, offset + 512);
+    const size = readTarHeaderSize(header);
+    const typeFlag = String.fromCharCode(header[156]);
+    const dataStart = offset + 512;
+    const dataEnd = dataStart + size;
+    offset = dataStart + Math.ceil(size / 512) * 512;
+
+    if (typeFlag === "x" || typeFlag === "L") {
+      const payload = tarBuf.subarray(dataStart, dataEnd).toString("utf8");
+      pendingLongName = nextPendingLongName(typeFlag, payload, pendingLongName);
+      continue;
+    }
+
+    const name = resolveTarEntryName(header, pendingLongName);
+    pendingLongName = undefined;
+    if (isRegularFileType(typeFlag)) {
+      entries.push({ name, data: tarBuf.subarray(dataStart, dataEnd) });
+    }
+  }
+  return entries;
+}
+
+function resolveStrippedDestPath(rootDest, entryName) {
+  const segments = entryName.split("/").slice(1);
+  if (segments.length === 0) return null;
+  if (segments.some((seg) => seg === "..")) {
+    throw new Error(`Unsafe tarball entry path: ${entryName}`);
+  }
+  const rootResolved = path.resolve(rootDest);
+  const destPath = path.resolve(rootResolved, ...segments);
+  if (!destPath.startsWith(`${rootResolved}${path.sep}`)) {
+    throw new Error(`Tarball entry escapes target directory: ${entryName}`);
+  }
+  return destPath;
+}
+
+function extractTarEntriesStripOne(tarEntries, destDir) {
+  for (const { name, data } of tarEntries) {
+    const destPath = resolveStrippedDestPath(destDir, name);
+    if (!destPath) continue;
+    fs.mkdirSync(path.dirname(destPath), { recursive: true });
+    fs.writeFileSync(destPath, data);
+  }
+}
+
+function assertAllowedTarEntry(entry) {
+  if (FORBIDDEN_TAR_PREFIXES.some((prefix) => entry.startsWith(prefix))) {
+    throw new Error(`Tarball contains forbidden path: ${entry}`);
+  }
+  if ((entry.endsWith(".ts") || entry.endsWith(".tsx")) && !entry.endsWith(".d.ts")) {
+    throw new Error(`Tarball contains raw TypeScript source file: ${entry}`);
+  }
+}
+
+function verifyTarballContents(tarEntries) {
+  const entries = tarEntries.map((entry) => entry.name);
   const entrySet = new Set(entries);
 
   for (const required of REQUIRED_TAR_ENTRIES) {
@@ -64,14 +179,34 @@ function verifyTarballContents(tarballPath) {
     }
   }
   for (const entry of entries) {
-    if (FORBIDDEN_TAR_PREFIXES.some((prefix) => entry.startsWith(prefix))) {
-      throw new Error(`Tarball contains forbidden path: ${entry}`);
-    }
-    if ((entry.endsWith(".ts") || entry.endsWith(".tsx")) && !entry.endsWith(".d.ts")) {
-      throw new Error(`Tarball contains raw TypeScript source file: ${entry}`);
-    }
+    assertAllowedTarEntry(entry);
   }
   console.log(`Tarball manifest verified (${entries.length} files, 0 forbidden entries).`);
+}
+
+function isValidJsCliPath(candidate) {
+  return (
+    typeof candidate === "string" &&
+    path.isAbsolute(candidate) &&
+    (candidate.endsWith(".js") || candidate.endsWith(".cjs")) &&
+    fs.existsSync(candidate)
+  );
+}
+
+function resolvePackagerCli() {
+  const nodeDir = path.dirname(process.execPath);
+  const candidates = [
+    path.resolve(nodeDir, "..", "lib", "node_modules", "npm", "bin", "npm-cli.js"),
+    path.resolve(nodeDir, "node_modules", "npm", "bin", "npm-cli.js"),
+    "/usr/share/nodejs/npm/bin/npm-cli.js",
+    process.env.npm_execpath,
+  ];
+  for (const candidate of candidates) {
+    if (isValidJsCliPath(candidate)) {
+      return candidate;
+    }
+  }
+  throw new Error("Could not locate an absolute npm/pnpm JavaScript CLI entrypoint.");
 }
 
 function runTscCheck(consumerDir, mode, configObj, pkgName) {
@@ -124,25 +259,28 @@ function main() {
   const pkgName = String(pkg.name);
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pacegate-pack-smoke-"));
   try {
-    const packedOut = execFileSync("npm", ["pack", "--pack-destination", tmpDir], {
-      cwd: ROOT,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "inherit"],
-    });
-    const tgzName = packedOut.trim().split(/\r?\n/).pop();
-    if (!tgzName || !tgzName.endsWith(".tgz")) {
-      throw new Error(`Unexpected npm pack output: ${packedOut}`);
+    const packedOut = execFileSync(
+      process.execPath,
+      [resolvePackagerCli(), "pack", "--pack-destination", tmpDir],
+      {
+        cwd: ROOT,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "inherit"],
+      },
+    );
+    const packedLine = packedOut.trim().split(/\r?\n/).at(-1)?.trim();
+    if (!packedLine?.endsWith(".tgz")) {
+      throw new Error(`Unexpected pack output: ${packedOut}`);
     }
-    const tarballPath = path.join(tmpDir, tgzName);
-    verifyTarballContents(tarballPath);
+    const tarballPath = path.isAbsolute(packedLine) ? packedLine : path.join(tmpDir, packedLine);
+    const tarEntries = parseTarEntries(tarballPath);
+    verifyTarballContents(tarEntries);
 
     const consumerDir = path.join(tmpDir, "consumer");
     const consumerModules = path.join(consumerDir, "node_modules");
     const pkgDest = path.join(consumerModules, ...pkgName.split("/"));
     fs.mkdirSync(pkgDest, { recursive: true });
-    execFileSync("tar", ["-xzf", tarballPath, "-C", pkgDest, "--strip-components=1"], {
-      stdio: "inherit",
-    });
+    extractTarEntriesStripOne(tarEntries, pkgDest);
 
     for (const dep of ["zod", "react", "react-dom", "lucide-react", "@types"]) {
       linkDep(consumerModules, dep);

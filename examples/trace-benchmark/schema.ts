@@ -6,8 +6,18 @@ import {
   type ThinkingEvalSample,
 } from "../../packages/shared/index.ts";
 
-const SECRET_LIKE_RE =
-  /(?:\bsk-[a-zA-Z0-9_-]{16,}\b|\bghp_[a-zA-Z0-9]{20,}\b|\bnpm_[a-zA-Z0-9]{20,}\b|\bAKIA[0-9A-Z]{16}\b|-----BEGIN [A-Z ]*PRIVATE KEY-----|\bBearer\s+[A-Za-z0-9._-]{16,})/i;
+const SECRET_LIKE_PATTERNS: readonly RegExp[] = [
+  /\bsk-[a-z0-9_-]{16,}\b/i,
+  /\bghp_[a-z0-9]{20,}\b/i,
+  /\bnpm_[a-z0-9]{20,}\b/i,
+  /\bAKIA[0-9A-Z]{16}\b/,
+  /-----BEGIN [A-Z ]{1,32}PRIVATE KEY-----/,
+  /\bBearer\s+[a-z0-9._-]{16,}/i,
+];
+
+function containsSecretLikeText(text: string): boolean {
+  return SECRET_LIKE_PATTERNS.some((pattern) => pattern.test(text));
+}
 
 export const TraceProvenanceSchema = z.enum(["synthetic", "real-trace"]);
 
@@ -47,6 +57,101 @@ export const TraceSessionSchema = z.object({
   turns: z.array(TraceTurnSchema).min(1),
 });
 
+type TraceTurn = z.infer<typeof TraceTurnSchema>;
+type TraceSession = z.infer<typeof TraceSessionSchema>;
+
+interface TraceMetadataSlice {
+  name: string;
+  provenance: "synthetic" | "real-trace";
+  disclaimer?: string;
+  methodology?: string;
+  providers: string[];
+}
+
+function validateDatasetMetadata(data: TraceMetadataSlice, ctx: z.RefinementCtx): void {
+  const serialized = JSON.stringify({
+    name: data.name,
+    disclaimer: data.disclaimer,
+    methodology: data.methodology,
+    providers: data.providers,
+  });
+  if (containsSecretLikeText(serialized)) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["methodology"],
+      message: "Trace metadata appears to contain secret/credential-like strings.",
+    });
+  }
+  if (data.provenance !== "real-trace") return;
+  if (data.providers.length === 0) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["providers"],
+      message: "real-trace datasets must specify at least one provider.",
+    });
+  }
+  if (!data.methodology) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["methodology"],
+      message: "real-trace datasets must document collection methodology.",
+    });
+  }
+}
+
+function validateTurnReferences(
+  turn: TraceTurn,
+  sIdx: number,
+  tIdx: number,
+  modelIds: Set<string>,
+  ctx: z.RefinementCtx,
+): void {
+  if (turn.stablePrefixTokens > turn.promptTokens) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["sessions", sIdx, "turns", tIdx, "stablePrefixTokens"],
+      message: "stablePrefixTokens cannot exceed promptTokens.",
+    });
+  }
+  for (const field of ["statelessModelId", "pacegateModelId"] as const) {
+    const id = turn[field];
+    if (!modelIds.has(id)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["sessions", sIdx, "turns", tIdx, field],
+        message: `Unknown model id: ${id}`,
+      });
+    }
+  }
+}
+
+function validateSessionReferences(
+  session: TraceSession,
+  sIdx: number,
+  modelIds: Set<string>,
+  ctx: z.RefinementCtx,
+): void {
+  if (!modelIds.has(session.flagshipModelId)) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["sessions", sIdx, "flagshipModelId"],
+      message: `Unknown flagshipModelId: ${session.flagshipModelId}`,
+    });
+  }
+  for (const mId of modelIds) {
+    if (typeof session.modelOutcomes[mId] !== "boolean") {
+      ctx.addIssue({
+        code: "custom",
+        path: ["sessions", sIdx, "modelOutcomes", mId],
+        message: `Missing boolean outcome for model ${mId}`,
+      });
+    }
+  }
+  for (const [tIdx, turn] of session.turns.entries()) {
+    validateTurnReferences(turn, sIdx, tIdx, modelIds, ctx);
+  }
+}
+
 export const TraceDatasetSchema = z
   .object({
     schemaVersion: z.literal(1),
@@ -60,77 +165,13 @@ export const TraceDatasetSchema = z
     sessions: z.array(TraceSessionSchema).min(1),
   })
   .superRefine((data, ctx) => {
-    const serialized = JSON.stringify({
-      name: data.name,
-      disclaimer: data.disclaimer,
-      methodology: data.methodology,
-      providers: data.providers,
-    });
-    if (SECRET_LIKE_RE.test(serialized)) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["methodology"],
-        message: "Trace metadata appears to contain secret/credential-like strings.",
-      });
-    }
-    if (data.provenance === "real-trace") {
-      if (data.providers.length === 0) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["providers"],
-          message: "real-trace datasets must specify at least one provider.",
-        });
-      }
-      if (!data.methodology) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["methodology"],
-          message: "real-trace datasets must document collection methodology.",
-        });
-      }
-    }
-
+    validateDatasetMetadata(data, ctx);
     const modelIds = new Set(data.models.map((m) => m.id));
     if (modelIds.size !== data.models.length) {
       ctx.addIssue({ code: "custom", path: ["models"], message: "Duplicate model id found." });
     }
-
     for (const [sIdx, session] of data.sessions.entries()) {
-      if (!modelIds.has(session.flagshipModelId)) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["sessions", sIdx, "flagshipModelId"],
-          message: `Unknown flagshipModelId: ${session.flagshipModelId}`,
-        });
-      }
-      for (const mId of modelIds) {
-        if (typeof session.modelOutcomes[mId] !== "boolean") {
-          ctx.addIssue({
-            code: "custom",
-            path: ["sessions", sIdx, "modelOutcomes", mId],
-            message: `Missing boolean outcome for model ${mId}`,
-          });
-        }
-      }
-      for (const [tIdx, turn] of session.turns.entries()) {
-        if (turn.stablePrefixTokens > turn.promptTokens) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["sessions", sIdx, "turns", tIdx, "stablePrefixTokens"],
-            message: "stablePrefixTokens cannot exceed promptTokens.",
-          });
-        }
-        for (const field of ["statelessModelId", "pacegateModelId"] as const) {
-          const id = turn[field];
-          if (!modelIds.has(id)) {
-            ctx.addIssue({
-              code: "custom",
-              path: ["sessions", sIdx, "turns", tIdx, field],
-              message: `Unknown model id: ${id}`,
-            });
-          }
-        }
-      }
+      validateSessionReferences(session, sIdx, modelIds, ctx);
     }
   });
 
@@ -184,212 +225,290 @@ function computeTurnCost(
   );
 }
 
-function finalizeSummary(
-  cost: number,
-  completed: number,
-  sessionCount: number,
-  totalPrompt: number,
-  cachedHit: number,
-  cacheBustEvents: number,
-  dirtyWorkspaceRetryEvents: number,
-  totalOutput: number,
-): PolicyEvaluationSummary {
+interface PolicyAccumulator {
+  cost: number;
+  completed: number;
+  totalPrompt: number;
+  cachedHit: number;
+  cacheBustEvents: number;
+  dirtyWorkspaceRetryEvents: number;
+  totalOutput: number;
+}
+
+interface SessionEvalContext {
+  models: TraceModelPricing[];
+  modelMap: Map<string, TraceModelPricing>;
+  modelOrder: string[];
+  flagship: PolicyAccumulator;
+  stateless: PolicyAccumulator;
+  pacegate: PolicyAccumulator;
+}
+
+interface ThinkingSampleParams {
+  session: TraceSession;
+  sessionPgCost: number;
+  sessionFlagshipCost: number;
+  sessionPgPrompt: number;
+  sessionPgOutput: number;
+  sessionPgThinking: number;
+  hasExplicitThinking: boolean;
+  sessionCascadeHops: number;
+}
+
+function createPolicyAccumulator(): PolicyAccumulator {
   return {
-    totalCostUsd: round4(cost),
-    completionRate: round4(completed / sessionCount),
-    totalPromptTokens: totalPrompt,
-    cachedHitTokens: cachedHit,
-    cacheHitRatePct: totalPrompt > 0 ? round2((cachedHit / totalPrompt) * 100) : 0,
-    cacheBustEvents,
-    dirtyWorkspaceRetryEvents,
-    totalOutputTokens: totalOutput,
+    cost: 0,
+    completed: 0,
+    totalPrompt: 0,
+    cachedHit: 0,
+    cacheBustEvents: 0,
+    dirtyWorkspaceRetryEvents: 0,
+    totalOutput: 0,
   };
+}
+
+function recordPolicyTurn(
+  acc: PolicyAccumulator,
+  cost: number,
+  promptTokens: number,
+  cachedTokens: number,
+  outputTokens: number,
+): void {
+  acc.cost += cost;
+  acc.totalPrompt += promptTokens;
+  acc.cachedHit += cachedTokens;
+  acc.totalOutput += outputTokens;
+}
+
+function finalizeSummary(acc: PolicyAccumulator, sessionCount: number): PolicyEvaluationSummary {
+  return {
+    totalCostUsd: round4(acc.cost),
+    completionRate: round4(acc.completed / sessionCount),
+    totalPromptTokens: acc.totalPrompt,
+    cachedHitTokens: acc.cachedHit,
+    cacheHitRatePct: acc.totalPrompt > 0 ? round2((acc.cachedHit / acc.totalPrompt) * 100) : 0,
+    cacheBustEvents: acc.cacheBustEvents,
+    dirtyWorkspaceRetryEvents: acc.dirtyWorkspaceRetryEvents,
+    totalOutputTokens: acc.totalOutput,
+  };
+}
+
+function accumulateFlagshipAndModelCosts(
+  turn: TraceTurn,
+  isWarmPrefix: boolean,
+  flagshipModel: TraceModelPricing,
+  perModelCosts: number[],
+  ctx: SessionEvalContext,
+): number {
+  const cached = isWarmPrefix ? turn.stablePrefixTokens : 0;
+  const cost = computeTurnCost(flagshipModel, turn.promptTokens, cached, turn.outputTokens);
+  recordPolicyTurn(ctx.flagship, cost, turn.promptTokens, cached, turn.outputTokens);
+  for (const [mIdx, model] of ctx.models.entries()) {
+    perModelCosts[mIdx] =
+      perModelCosts[mIdx]! + computeTurnCost(model, turn.promptTokens, cached, turn.outputTokens);
+  }
+  return cost;
+}
+
+function evaluateStatelessTurn(
+  turn: TraceTurn,
+  isWarmPrefix: boolean,
+  sawWorkspaceWrite: boolean,
+  prevModel: string | null,
+  ctx: SessionEvalContext,
+): string {
+  // Stateless mid-thread router: swapping models on warm thread busts KV-cache prefix.
+  const model = ctx.modelMap.get(turn.statelessModelId)!;
+  const swapped = prevModel !== null && prevModel !== turn.statelessModelId;
+  const cached = isWarmPrefix && !swapped ? turn.stablePrefixTokens : 0;
+  if (swapped) {
+    ctx.stateless.cacheBustEvents += 1;
+  }
+  if (turn.statelessBlindRetry && sawWorkspaceWrite) {
+    ctx.stateless.dirtyWorkspaceRetryEvents += 1;
+  }
+  const cost = computeTurnCost(model, turn.promptTokens, cached, turn.outputTokens);
+  recordPolicyTurn(ctx.stateless, cost, turn.promptTokens, cached, turn.outputTokens);
+  return turn.statelessModelId;
+}
+
+function evaluatePaceGateTurn(
+  turn: TraceTurn,
+  prevMainModel: string | null,
+  ctx: SessionEvalContext,
+): { nextMainModel: string | null; cost: number; cascadeHop: number } {
+  // PaceGate cache-safe routing: main thread keeps model fixed; model tier switches occur
+  // only in ephemeral isolated/cascade workers (clean boundary).
+  const model = ctx.modelMap.get(turn.pacegateModelId)!;
+  let cached = 0;
+  let nextMainModel = prevMainModel;
+  let cascadeHop = 0;
+
+  if (turn.boundary === "main_thread") {
+    const swappedMain = prevMainModel !== null && prevMainModel !== turn.pacegateModelId;
+    if (swappedMain) {
+      ctx.pacegate.cacheBustEvents += 1;
+    } else if (prevMainModel !== null) {
+      cached = turn.stablePrefixTokens;
+    }
+    nextMainModel = turn.pacegateModelId;
+  } else if (turn.boundary === "cascade_worker") {
+    cascadeHop = 1;
+  }
+
+  const cost = computeTurnCost(model, turn.promptTokens, cached, turn.outputTokens);
+  recordPolicyTurn(ctx.pacegate, cost, turn.promptTokens, cached, turn.outputTokens);
+  return { nextMainModel, cost, cascadeHop };
+}
+
+function buildThinkingSample(params: ThinkingSampleParams): ThinkingEvalSample {
+  const { session, sessionCascadeHops, hasExplicitThinking } = params;
+  return {
+    id: session.id,
+    bucket: session.bucket,
+    completion: session.pacegateCompleted ? 1 : 0,
+    outputTokens: params.sessionPgOutput,
+    ...(hasExplicitThinking ? { thinkingTokens: params.sessionPgThinking } : {}),
+    totalTokens: params.sessionPgPrompt + params.sessionPgOutput,
+    costUsd: round4(params.sessionPgCost),
+    baselineCompletion: session.modelOutcomes[session.flagshipModelId] ? 1 : 0,
+    baselineCostUsd: round4(params.sessionFlagshipCost),
+    falseClarifyOrIsolate: session.falseClarifyOrIsolate,
+    reworkCount: session.reworkCount,
+    cascadeHops: sessionCascadeHops,
+    ...(sessionCascadeHops > 0 ? { cascadeSucceeded: session.pacegateCompleted } : {}),
+  };
+}
+
+function evaluateSession(
+  session: TraceSession,
+  ctx: SessionEvalContext,
+): { turnCount: number; thinkingSample: ThinkingEvalSample; routingTrial: RoutingTrial } {
+  const flagshipModel = ctx.modelMap.get(session.flagshipModelId)!;
+  const sortedTurns = [...session.turns].sort((a, b) => a.turnIndex - b.turnIndex);
+  const perModelCosts = ctx.models.map(() => 0);
+
+  let sessionFlagshipCost = 0;
+  let sessionPgCost = 0;
+  let sessionPgPrompt = 0;
+  let sessionPgOutput = 0;
+  let sessionPgThinking = 0;
+  let hasExplicitThinking = false;
+  let sessionCascadeHops = 0;
+  let sawWorkspaceWrite = false;
+  let prevStatelessModel: string | null = null;
+  let prevPgMainModel: string | null = null;
+
+  for (const [idx, turn] of sortedTurns.entries()) {
+    const isWarmPrefix = idx > 0;
+    sessionFlagshipCost += accumulateFlagshipAndModelCosts(
+      turn,
+      isWarmPrefix,
+      flagshipModel,
+      perModelCosts,
+      ctx,
+    );
+    prevStatelessModel = evaluateStatelessTurn(
+      turn,
+      isWarmPrefix,
+      sawWorkspaceWrite,
+      prevStatelessModel,
+      ctx,
+    );
+    const pgTurn = evaluatePaceGateTurn(turn, prevPgMainModel, ctx);
+    prevPgMainModel = pgTurn.nextMainModel;
+    sessionPgCost += pgTurn.cost;
+    sessionCascadeHops += pgTurn.cascadeHop;
+
+    sessionPgPrompt += turn.promptTokens;
+    sessionPgOutput += turn.outputTokens;
+    if (turn.thinkingTokens !== undefined) {
+      hasExplicitThinking = true;
+      sessionPgThinking += turn.thinkingTokens;
+    }
+    if (turn.hasWorkspaceSideEffect) {
+      sawWorkspaceWrite = true;
+    }
+  }
+
+  if (session.modelOutcomes[session.flagshipModelId]) ctx.flagship.completed += 1;
+  if (session.statelessCompleted) ctx.stateless.completed += 1;
+  if (session.pacegateCompleted) ctx.pacegate.completed += 1;
+
+  const finalTurnModel = sortedTurns.at(-1)!.pacegateModelId;
+  const selected = Math.max(ctx.modelOrder.indexOf(finalTurnModel), 0);
+
+  return {
+    turnCount: sortedTurns.length,
+    thinkingSample: buildThinkingSample({
+      session,
+      sessionPgCost,
+      sessionFlagshipCost,
+      sessionPgPrompt,
+      sessionPgOutput,
+      sessionPgThinking,
+      hasExplicitThinking,
+      sessionCascadeHops,
+    }),
+    routingTrial: {
+      dataset: session.dataset,
+      difficulty: session.difficulty,
+      correct: ctx.modelOrder.map((mId) => Boolean(session.modelOutcomes[mId])),
+      costs: perModelCosts.map((c) => round4(c)),
+      selected,
+    },
+  };
+}
+
+function resolveDefaultDisclaimer(isEmpirical: boolean): string {
+  if (isEmpirical) {
+    return "Derived from anonymized real-trace records; verify methodology and pricing snapshot before citing.";
+  }
+  return "Synthetic pipeline verification fixture only. Do NOT cite these numbers as empirical savings or production benchmarks.";
+}
+
+function formatSignedPct(value: number | null): string {
+  if (value === null) return "n/a";
+  const sign = value > 0 ? "+" : "";
+  return `${sign}${value.toFixed(2)}%`;
+}
+
+function formatRatio(value: number | null): string {
+  return value === null ? "n/a" : value.toFixed(4);
 }
 
 export function evaluateTraceDataset(input: unknown): TraceBenchmarkReport {
   const dataset = TraceDatasetSchema.parse(input);
-  const modelMap = new Map(dataset.models.map((m) => [m.id, m]));
-  const modelOrder = dataset.models.map((m) => m.id);
-
-  let flagshipCost = 0;
-  let flagshipDone = 0;
-  let flagshipPrompt = 0;
-  let flagshipCached = 0;
-  let flagshipOut = 0;
-
-  let statelessCost = 0;
-  let statelessDone = 0;
-  let statelessPrompt = 0;
-  let statelessCached = 0;
-  let statelessBusts = 0;
-  let statelessDirtyRetries = 0;
-  let statelessOut = 0;
-
-  let pgCost = 0;
-  let pgDone = 0;
-  let pgPrompt = 0;
-  let pgCached = 0;
-  let pgBusts = 0;
-  let pgOut = 0;
+  const ctx: SessionEvalContext = {
+    models: dataset.models,
+    modelMap: new Map(dataset.models.map((m) => [m.id, m])),
+    modelOrder: dataset.models.map((m) => m.id),
+    flagship: createPolicyAccumulator(),
+    stateless: createPolicyAccumulator(),
+    pacegate: createPolicyAccumulator(),
+  };
 
   let turnCount = 0;
   const thinkingSamples: ThinkingEvalSample[] = [];
   const routingTrials: RoutingTrial[] = [];
 
   for (const session of dataset.sessions) {
-    const flagshipModel = modelMap.get(session.flagshipModelId)!;
-    const sortedTurns = [...session.turns].sort((a, b) => a.turnIndex - b.turnIndex);
-    turnCount += sortedTurns.length;
-
-    let sessionFlagshipCost = 0;
-    let sessionPgCost = 0;
-    let sessionPgOutput = 0;
-    let sessionPgThinking = 0;
-    let hasExplicitThinking = false;
-    let sessionPgPrompt = 0;
-    let sessionCascadeHops = 0;
-    let sawWorkspaceWrite = false;
-
-    let prevStatelessModel: string | null = null;
-    let prevPgMainModel: string | null = null;
-
-    const perModelCosts = dataset.models.map(() => 0);
-
-    for (const [idx, turn] of sortedTurns.entries()) {
-      const isWarmPrefix = idx > 0;
-      const fCached = isWarmPrefix ? turn.stablePrefixTokens : 0;
-      const fTurnCost = computeTurnCost(flagshipModel, turn.promptTokens, fCached, turn.outputTokens);
-      sessionFlagshipCost += fTurnCost;
-      flagshipCost += fTurnCost;
-      flagshipPrompt += turn.promptTokens;
-      flagshipCached += fCached;
-      flagshipOut += turn.outputTokens;
-
-      for (const [mIdx, m] of dataset.models.entries()) {
-        perModelCosts[mIdx] = perModelCosts[mIdx]! + computeTurnCost(m, turn.promptTokens, fCached, turn.outputTokens);
-      }
-
-      // Stateless mid-thread router: swapping models on warm thread busts KV-cache prefix.
-      const sModel = modelMap.get(turn.statelessModelId)!;
-      const sSwapped = prevStatelessModel !== null && prevStatelessModel !== turn.statelessModelId;
-      const sCached = isWarmPrefix && !sSwapped ? turn.stablePrefixTokens : 0;
-      if (sSwapped) statelessBusts += 1;
-      if (turn.statelessBlindRetry && sawWorkspaceWrite) {
-        statelessDirtyRetries += 1;
-      }
-      statelessCost += computeTurnCost(sModel, turn.promptTokens, sCached, turn.outputTokens);
-      statelessPrompt += turn.promptTokens;
-      statelessCached += sCached;
-      statelessOut += turn.outputTokens;
-      prevStatelessModel = turn.statelessModelId;
-
-      // PaceGate cache-safe routing: main thread keeps model fixed; model tier switches occur
-      // only in ephemeral isolated/cascade workers (clean boundary).
-      const pModel = modelMap.get(turn.pacegateModelId)!;
-      let pCached = 0;
-      if (turn.boundary === "main_thread") {
-        const swappedMain = prevPgMainModel !== null && prevPgMainModel !== turn.pacegateModelId;
-        if (swappedMain) {
-          pgBusts += 1;
-        } else if (prevPgMainModel !== null) {
-          pCached = turn.stablePrefixTokens;
-        }
-        prevPgMainModel = turn.pacegateModelId;
-      } else {
-        if (turn.boundary === "cascade_worker") {
-          sessionCascadeHops += 1;
-        }
-        pCached = 0;
-      }
-      const pTurnCost = computeTurnCost(pModel, turn.promptTokens, pCached, turn.outputTokens);
-      sessionPgCost += pTurnCost;
-      pgCost += pTurnCost;
-      pgPrompt += turn.promptTokens;
-      pgCached += pCached;
-      pgOut += turn.outputTokens;
-
-      sessionPgPrompt += turn.promptTokens;
-      sessionPgOutput += turn.outputTokens;
-      if (turn.thinkingTokens !== undefined) {
-        hasExplicitThinking = true;
-        sessionPgThinking += turn.thinkingTokens;
-      }
-      if (turn.hasWorkspaceSideEffect) sawWorkspaceWrite = true;
-    }
-
-    if (session.modelOutcomes[session.flagshipModelId]) flagshipDone += 1;
-    if (session.statelessCompleted) statelessDone += 1;
-    if (session.pacegateCompleted) pgDone += 1;
-
-    const finalTurnModel = sortedTurns[sortedTurns.length - 1]!.pacegateModelId;
-    const selectedIdx = modelOrder.indexOf(finalTurnModel);
-
-    thinkingSamples.push({
-      id: session.id,
-      bucket: session.bucket,
-      completion: session.pacegateCompleted ? 1 : 0,
-      outputTokens: sessionPgOutput,
-      ...(hasExplicitThinking ? { thinkingTokens: sessionPgThinking } : {}),
-      totalTokens: sessionPgPrompt + sessionPgOutput,
-      costUsd: round4(sessionPgCost),
-      baselineCompletion: session.modelOutcomes[session.flagshipModelId] ? 1 : 0,
-      baselineCostUsd: round4(sessionFlagshipCost),
-      falseClarifyOrIsolate: session.falseClarifyOrIsolate,
-      reworkCount: session.reworkCount,
-      cascadeHops: sessionCascadeHops,
-      ...(sessionCascadeHops > 0 ? { cascadeSucceeded: session.pacegateCompleted } : {}),
-    });
-
-    routingTrials.push({
-      dataset: session.dataset,
-      difficulty: session.difficulty,
-      correct: modelOrder.map((mId) => Boolean(session.modelOutcomes[mId])),
-      costs: perModelCosts.map((c) => round4(c)),
-      selected: selectedIdx >= 0 ? selectedIdx : 0,
-    });
+    const result = evaluateSession(session, ctx);
+    turnCount += result.turnCount;
+    thinkingSamples.push(result.thinkingSample);
+    routingTrials.push(result.routingTrial);
   }
 
   const sessionCount = dataset.sessions.length;
-  const fixedFlagship = finalizeSummary(
-    flagshipCost,
-    flagshipDone,
-    sessionCount,
-    flagshipPrompt,
-    flagshipCached,
-    0,
-    0,
-    flagshipOut,
-  );
-  const statelessMidThreadRouter = finalizeSummary(
-    statelessCost,
-    statelessDone,
-    sessionCount,
-    statelessPrompt,
-    statelessCached,
-    statelessBusts,
-    statelessDirtyRetries,
-    statelessOut,
-  );
-  const pacegateCacheSafe = finalizeSummary(
-    pgCost,
-    pgDone,
-    sessionCount,
-    pgPrompt,
-    pgCached,
-    pgBusts,
-    0,
-    pgOut,
-  );
+  const fixedFlagship = finalizeSummary(ctx.flagship, sessionCount);
+  const statelessMidThreadRouter = finalizeSummary(ctx.stateless, sessionCount);
+  const pacegateCacheSafe = finalizeSummary(ctx.pacegate, sessionCount);
 
   const isEmpirical = dataset.provenance === "real-trace";
   const banner = isEmpirical
     ? "[REAL-TRACE EMPIRICAL REPORT]"
     : "[SYNTHETIC FIXTURE — NOT EMPIRICAL BENCHMARK DATA]";
-  const disclaimer =
-    dataset.disclaimer ??
-    (isEmpirical
-      ? "Derived from anonymized real-trace records; verify methodology and pricing snapshot before citing."
-      : "Synthetic pipeline verification fixture only. Do NOT cite these numbers as empirical savings or production benchmarks.");
+  const disclaimer = dataset.disclaimer ?? resolveDefaultDisclaimer(isEmpirical);
 
   const pctDelta = (value: number, baseline: number): number | null =>
     baseline > 0 ? round2(((value - baseline) / baseline) * 100) : null;
@@ -414,7 +533,6 @@ export function evaluateTraceDataset(input: unknown): TraceBenchmarkReport {
 }
 
 export function formatTraceReportMarkdown(report: TraceBenchmarkReport): string {
-  const fmtPct = (v: number | null) => (v === null ? "n/a" : `${v > 0 ? "+" : ""}${v.toFixed(2)}%`);
   return [
     `# ${report.banner}`,
     "",
@@ -427,9 +545,9 @@ export function formatTraceReportMarkdown(report: TraceBenchmarkReport): string 
     `| Stateless Mid-Thread Router | $${report.statelessMidThreadRouter.totalCostUsd.toFixed(4)} | ${(report.statelessMidThreadRouter.completionRate * 100).toFixed(1)}% | ${report.statelessMidThreadRouter.cacheHitRatePct.toFixed(2)}% | ${report.statelessMidThreadRouter.cacheBustEvents} | ${report.statelessMidThreadRouter.dirtyWorkspaceRetryEvents} |`,
     `| PaceGate Cache-Safe | $${report.pacegateCacheSafe.totalCostUsd.toFixed(4)} | ${(report.pacegateCacheSafe.completionRate * 100).toFixed(1)}% | ${report.pacegateCacheSafe.cacheHitRatePct.toFixed(2)}% | ${report.pacegateCacheSafe.cacheBustEvents} | ${report.pacegateCacheSafe.dirtyWorkspaceRetryEvents} |`,
     "",
-    `- **PaceGate cost delta vs Fixed Flagship**: ${fmtPct(report.costDeltaVsFlagshipPct)}`,
-    `- **PaceGate cost delta vs Stateless Router**: ${fmtPct(report.costDeltaVsStatelessPct)}`,
+    `- **PaceGate cost delta vs Fixed Flagship**: ${formatSignedPct(report.costDeltaVsFlagshipPct)}`,
+    `- **PaceGate cost delta vs Stateless Router**: ${formatSignedPct(report.costDeltaVsStatelessPct)}`,
     `- **OptimalThinkingBench**: \`AUC_OAC=${report.optimalThinking.aucOac}\`, \`Score_ut=${report.optimalThinking.scoreUt}\`, \`F1_otb=${report.optimalThinking.f1Otb}\`, \`gainOverBaseline=${report.optimalThinking.gainOverBaseline}\``,
-    `- **LLMRouterBench ratios**: \`Gain@R=${report.routingBenchmark.gainAtR === null ? "n/a" : report.routingBenchmark.gainAtR.toFixed(4)}\`, \`Gain@B=${report.routingBenchmark.gainAtB === null ? "n/a" : report.routingBenchmark.gainAtB.toFixed(4)}\`, \`Gap@O=${report.routingBenchmark.gapAtO === null ? "n/a" : report.routingBenchmark.gapAtO.toFixed(4)}\``,
+    `- **LLMRouterBench ratios**: \`Gain@R=${formatRatio(report.routingBenchmark.gainAtR)}\`, \`Gain@B=${formatRatio(report.routingBenchmark.gainAtB)}\`, \`Gap@O=${formatRatio(report.routingBenchmark.gapAtO)}\``,
   ].join("\n");
 }

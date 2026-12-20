@@ -16,8 +16,14 @@ const TSC_BIN = path.join(
   process.platform === "win32" ? "tsc.cmd" : "tsc",
 );
 
-const RELATIVE_SPECIFIER_RE =
-  /((?:from\s+|import\s*\(\s*|export\s+[^"';]*from\s+|import\s+))(["'])(\.\.?\/[^"']+)\2/g;
+const RELATIVE_SPECIFIER_PATTERNS = [
+  /\b((?:from|import)\s+)(["'])(\.\.?\/[^"'\r\n]+)\2/g,
+  /\b(import\s*\(\s*)(["'])(\.\.?\/[^"'\r\n]+)\2/g,
+];
+
+function isDistModuleFile(filePath) {
+  return filePath.endsWith(".js") || filePath.endsWith(".d.ts");
+}
 
 function runTsc(tsconfigFile) {
   execFileSync(TSC_BIN, ["-p", tsconfigFile], {
@@ -81,45 +87,57 @@ function resolveRewrittenSpecifier(filePath, specifier) {
   return specifier;
 }
 
-function rewriteDistImports() {
-  for (const filePath of listFilesRecursive(DIST_DIR)) {
-    if (!filePath.endsWith(".js") && !filePath.endsWith(".d.ts")) continue;
-    const before = fs.readFileSync(filePath, "utf8");
-    const after = before.replace(
-      RELATIVE_SPECIFIER_RE,
-      (match, prefix, quote, specifier) => {
-        const next = resolveRewrittenSpecifier(filePath, specifier);
-        return next === specifier ? match : `${prefix}${quote}${next}${quote}`;
-      },
-    );
-    if (after !== before) {
-      fs.writeFileSync(filePath, after, "utf8");
-    }
+function rewriteFileImports(filePath) {
+  const before = fs.readFileSync(filePath, "utf8");
+  let after = before;
+  for (const pattern of RELATIVE_SPECIFIER_PATTERNS) {
+    after = after.replace(pattern, (match, prefix, quote, specifier) => {
+      const next = resolveRewrittenSpecifier(filePath, specifier);
+      return next === specifier ? match : `${prefix}${quote}${next}${quote}`;
+    });
+  }
+  if (after !== before) {
+    fs.writeFileSync(filePath, after, "utf8");
   }
 }
 
-function verifyDistSpecifiers() {
+function rewriteDistImports() {
+  for (const filePath of listFilesRecursive(DIST_DIR).filter(isDistModuleFile)) {
+    rewriteFileImports(filePath);
+  }
+}
+
+function checkSpecifierTarget(filePath, isDts, spec) {
+  if (!spec.endsWith(".js")) {
+    return `${path.relative(ROOT, filePath)} -> ${spec} (missing .js extension)`;
+  }
+  const target = path.resolve(path.dirname(filePath), spec);
+  const dtsTarget = isDts ? target.replace(/\.js$/, ".d.ts") : target;
+  if (!fs.existsSync(target) && !(isDts && fs.existsSync(dtsTarget))) {
+    return `${path.relative(ROOT, filePath)} -> ${spec} (target not found)`;
+  }
+  return null;
+}
+
+function collectFileSpecifierIssues(filePath) {
+  const isDts = filePath.endsWith(".d.ts");
+  const content = fs.readFileSync(filePath, "utf8");
   const issues = [];
-  for (const filePath of listFilesRecursive(DIST_DIR)) {
-    const isDts = filePath.endsWith(".d.ts");
-    if (!filePath.endsWith(".js") && !isDts) continue;
-    const content = fs.readFileSync(filePath, "utf8");
-    RELATIVE_SPECIFIER_RE.lastIndex = 0;
-    let match = RELATIVE_SPECIFIER_RE.exec(content);
-    while (match !== null) {
-      const spec = match[3];
-      if (!spec.endsWith(".js")) {
-        issues.push(`${path.relative(ROOT, filePath)} -> ${spec} (missing .js extension)`);
-      } else {
-        const target = path.resolve(path.dirname(filePath), spec);
-        const dtsTarget = isDts ? target.replace(/\.js$/, ".d.ts") : target;
-        if (!fs.existsSync(target) && !(isDts && fs.existsSync(dtsTarget))) {
-          issues.push(`${path.relative(ROOT, filePath)} -> ${spec} (target not found)`);
-        }
+  for (const pattern of RELATIVE_SPECIFIER_PATTERNS) {
+    for (const match of content.matchAll(pattern)) {
+      const issue = checkSpecifierTarget(filePath, isDts, match[3]);
+      if (issue !== null) {
+        issues.push(issue);
       }
-      match = RELATIVE_SPECIFIER_RE.exec(content);
     }
   }
+  return issues;
+}
+
+function verifyDistSpecifiers() {
+  const issues = listFilesRecursive(DIST_DIR)
+    .filter(isDistModuleFile)
+    .flatMap(collectFileSpecifierIssues);
   if (issues.length > 0) {
     console.error("Invalid relative imports found in dist/:");
     for (const issue of issues) {
