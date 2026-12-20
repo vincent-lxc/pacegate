@@ -76,6 +76,20 @@ async function postDecide(
   };
 }
 
+function buildTelemetryEvent(at: number, overrides?: Record<string, unknown>) {
+  return {
+    schemaVersion: 1,
+    at,
+    policyVersion: "pacegate-default-v1",
+    driverKind: "codex",
+    model: "gpt-4.1",
+    phase: "direct",
+    action: "passthrough",
+    outcome: "completed",
+    ...overrides,
+  };
+}
+
 describe("pacegate-cloud Worker", () => {
   afterEach(() => {
     resetDeciderRateLimitsForTests();
@@ -1236,24 +1250,17 @@ describe("pacegate-cloud Worker", () => {
     const telHeaders = await signedHeaders("POST", "/v1/harness/telemetry", "usr_tel_rl", "free", {
       "content-type": "application/json",
     });
-    const farFutureAt = FIXED_NOW_MS + 365 * 10 * 86_400_000;
-    const futureRes = await worker.fetch(
-      new Request("https://internal/v1/harness/telemetry", {
-        method: "POST",
-        headers: telHeaders,
-        body: JSON.stringify({
-          schemaVersion: 1,
-          at: farFutureAt,
-          policyVersion: "pacegate-default-v1",
-          driverKind: "codex",
-          model: "gpt-4.1",
-          phase: "direct",
-          action: "passthrough",
-          outcome: "completed",
+    const postTelemetry = (at: number) =>
+      worker.fetch(
+        new Request("https://internal/v1/harness/telemetry", {
+          method: "POST",
+          headers: telHeaders,
+          body: JSON.stringify(buildTelemetryEvent(at)),
         }),
-      }),
-      env,
-    );
+        env,
+      );
+    const farFutureAt = FIXED_NOW_MS + 365 * 10 * 86_400_000;
+    const futureRes = await postTelemetry(farFutureAt);
     expect(futureRes.status).toBe(202);
     const serverDay = new Date(FIXED_NOW_MS).toISOString().slice(0, 10);
     const farFutureDay = new Date(farFutureAt).toISOString().slice(0, 10);
@@ -1272,16 +1279,7 @@ describe("pacegate-cloud Worker", () => {
       body: JSON.stringify({
         bucketKey: "bad-rec",
         recordedAtMs: MAX_EPOCH_MS + 1,
-        event: {
-          schemaVersion: 1,
-          at: FIXED_NOW_MS,
-          policyVersion: "pacegate-default-v1",
-          driverKind: "codex",
-          model: "gpt-4.1",
-          phase: "direct",
-          action: "passthrough",
-          outcome: "completed",
-        },
+        event: buildTelemetryEvent(FIXED_NOW_MS),
       }),
     });
     expect(badRecRes.status).toBe(400);
@@ -1289,23 +1287,7 @@ describe("pacegate-cloud Worker", () => {
     // Exhaust free telemetry limit (60/min): 1 already sent -> 59 allowed, 61st returns 429
     let limitedRes: Response | null = null;
     for (let i = 0; i < 60; i += 1) {
-      const r = await worker.fetch(
-        new Request("https://internal/v1/harness/telemetry", {
-          method: "POST",
-          headers: telHeaders,
-          body: JSON.stringify({
-            schemaVersion: 1,
-            at: FIXED_NOW_MS,
-            policyVersion: "pacegate-default-v1",
-            driverKind: "codex",
-            model: "gpt-4.1",
-            phase: "direct",
-            action: "passthrough",
-            outcome: "completed",
-          }),
-        }),
-        env,
-      );
+      const r = await postTelemetry(FIXED_NOW_MS);
       if (r.status === 429) limitedRes = r;
     }
     expect(limitedRes).not.toBeNull();

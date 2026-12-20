@@ -36,6 +36,41 @@ function makeTempDir(): string {
   return dir;
 }
 
+function makeEvalAssignmentsResponse(featureKey: string, releaseVersion: string): Response {
+  return new Response(
+    JSON.stringify({ assignments: [{ featureKey, releaseVersion, active: true }] }),
+    { status: 200, headers: { "content-type": "application/json" } },
+  );
+}
+
+function createTestLifecycle(overrides?: Partial<Parameters<typeof createSessionLifecycle>[0]>) {
+  return createSessionLifecycle({
+    dataDir: makeTempDir(),
+    appVersion: () => "0.2.0",
+    controlPlaneUrl: () => null,
+    gatewayBaseUrl: () => null,
+    userToken: () => null,
+    defaultPolicy: DEFAULT_HARNESS_POLICY,
+    getRecentExchanges: () => [],
+    getThreadMeta: () => ({ driverKind: "codex", model: "gpt-4.1", place: "local", contextPct: 10 }),
+    hasWorkspaceDiff: () => false,
+    startFresh: () => null,
+    spawnEphemeralWorker: async () => null,
+    sendToWorker: async () => false,
+    deleteWorkerTask: () => {},
+    appendMainNotice: () => {},
+    scheduleWarmCompact: () => {},
+    interruptWorker: async () => {},
+    replayWithPriorContext: async () => {},
+    broadcastLifecycle: () => {},
+    botIdForMainThread: () => "bot-a",
+    readBody: async () => ({}),
+    mayChat: () => true,
+    isOwnerOrAdmin: (auth) => Boolean((auth as { admin?: boolean } | null)?.admin),
+    ...overrides,
+  });
+}
+
 afterEach(() => {
   while (createdDirs.length > 0) {
     rmSync(createdDirs.pop()!, { recursive: true, force: true });
@@ -848,29 +883,11 @@ describe("Evaluation feedback regressions (routing, verification, self-healing, 
   it("enforces POST auth, ownership, and IDOR validation across thread actions, retry, feedback, and toggle (P2-2)", async () => {
     const dir = makeTempDir();
     let nextBody: unknown = {};
-    const lc = createSessionLifecycle({
+    const lc = createTestLifecycle({
       dataDir: dir,
-      appVersion: () => "0.2.0",
-      controlPlaneUrl: () => null,
-      gatewayBaseUrl: () => null,
-      userToken: () => null,
-      defaultPolicy: DEFAULT_HARNESS_POLICY,
-      getRecentExchanges: () => [],
-      getThreadMeta: () => ({ driverKind: "codex", model: "gpt-4.1", place: "local", contextPct: 10 }),
-      hasWorkspaceDiff: () => false,
-      startFresh: () => null,
-      spawnEphemeralWorker: async () => null,
-      sendToWorker: async () => false,
-      deleteWorkerTask: () => {},
-      appendMainNotice: () => {},
-      scheduleWarmCompact: () => {},
-      interruptWorker: async () => {},
-      replayWithPriorContext: async () => {},
-      broadcastLifecycle: () => {},
       botIdForMainThread: (tid) => (tid === "th-a" ? "bot-a" : tid === "th-b" ? "bot-b" : undefined),
       readBody: async () => nextBody,
       mayChat: (auth, botId) => (auth as { allow?: string[] } | null)?.allow?.includes(botId) ?? false,
-      isOwnerOrAdmin: (auth) => Boolean((auth as { admin?: boolean } | null)?.admin),
     });
 
     const invokePost = async (urlStr: string, auth: unknown, body: unknown) => {
@@ -978,12 +995,7 @@ describe("Evaluation feedback regressions (routing, verification, self-healing, 
     const fetchImpl = vi.fn<typeof fetch>(async () => {
       upstreamCalls += 1;
       if (upstreamCalls === 1) await firstGate;
-      return new Response(
-        JSON.stringify({
-          assignments: [{ featureKey: "session-lifecycle", releaseVersion: `0.${upstreamCalls}.0`, active: true }],
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      );
+      return makeEvalAssignmentsResponse("session-lifecycle", `0.${upstreamCalls}.0`);
     });
 
     const client = new FeatureEvalClient({
@@ -1011,10 +1023,7 @@ describe("Evaluation feedback regressions (routing, verification, self-healing, 
       userToken: () => "tok-stale-123456",
       fetchImpl: vi.fn<typeof fetch>(async () => {
         await staleGate;
-        return new Response(
-          JSON.stringify({ assignments: [{ featureKey: "stale", releaseVersion: "0.0.1", active: true }] }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
+        return makeEvalAssignmentsResponse("stale", "0.0.1");
       }),
       now: () => 1_700_000_000_000,
     });
@@ -1030,35 +1039,12 @@ describe("Evaluation feedback regressions (routing, verification, self-healing, 
     let routeFetches = 0;
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
       routeFetches += 1;
-      return new Response(
-        JSON.stringify({ assignments: [{ featureKey: "session-lifecycle", releaseVersion: `v${routeFetches}`, active: true }] }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      );
+      return makeEvalAssignmentsResponse("session-lifecycle", `v${routeFetches}`);
     });
     try {
-      const lifecycle = createSessionLifecycle({
-        dataDir: makeTempDir(),
-        appVersion: () => "0.2.0",
+      const lifecycle = createTestLifecycle({
         controlPlaneUrl: () => "https://eval.example.com",
-        gatewayBaseUrl: () => null,
         userToken: () => "tok-route-123456",
-        defaultPolicy: DEFAULT_HARNESS_POLICY,
-        getRecentExchanges: () => [],
-        getThreadMeta: () => ({ driverKind: "codex", model: "gpt-4.1", place: "local", contextPct: 10 }),
-        hasWorkspaceDiff: () => false,
-        startFresh: () => null,
-        spawnEphemeralWorker: async () => null,
-        sendToWorker: async () => false,
-        deleteWorkerTask: () => {},
-        appendMainNotice: () => {},
-        scheduleWarmCompact: () => {},
-        interruptWorker: async () => {},
-        replayWithPriorContext: async () => {},
-        broadcastLifecycle: () => {},
-        botIdForMainThread: () => "bot-a",
-        readBody: async () => ({}),
-        mayChat: () => true,
-        isOwnerOrAdmin: (auth) => Boolean((auth as { admin?: boolean } | null)?.admin),
       });
 
       const callAssignments = async (refresh: boolean, auth: { admin: boolean }) => {

@@ -50,7 +50,7 @@ function checkTelemetryRateLimit(
     }
   }
   const existing = telemetryMinuteCounters.get(caller.userId);
-  const count = existing && existing.bucket === bucket ? existing.count : 0;
+  const count = existing?.bucket === bucket ? existing.count : 0;
   if (count >= limit) {
     const retryAfterSec = Math.max(1, Math.ceil(((bucket + 1) * 60_000 - nowMs) / 1_000));
     return { allowed: false, retryAfterSec };

@@ -601,12 +601,12 @@ function redactCloudAndProviderTokens(text: string): string {
   return text
     .replace(/\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9._-]{8,}\b/g, "[REDACTED_KEY]")
     .replace(/\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g, "[REDACTED_KEY]")
-    .replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, "[REDACTED_KEY]")
+    .replace(/\bgithub_pat_\w{20,}\b/g, "[REDACTED_KEY]")
     .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[REDACTED_KEY]")
     .replace(/\bAIza[0-9A-Za-z_-]{30,}\b/g, "[REDACTED_KEY]")
     .replace(/\bhf_[A-Za-z0-9]{20,}\b/g, "[REDACTED_KEY]")
     .replace(/\bnpm_[A-Za-z0-9]{20,}\b/g, "[REDACTED_KEY]")
-    .replace(/\b(?:pg|tok|key)_[A-Za-z0-9._+-]{12,}\b/gi, "[REDACTED_TOKEN]");
+    .replace(/\b(?:pg|tok|key)_[a-z0-9._+-]{12,}\b/gi, "[REDACTED_TOKEN]");
 }
 
 function redactJsonSecretValues(text: string): string {
