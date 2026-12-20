@@ -1,7 +1,7 @@
-import { createPaceHelmCloudWorker, PaceHelmStateDO } from "./worker.ts";
+import { createPaceHelmCloudWorker } from "./worker.ts";
 
-export { createPaceHelmCloudWorker, PaceHelmStateDO };
-export { PaceHelmStateDO as PaceGateStateDO };
+export { createPaceHelmCloudWorker };
+export { PaceHelmStateDO, PaceHelmStateDO as PaceGateStateDO } from "./worker.ts";
 
 export function createHarnessCloudWorker(upstreamFetch: typeof fetch = fetch) {
   return createPaceHelmCloudWorker({ upstreamFetch });

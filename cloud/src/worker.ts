@@ -15,10 +15,9 @@ import {
   type PlanTier,
 } from "./decider.ts";
 import { loadActivePolicy } from "./policy.ts";
-import { PaceHelmStateDO, recordHarnessTelemetry, resolveStateDoNamespace } from "./telemetry.ts";
+import { recordHarnessTelemetry, resolveStateDoNamespace } from "./telemetry.ts";
 
-export { PaceHelmStateDO };
-export { PaceHelmStateDO as PaceGateStateDO };
+export { PaceHelmStateDO, PaceHelmStateDO as PaceGateStateDO } from "./telemetry.ts";
 
 export const PACEHELM_HMAC_TS_HEADER = "x-pacehelm-ts";
 export const PACEHELM_HMAC_SIG_HEADER = "x-pacehelm-sig";
@@ -419,34 +418,28 @@ async function dispatchAuthenticatedRoute(params: {
   const { request, url, env, caller, kv, nowMs, upstreamFetch, defaultPolicy, enableLegacySystemOne, resolution } =
     params;
 
-  if (request.method === "GET" && url.pathname === "/v1/decider/capabilities") {
-    if (!enableLegacySystemOne) return jsonResponse({ error: "not_found" }, 404);
-    return handleCapabilities(env, false, resolution, nowMs);
+  switch (`${request.method} ${url.pathname}`) {
+    case "GET /v1/decider/capabilities":
+      return enableLegacySystemOne
+        ? handleCapabilities(env, false, resolution, nowMs)
+        : jsonResponse({ error: "not_found" }, 404);
+    case "GET /v1/harness/capabilities":
+      return handleCapabilities(env, true, resolution, nowMs);
+    case "GET /v1/harness/policy": {
+      const policy = await loadActivePolicy(kv, nowMs, defaultPolicy);
+      return jsonResponse({ ok: true, policy }, 200);
+    }
+    case "POST /v1/systemone":
+      return enableLegacySystemOne
+        ? handleLegacySystemOne(request, env, caller, upstreamFetch, nowMs, resolution)
+        : jsonResponse({ error: "not_found" }, 404);
+    case "POST /v1/harness/decide":
+      return handleHarnessDecide(request, env, caller, upstreamFetch, nowMs, resolution);
+    case "POST /v1/harness/telemetry":
+      return handleHarnessTelemetry(request, env, caller, kv, nowMs);
+    default:
+      return jsonResponse({ error: "not_found" }, 404);
   }
-
-  if (request.method === "GET" && url.pathname === "/v1/harness/capabilities") {
-    return handleCapabilities(env, true, resolution, nowMs);
-  }
-
-  if (request.method === "GET" && url.pathname === "/v1/harness/policy") {
-    const policy = await loadActivePolicy(kv, nowMs, defaultPolicy);
-    return jsonResponse({ ok: true, policy }, 200);
-  }
-
-  if (request.method === "POST" && url.pathname === "/v1/systemone") {
-    if (!enableLegacySystemOne) return jsonResponse({ error: "not_found" }, 404);
-    return handleLegacySystemOne(request, env, caller, upstreamFetch, nowMs, resolution);
-  }
-
-  if (request.method === "POST" && url.pathname === "/v1/harness/decide") {
-    return handleHarnessDecide(request, env, caller, upstreamFetch, nowMs, resolution);
-  }
-
-  if (request.method === "POST" && url.pathname === "/v1/harness/telemetry") {
-    return handleHarnessTelemetry(request, env, caller, kv, nowMs);
-  }
-
-  return jsonResponse({ error: "not_found" }, 404);
 }
 
 /** Creates the configurable PaceHelm edge Worker router for decisions, hot policies, and telemetry. */
