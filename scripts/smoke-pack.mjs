@@ -83,12 +83,20 @@ function parsePaxPath(payload) {
   return undefined;
 }
 
+function trimTrailingNulls(str) {
+  let end = str.length;
+  while (end > 0 && str.codePointAt(end - 1) === 0) {
+    end -= 1;
+  }
+  return str.slice(0, end);
+}
+
 function nextPendingLongName(typeFlag, payload, current) {
   if (typeFlag === "x") {
     return parsePaxPath(payload) ?? current;
   }
   if (typeFlag === "L") {
-    return payload.replace(/\0+$/, "").trimEnd();
+    return trimTrailingNulls(payload).trimEnd();
   }
   return undefined;
 }
@@ -117,7 +125,7 @@ function parseTarEntries(tgzPath) {
     if (isAllZeroBlock(tarBuf, offset)) break;
     const header = tarBuf.subarray(offset, offset + 512);
     const size = readTarHeaderSize(header);
-    const typeFlag = String.fromCharCode(header[156]);
+    const typeFlag = String.fromCodePoint(header[156]);
     const dataStart = offset + 512;
     const dataEnd = dataStart + size;
     offset = dataStart + Math.ceil(size / 512) * 512;
@@ -140,7 +148,7 @@ function parseTarEntries(tgzPath) {
 function resolveStrippedDestPath(rootDest, entryName) {
   const segments = entryName.split("/").slice(1);
   if (segments.length === 0) return null;
-  if (segments.some((seg) => seg === "..")) {
+  if (segments.includes("..")) {
     throw new Error(`Unsafe tarball entry path: ${entryName}`);
   }
   const rootResolved = path.resolve(rootDest);
