@@ -363,7 +363,9 @@ export class FeatureEvalClient {
     if (!forceRefresh && this.cache?.key === key && now - this.cache.fetchedAt < ASSIGNMENTS_CACHE_TTL_MS) {
       return this.cache.assignments;
     }
-    if (!forceRefresh) {
+    if (forceRefresh) {
+      this.cacheGeneration += 1;
+    } else {
       const existing = this.inFlightAssignments.get(key);
       if (existing) return existing;
     }

@@ -1064,4 +1064,37 @@ describe("Evaluation feedback regressions (routing, verification, self-healing, 
       fetchSpy.mockRestore();
     }
   });
+
+  it("prevents a slower non-forced getAssignments(false) from overwriting a newer forceRefresh cache (Harbor QA P2-1)", async () => {
+    let calls = 0;
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    const fetchImpl = vi.fn<typeof fetch>(async () => {
+      calls += 1;
+      if (calls === 1) {
+        await slowGate;
+        return makeEvalAssignmentsResponse("session-lifecycle", "v1-slow");
+      }
+      return makeEvalAssignmentsResponse("session-lifecycle", "v2-fresh");
+    });
+    const raceClient = new FeatureEvalClient({
+      controlPlaneUrl: () => "https://eval.example.com",
+      userToken: () => "tok-race-123456",
+      fetchImpl,
+      now: () => 1_700_000_000_000,
+    });
+
+    const slow = raceClient.getAssignments(false);
+    const fresh = await raceClient.getAssignments(true);
+    expect(fresh[0]?.releaseVersion).toBe("v2-fresh");
+
+    releaseSlow();
+    expect((await slow)[0]?.releaseVersion).toBe("v1-slow");
+
+    const cached = await raceClient.getAssignments(false);
+    expect(cached[0]?.releaseVersion).toBe("v2-fresh");
+    expect(calls).toBe(2);
+  });
 });

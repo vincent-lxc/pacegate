@@ -179,7 +179,11 @@ export class SessionLifecycleStore {
       return true;
     } catch (err) {
       await unlink(tmp).catch(() => {});
-      this.onFlushError?.(err);
+      try {
+        this.onFlushError?.(err);
+      } catch {
+        // Ignore callback errors so flush failure tracking and retry backoff stay intact.
+      }
       return false;
     }
   }

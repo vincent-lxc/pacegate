@@ -3862,6 +3862,32 @@ describe("Isolated worker hardening (interrupt propagation, host APIs, concurren
     expect(reloaded.getThread("th-retry").turnsSinceFreshOrCompact).toBe(7);
   });
 
+  it("isolates throwing onFlushError callbacks without unhandled rejections or runaway retries (Harbor QA P2-2)", async () => {
+    const dir = makeTempDir();
+    writeFileSync(join(dir, "session-lifecycle"), "obstruct mkdir");
+    let calls = 0;
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const store = new SessionLifecycleStore(dir, {
+        flushDebounceMs: 5,
+        flushRetryBaseMs: 10,
+        maxFlushRetries: 2,
+        onFlushError: () => {
+          calls += 1;
+          throw new Error("callback boom");
+        },
+      });
+      store.patchThread("th-throw", { turnsSinceFreshOrCompact: 3 });
+      await new Promise((r) => setTimeout(r, 150));
+      expect(calls).toBe(3);
+      expect(unhandled).toHaveLength(0);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
   it("clears pendingBaselineCaptures on abandon, accept, manual fresh start, and stale sweep (NEW-P2-1)", async () => {
     const dir = makeTempDir();
     const store = new SessionLifecycleStore(dir);

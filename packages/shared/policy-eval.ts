@@ -409,7 +409,14 @@ function selectCrossBoundaryModel(input: {
   });
 
   // Never downgrade into models explicitly marked excludeFromAutoDowngrade.
-  const eligible = scored.filter((item) => !(item.excludedDowngrade && TIER_RANK[item.tier] <= TIER_RANK[wantedTier]));
+  const eligible = scored.filter(
+    (item) =>
+      !(
+        item.excludedDowngrade &&
+        (TIER_RANK[item.tier] < TIER_RANK[currentInfo.tier] ||
+          (!currentInfo.known && TIER_RANK[item.tier] <= TIER_RANK[wantedTier]))
+      ),
+  );
   if (eligible.length === 0) return null;
   const pool = eligible;
 
