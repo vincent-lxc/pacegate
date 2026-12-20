@@ -663,4 +663,46 @@ describe("shared contracts and dual-axis policy evaluation", () => {
     expect(findPolicyProfile(DEFAULT_HARNESS_POLICY, "us.anthropic.claude-sonnet-4-5")?.id).toBe("claude-sonnet-4-5");
     expect(findPolicyProfile(DEFAULT_HARNESS_POLICY, "codex/gpt-5")?.id).toBe("gpt-5");
   });
+
+  it("handles incomplete difficultyProbs, mixed-provider catalogs, and excludeFromAutoDowngrade fail-closed (NEW-P2-3)", () => {
+    // Missing predicted tier key ("deep_reasoning") falls back to single-step difficultyP rather than zeroing it.
+    expect(
+      resolveEffectiveDifficulty("deep_reasoning", 0.9, 0.65, { trivial: 0.05, standard: 0.05 }),
+    ).toBe("deep_reasoning");
+
+    // Mixed catalog where current model has provider and candidate omits provider still matches via vendor.
+    const mixedCatalog = [
+      { id: "gpt-5", provider: "openai", tier: "flagship" as const },
+      { id: "gpt-4.1-mini", tier: "fast" as const },
+    ];
+    const upgradedOrDowngraded = evalPolicy({
+      currentModel: "gpt-5",
+      scope: "isolated_worker",
+      difficulty: "trivial",
+      difficultyP: 0.95,
+      catalogModels: mixedCatalog,
+    });
+    expect(upgradedOrDowngraded.modelOverride?.model).toBe("gpt-4.1-mini");
+
+    // When every lower-tier candidate is marked excludeFromAutoDowngrade, return undefined (no downgrade).
+    const protectedPolicy: HarnessPolicyBundle = {
+      ...DEFAULT_HARNESS_POLICY,
+      models: [
+        { id: "gpt-5", provider: "openai", tier: "flagship" },
+        { id: "gpt-4.1-mini", provider: "openai", tier: "fast", excludeFromAutoDowngrade: true },
+      ],
+    };
+    const noDowngrade = evalPolicy({
+      policy: protectedPolicy,
+      currentModel: "gpt-5",
+      scope: "isolated_worker",
+      difficulty: "trivial",
+      difficultyP: 0.95,
+      catalogModels: [
+        { id: "gpt-5", provider: "openai", tier: "flagship" },
+        { id: "gpt-4.1-mini", provider: "openai", tier: "fast" },
+      ],
+    });
+    expect(noDowngrade.modelOverride).toBeUndefined();
+  });
 });

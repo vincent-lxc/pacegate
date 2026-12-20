@@ -3,8 +3,13 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { collectSessionLifecycleContext } from "../../packages/core/eval-client.ts";
-import { createSessionLifecycle } from "../../packages/core/index.ts";
+import { collectSessionLifecycleContext, FeatureEvalClient } from "../../packages/core/eval-client.ts";
+import {
+  createSessionLifecycle,
+  FEATURE_EVAL_ASSIGNMENTS_PATH,
+  PACEGATE_LIFECYCLE_EXT_ROUTES,
+  PACEGATE_LIFECYCLE_READ_EXT_ROUTES,
+} from "../../packages/core/index.ts";
 import { SessionLifecycleJudgeClient } from "../../packages/core/judge-client.ts";
 import { FULL_SIGNOFF_HINT_RE, resolveVerificationTier } from "../../packages/core/layer0-signals.ts";
 import {
@@ -957,5 +962,134 @@ describe("Evaluation feedback regressions (routing, verification, self-healing, 
     expect(
       (await invokePost("/api/ext/session-lifecycle/toggle", userA, { botId: "bot-a", threadId: "th-a", enabled: false })).status,
     ).toBe(200);
+  });
+
+  it("exposes feature-eval assignments in route allowlists, gates ?refresh=1 to admins, and coalesces concurrent fetches (NEW-P1-3)", async () => {
+    expect(PACEGATE_LIFECYCLE_READ_EXT_ROUTES).toContain(FEATURE_EVAL_ASSIGNMENTS_PATH);
+    expect(PACEGATE_LIFECYCLE_READ_EXT_ROUTES).toHaveLength(3);
+    expect(PACEGATE_LIFECYCLE_EXT_ROUTES).toContain(FEATURE_EVAL_ASSIGNMENTS_PATH);
+    expect(PACEGATE_LIFECYCLE_EXT_ROUTES).toHaveLength(12);
+
+    let upstreamCalls = 0;
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const fetchImpl = vi.fn<typeof fetch>(async () => {
+      upstreamCalls += 1;
+      if (upstreamCalls === 1) await firstGate;
+      return new Response(
+        JSON.stringify({
+          assignments: [{ featureKey: "session-lifecycle", releaseVersion: `0.${upstreamCalls}.0`, active: true }],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+
+    const client = new FeatureEvalClient({
+      controlPlaneUrl: () => "https://eval.example.com",
+      userToken: () => "tok-assignments-123456",
+      fetchImpl,
+      now: () => 1_700_000_000_000,
+    });
+
+    // Single-flight coalescing across concurrent callers
+    const p1 = client.getAssignments(false);
+    const p2 = client.getAssignments(false);
+    releaseFirst();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(upstreamCalls).toBe(1);
+    expect(r1).toEqual(r2);
+
+    // clearCache drops stale in-flight cache population
+    let releaseStale!: () => void;
+    const staleGate = new Promise<void>((resolve) => {
+      releaseStale = resolve;
+    });
+    const staleClient = new FeatureEvalClient({
+      controlPlaneUrl: () => "https://eval.example.com",
+      userToken: () => "tok-stale-123456",
+      fetchImpl: vi.fn<typeof fetch>(async () => {
+        await staleGate;
+        return new Response(
+          JSON.stringify({ assignments: [{ featureKey: "stale", releaseVersion: "0.0.1", active: true }] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }),
+      now: () => 1_700_000_000_000,
+    });
+    const inFlight = staleClient.getAssignments(true);
+    staleClient.clearCache();
+    releaseStale();
+    await inFlight;
+    expect(
+      (staleClient as unknown as { cache: unknown }).cache,
+    ).toBeNull();
+
+    // Route ?refresh=1 restricted to owner/admin
+    let routeFetches = 0;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      routeFetches += 1;
+      return new Response(
+        JSON.stringify({ assignments: [{ featureKey: "session-lifecycle", releaseVersion: `v${routeFetches}`, active: true }] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+    try {
+      const lifecycle = createSessionLifecycle({
+        dataDir: makeTempDir(),
+        appVersion: () => "0.2.0",
+        controlPlaneUrl: () => "https://eval.example.com",
+        gatewayBaseUrl: () => null,
+        userToken: () => "tok-route-123456",
+        defaultPolicy: DEFAULT_HARNESS_POLICY,
+        getRecentExchanges: () => [],
+        getThreadMeta: () => ({ driverKind: "codex", model: "gpt-4.1", place: "local", contextPct: 10 }),
+        hasWorkspaceDiff: () => false,
+        startFresh: () => null,
+        spawnEphemeralWorker: async () => null,
+        sendToWorker: async () => false,
+        deleteWorkerTask: () => {},
+        appendMainNotice: () => {},
+        scheduleWarmCompact: () => {},
+        interruptWorker: async () => {},
+        replayWithPriorContext: async () => {},
+        broadcastLifecycle: () => {},
+        botIdForMainThread: () => "bot-a",
+        readBody: async () => ({}),
+        mayChat: () => true,
+        isOwnerOrAdmin: (auth) => Boolean((auth as { admin?: boolean } | null)?.admin),
+      });
+
+      const callAssignments = async (refresh: boolean, auth: { admin: boolean }) => {
+        let statusCode = 0;
+        let body: unknown = null;
+        const url = new URL(`http://localhost${FEATURE_EVAL_ASSIGNMENTS_PATH}${refresh ? "?refresh=1" : ""}`);
+        await lifecycle.handleRoute({
+          req: {} as IncomingMessage,
+          res: {} as ServerResponse,
+          path: url.pathname,
+          url,
+          method: "GET",
+          auth,
+          json: (_target, status, payload) => {
+            statusCode = status;
+            body = payload;
+            return true;
+          },
+          pass: Symbol("pass"),
+        });
+        return { statusCode, body };
+      };
+
+      expect((await callAssignments(false, { admin: false })).statusCode).toBe(200);
+      expect(routeFetches).toBe(1);
+      expect((await callAssignments(true, { admin: false })).statusCode).toBe(200);
+      expect(routeFetches).toBe(1);
+      expect((await callAssignments(true, { admin: true })).statusCode).toBe(200);
+      expect(routeFetches).toBe(2);
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });
