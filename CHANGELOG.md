@@ -6,9 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). His
 
 ## [Unreleased]
 
-## [0.3.0] — Unreleased
+## [0.3.0] — 2026-12-21
 
-First public release candidate prepared for **`vincent-lxc/pacehelm`** (`@pacehelm/core`). No release date is claimed until the `v0.3.0` tag is formally published.
+First public release of **`vincent-lxc/pacehelm`** (`@pacehelm/core`).
 
 ### Added
 - **npm packaging pipeline & trace benchmark harness (`#21`)**: Added `dist/` ESM + `.d.ts` + Tier-1 `locales/*.json` build script (`scripts/build-dist.mjs`), external-consumer tarball smoke verification (`scripts/smoke-pack.mjs` covering ESM imports, TypeScript `NodeNext`/`bundler` checks with `skipLibCheck: false`, and tar path/symlink/hardlink guards), and `examples/trace-benchmark/` distinguishing `synthetic` fixtures from real traces with recursive credential scanning.
@@ -18,7 +18,7 @@ First public release candidate prepared for **`vincent-lxc/pacehelm`** (`@pacehe
 
 ### Changed
 - **Renamed project to PaceHelm & bumped versions to `0.3.0` (`#23`, release prep)**: Renamed repository/package identity from `pacegate` to `vincent-lxc/pacehelm` (`@pacehelm/core` with root `"."` export and `publishConfig.access = "public"`, and private `@pacehelm/cloud`), bumped both package versions from `0.1.0` to `0.3.0`, renamed public `PaceGate*` symbols to `PaceHelm*`, retained backward-compatible `PaceGateStateDO` export aliases and dual `x-pacehelm-{ts,sig,seam}` / `x-pacegate-{ts,sig,seam}` transition headers (mixed pairs rejected fail-closed), added dual-header CORS allowlisting, refreshed `assets/pacehelm-*.{svg,gif}`, and added `.github/workflows/publish-npm.yml` for npm OIDC trusted publishing.
-- **npm OIDC workflow hardening (release prep)**: Configured `registry-url: "https://registry.npmjs.org"` on `actions/setup-node@v7` (without `NODE_AUTH_TOKEN`), required explicit `refType === "tag" && refName === expectedTag` on `push` events, added strict linear SemVer 2.0 validation plus `@pacehelm/core` package name check, and derived allowlisted `--tag` dist-tags automatically for prereleases (passed to both `dry_run` and live `npm publish --provenance`).
+- **npm OIDC workflow hardening (release prep)**: Removed `cache: pnpm` and `registry-url` from `actions/setup-node@v7` with explicit `package-manager-cache: false` (keeping `node-version: 24` for clean OIDC trusted publishing without placeholder `.npmrc` auth masking), required explicit `refType === "tag" && refName === expectedTag` on `push` events, added strict linear SemVer 2.0 validation plus `@pacehelm/core` package name check, and derived allowlisted `--tag` dist-tags automatically for prereleases (passed to both `dry_run` and live `npm publish --provenance`).
 - **Batch 2 routing & metric calibration (`#18`, `#19`)**: Calibrated D1–D5 metrics and difficulty/cascade routing; preserved `difficultyProbs` during cascade escalation; gated mixed missing `cost` penalties in `replayQuota`; forwarded `nowMs` in `/v1/harness/capabilities`; and removed legacy transition defaults in favor of fail-closed behavior.
 
 ### Fixed & Hardened
