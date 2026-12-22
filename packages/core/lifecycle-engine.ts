@@ -17,11 +17,13 @@ import {
   type SessionLifecycleDecision,
   type SessionLifecycleToggles,
   type TaskDifficulty,
+  type TaskDifficultyProbs,
   type ThreadLifecycleSnapshot,
   type TurnExecutionPolicy,
   type VerificationReport,
   type VerificationTier,
 } from "../shared/contracts.ts";
+import type { ExecutionTraceSummary, RouteSelectionSource } from "../shared/execution-trace.ts";
 import {
   findCatalogModel,
   resolvePolicyEffectiveDifficulty,
@@ -131,7 +133,13 @@ export interface LifecycleEngineDeps {
     botId: string,
     threadId: string,
     text: string,
-    meta?: { kind?: "activity" | "text"; turnSucceeded?: boolean; workerThreadId?: string },
+    meta?: {
+      kind?: "activity" | "text";
+      turnSucceeded?: boolean;
+      workerThreadId?: string;
+      execution?: ExecutionTraceSummary;
+      modelSelectionSource?: RouteSelectionSource;
+    },
   ) => void;
   scheduleWarmCompact: (target: { botId: string; threadId: string; instanceId: string }, contextTokens?: number) => void;
   interruptWorker: (botId: string, workerThreadId: string) => Promise<void>;
@@ -290,6 +298,18 @@ interface BeforeTurnContext {
   now: number;
   thresholds: LifecycleThresholds;
   runtime?: HarnessThreadRuntimeContext;
+  requiresMainThreadContext?: boolean;
+}
+
+function resolveDifficultyConfidence(
+  difficulty: TaskDifficulty | undefined,
+  fallbackP: number | undefined,
+  probs: TaskDifficultyProbs | undefined,
+): number | undefined {
+  if (difficulty && probs && typeof probs[difficulty] === "number" && Number.isFinite(probs[difficulty])) {
+    return probs[difficulty];
+  }
+  return fallbackP;
 }
 
 interface JudgedBeforeTurnContext extends BeforeTurnContext {
@@ -391,6 +411,9 @@ export class SessionLifecycleEngine {
   private readonly hasExplicitThresholdOverride: boolean;
   private readonly deps: LifecycleEngineDeps;
   private readonly preRunBaselines = new Map<string, WorkspaceBaseline>();
+  private readonly hopStartBaselines = new Map<string, WorkspaceBaseline>();
+  private readonly hopStartedAtMs = new Map<string, number>();
+  private readonly workerLastExecution = new Map<string, ExecutionTraceSummary>();
   private readonly pendingBaselineCaptures = new Map<string, Promise<void>>();
   private readonly verifyGen = new Map<string, number>();
   private readonly activeVerifyingThreads = new Set<string>();
@@ -882,6 +905,11 @@ export class SessionLifecycleEngine {
     const routeTier = policy.modelOverride?.tier ?? policy.autoRoute?.targetTier;
     const routeInstanceId = policy.modelOverride?.instanceId ?? policy.autoRoute?.targetInstanceId ?? runtime?.instanceId;
     const effectiveDifficulty = policy.autoRoute?.difficulty ?? decision.taskDifficulty;
+    const effectiveDifficultyP = resolveDifficultyConfidence(
+      effectiveDifficulty,
+      decision.taskDifficultyP,
+      decision.taskDifficultyProbs,
+    );
     const card: IsolatedTaskCardState = {
       mainThreadId: threadId,
       workerThreadId,
@@ -899,7 +927,7 @@ export class SessionLifecycleEngine {
       ...(routeTier ? { routeTier } : {}),
       ...(routeInstanceId ? { routeInstanceId } : {}),
       ...(effectiveDifficulty ? { taskDifficulty: effectiveDifficulty } : {}),
-      ...(decision.taskDifficultyP !== undefined ? { taskDifficultyP: decision.taskDifficultyP } : {}),
+      ...(effectiveDifficultyP !== undefined ? { taskDifficultyP: effectiveDifficultyP } : {}),
       ...(decision.taskDifficultyProbs ? { taskDifficultyProbs: { ...decision.taskDifficultyProbs } } : {}),
       updatedAt: params.now,
     };
@@ -916,7 +944,36 @@ export class SessionLifecycleEngine {
 
   private clearWorkerBaselineState(workerThreadId: string): void {
     this.preRunBaselines.delete(workerThreadId);
+    this.hopStartBaselines.delete(workerThreadId);
+    this.hopStartedAtMs.delete(workerThreadId);
+    this.workerLastExecution.delete(workerThreadId);
     this.pendingBaselineCaptures.delete(workerThreadId);
+  }
+
+  private resolveWorkerNoticeExecution(
+    card: IsolatedTaskCardState,
+    workerThreadId: string,
+    now: number,
+  ): { execution?: ExecutionTraceSummary; modelSelectionSource?: RouteSelectionSource } {
+    const recorded = this.workerLastExecution.get(workerThreadId);
+    if (recorded) {
+      const selectionSource = recorded.selectionSource ?? "harness";
+      return {
+        execution: recorded.selectionSource ? recorded : { ...recorded, selectionSource },
+        modelSelectionSource: selectionSource,
+      };
+    }
+    const model = card.routeModel?.trim();
+    if (!model) return {};
+    const durationMs =
+      typeof card.startedAt === "number" && now >= card.startedAt ? Math.round(now - card.startedAt) : undefined;
+    const execution: ExecutionTraceSummary = {
+      model,
+      selectionSource: "harness",
+      ...(durationMs !== undefined ? { durationMs } : {}),
+      ...(card.cascadeReason ? { reason: card.cascadeReason } : {}),
+    };
+    return { execution, modelSelectionSource: "harness" };
   }
 
   private rollbackFailedSpawn(
@@ -1156,10 +1213,12 @@ export class SessionLifecycleEngine {
   }): ThreadLifecycleSnapshot {
     const { botId, mainThreadId, card, summary, workerThreadId, report, now, baseTurns, postNotice } = params;
     if (postNotice) {
+      const execMeta = this.resolveWorkerNoticeExecution(card, workerThreadId, now);
       this.deps.appendMainNotice(botId, mainThreadId, summary, {
         kind: "text",
         turnSucceeded: true,
         workerThreadId,
+        ...execMeta,
       });
     }
     const completedCard: IsolatedTaskCardState = {
@@ -1274,6 +1333,9 @@ export class SessionLifecycleEngine {
         maxAutoFixRounds,
         cwd,
         beforeBaseline: this.preRunBaselines.get(workerThreadId),
+        hopStartBaseline: this.hopStartBaselines.get(workerThreadId),
+        startedAtMs: card.startedAt,
+        hopStartedAtMs: this.hopStartedAtMs.get(workerThreadId),
         replyText: summaryText,
         userRequirements,
         acceptanceCriteria,
@@ -1378,10 +1440,12 @@ export class SessionLifecycleEngine {
 
     // Full Sign-Off: retain worker & planAnchor cleanly until user accepts or shifts topic.
     if (postNoticeOnPass) {
+      const execMeta = this.resolveWorkerNoticeExecution(currentCard, workerThreadId, doneNow);
       this.deps.appendMainNotice(botId, mainThreadId, summary, {
         kind: "text",
         turnSucceeded: true,
         workerThreadId,
+        ...execMeta,
       });
     }
     const awaitingCard: IsolatedTaskCardState = {
@@ -1555,6 +1619,7 @@ export class SessionLifecycleEngine {
     safeMainThreadId: string;
     cleanNewWorkerId: string;
     originalBaseline?: WorkspaceBaseline;
+    hopBaseline?: WorkspaceBaseline;
     preCascadeCard: IsolatedTaskCardState;
     escalation: CascadeEscalationPolicyResult;
     workerInstanceId?: string;
@@ -1568,6 +1633,7 @@ export class SessionLifecycleEngine {
       safeMainThreadId,
       cleanNewWorkerId,
       originalBaseline,
+      hopBaseline,
       preCascadeCard,
       escalation,
       workerInstanceId,
@@ -1579,9 +1645,18 @@ export class SessionLifecycleEngine {
     if (originalBaseline) {
       this.preRunBaselines.set(cleanNewWorkerId, originalBaseline);
     }
+    if (hopBaseline) {
+      this.hopStartBaselines.set(cleanNewWorkerId, hopBaseline);
+    }
+    this.hopStartedAtMs.set(cleanNewWorkerId, cascadeNow);
     const routeEffort = escalation.policy.effortOverride ?? escalation.policy.variantOverride;
     const routeInstanceId = escalation.policy.modelOverride?.instanceId ?? workerInstanceId;
     const effectiveDifficulty = escalation.policy.autoRoute?.difficulty ?? preCascadeCard.taskDifficulty;
+    const effectiveDifficultyP = resolveDifficultyConfidence(
+      effectiveDifficulty,
+      escalation.policy.autoRoute?.difficultyP ?? preCascadeCard.taskDifficultyP,
+      preCascadeCard.taskDifficultyProbs,
+    );
     const cascadedCard: IsolatedTaskCardState = {
       ...preCascadeCard,
       mainThreadId: safeMainThreadId,
@@ -1596,6 +1671,7 @@ export class SessionLifecycleEngine {
       routeEffort,
       ...(routeInstanceId ? { routeInstanceId } : {}),
       ...(effectiveDifficulty ? { taskDifficulty: effectiveDifficulty } : {}),
+      ...(effectiveDifficultyP !== undefined ? { taskDifficultyP: effectiveDifficultyP } : {}),
       cascadeHops: nextHop,
       cascadedFromModel: escalation.fromModel,
       cascadedFromTier: escalation.fromTier,
@@ -1688,13 +1764,16 @@ export class SessionLifecycleEngine {
       params.autoRoute?.difficulty ??
       params.preCascadeCard.taskDifficulty ??
       params.preCascadeSnap.lastDecision?.taskDifficulty;
-    const difficultyP =
-      params.preCascadeCard.taskDifficultyP ??
-      params.preCascadeSnap.lastDecision?.taskDifficultyP ??
-      params.autoRoute?.difficultyP;
     const difficultyProbs =
       params.preCascadeCard.taskDifficultyProbs ??
       params.preCascadeSnap.lastDecision?.taskDifficultyProbs;
+    const difficultyP = resolveDifficultyConfidence(
+      difficulty,
+      params.autoRoute?.difficultyP ??
+        params.preCascadeCard.taskDifficultyP ??
+        params.preCascadeSnap.lastDecision?.taskDifficultyP,
+      difficultyProbs,
+    );
     const executionKind = params.preCascadeCard.executionKind ?? params.preCascadeSnap.lastDecision?.executionKind;
     return {
       at: params.cascadeNow,
@@ -1720,6 +1799,7 @@ export class SessionLifecycleEngine {
     safeMainThreadId: string;
     handoffBrief: string;
     originalBaseline?: WorkspaceBaseline;
+    hopBaseline?: WorkspaceBaseline;
     preCascadeCard: IsolatedTaskCardState;
     escalation: CascadeEscalationPolicyResult;
     workerInstanceId?: string;
@@ -1754,6 +1834,7 @@ export class SessionLifecycleEngine {
             safeMainThreadId: params.safeMainThreadId,
             cleanNewWorkerId: cleanNewId,
             originalBaseline: params.originalBaseline,
+            hopBaseline: params.hopBaseline,
             preCascadeCard: params.preCascadeCard,
             escalation: params.escalation,
             workerInstanceId: params.workerInstanceId,
@@ -1864,12 +1945,21 @@ export class SessionLifecycleEngine {
       autoRoute: escalation.policy.autoRoute,
     });
 
+    const hopBaseline =
+      cwd && (preCascadeCard.executionKind ?? "workspace_build") === "workspace_build"
+        ? await captureWorkspaceBaselineAsync(cwd).catch(() => undefined)
+        : undefined;
+    if (this.getVerifyGen(mainThreadId) !== gen) {
+      return { handled: true, snapshot: this.deps.store.getThread(mainThreadId) };
+    }
+
     const spawnRes = await this.spawnCascadeWorker({
       botId,
       mainThreadId,
       safeMainThreadId,
       handoffBrief,
       originalBaseline,
+      hopBaseline,
       preCascadeCard,
       escalation,
       workerInstanceId,
@@ -1911,6 +2001,7 @@ export class SessionLifecycleEngine {
         safeMainThreadId,
         cleanNewWorkerId: spawnRes.spawnedId,
         originalBaseline,
+        hopBaseline,
         preCascadeCard,
         escalation,
         workerInstanceId,
@@ -2077,6 +2168,7 @@ export class SessionLifecycleEngine {
     threadId: string;
     text: string;
     isAutomatedOrInternal?: boolean;
+    requiresMainThreadContext?: boolean;
   }): Promise<BeforeTurnOutcome> {
     if (!this.isBotLifecycleEnabled(input.botId, input.threadId) || input.isAutomatedOrInternal) {
       return { kind: "proceed", planReadOnly: false };
@@ -2089,6 +2181,7 @@ export class SessionLifecycleEngine {
     threadId: string;
     text: string;
     isAutomatedOrInternal?: boolean;
+    requiresMainThreadContext?: boolean;
   }): Promise<BeforeTurnOutcome> {
     if (!this.isBotLifecycleEnabled(input.botId, input.threadId) || input.isAutomatedOrInternal) {
       return { kind: "proceed", planReadOnly: false };
@@ -2104,6 +2197,7 @@ export class SessionLifecycleEngine {
       now: this.now(),
       thresholds: this.activeThresholds(),
       runtime: this.deps.getThreadRuntime?.(input.botId, input.threadId),
+      ...(input.requiresMainThreadContext ? { requiresMainThreadContext: true } : {}),
     };
 
     const executingGuard = this.guardActiveExecutingIsolated(ctx.threadId, ctx.runtime);
@@ -2533,6 +2627,7 @@ export class SessionLifecycleEngine {
     freshJudge: PreTurnJudgeResult,
     dividerId: string,
   ): Promise<BeforeTurnOutcome | null> {
+    if (ctx.requiresMainThreadContext) return null;
     const executionKind = resolveExecutionKind(freshJudge);
     if (
       !ctx.toggles.isolatedExec ||
@@ -2692,7 +2787,7 @@ export class SessionLifecycleEngine {
   }
 
   private async handleConfirmedClarifying(ctx: JudgedBeforeTurnContext): Promise<BeforeTurnOutcome> {
-    if (resolveExecutionKind(ctx.judged) === "interactive_or_coordination") {
+    if (ctx.requiresMainThreadContext || resolveExecutionKind(ctx.judged) === "interactive_or_coordination") {
       return this.exitClarifyingToDirect(ctx);
     }
     const meets1BGate =
@@ -2771,6 +2866,7 @@ export class SessionLifecycleEngine {
   }
 
   private async maybeSpawnFromDirect(ctx: JudgedBeforeTurnContext): Promise<BeforeTurnOutcome | null> {
+    if (ctx.requiresMainThreadContext) return null;
     const executionKind = resolveExecutionKind(ctx.judged);
     if (!ctx.toggles.isolatedExec || ctx.judged.intentClarity !== "clear_actionable") return null;
     if (executionKind === "interactive_or_coordination" || NO_EDIT_OR_EXPLAIN_RE.test(ctx.text)) {
@@ -2903,23 +2999,63 @@ export class SessionLifecycleEngine {
     stopped: boolean;
     replyText: string;
     errorText?: string;
+    awaitingExternalWork?: boolean;
+    awaitingExternalReason?: string;
+    execution?: ExecutionTraceSummary;
     verifyEnabled: boolean;
   }): Promise<void> {
-    const { botId, workerThreadId, parentSnap, ok, stopped, replyText, errorText, verifyEnabled } = params;
+    const {
+      botId,
+      workerThreadId,
+      parentSnap,
+      ok,
+      stopped,
+      replyText,
+      errorText,
+      awaitingExternalWork,
+      awaitingExternalReason,
+      execution,
+      verifyEnabled,
+    } = params;
     const card = parentSnap.isolatedTask;
     if (!card) return;
     const mainThreadId = parentSnap.threadId;
     const now = this.now();
     const wasStoppedByUser = stopped || card.status === "stopped";
+    if (execution) {
+      this.workerLastExecution.set(workerThreadId, execution);
+    }
 
     if (ok && !wasStoppedByUser) {
+      if (awaitingExternalWork) {
+        const reasonLine = awaitingExternalReason?.trim();
+        const prevSteps = card.recentSteps;
+        const steps =
+          reasonLine && prevSteps[prevSteps.length - 1] !== reasonLine
+            ? [...prevSteps.slice(-7), reasonLine]
+            : prevSteps;
+        this.deps.store.patchThread(mainThreadId, {
+          phase: "executing_isolated",
+          isolatedTask: {
+            ...card,
+            status: "running",
+            recentSteps: steps,
+            updatedAt: now,
+          },
+        });
+        this.emitState(mainThreadId);
+        return;
+      }
+
       const awaitingInput = detectWorkerAwaitingUserInput(replyText);
       if (awaitingInput.awaiting) {
         const noticeText = (replyText.trim() || awaitingInput.reason || "Waiting for user input.").slice(0, 3_500);
+        const execMeta = this.resolveWorkerNoticeExecution(card, workerThreadId, now);
         this.deps.appendMainNotice(botId, mainThreadId, noticeText, {
           kind: "text",
           turnSucceeded: true,
           workerThreadId,
+          ...execMeta,
         });
         this.deps.store.patchThread(mainThreadId, {
           phase: "awaiting_fix",
@@ -3000,6 +3136,9 @@ export class SessionLifecycleEngine {
     replyText: string;
     errorText?: string;
     isAutomatedOrInternal?: boolean;
+    awaitingExternalWork?: boolean;
+    awaitingExternalReason?: string;
+    execution?: ExecutionTraceSummary;
   }): Promise<void> {
     const toggles = this.deps.store.getToggles();
     const parentSnap = this.deps.store.findMainByWorker(input.threadId);
@@ -3014,6 +3153,9 @@ export class SessionLifecycleEngine {
         stopped: input.stopped,
         replyText: input.replyText,
         errorText: input.errorText,
+        awaitingExternalWork: input.awaitingExternalWork,
+        awaitingExternalReason: input.awaitingExternalReason,
+        execution: input.execution,
         verifyEnabled: toggles.verify,
       });
       return;

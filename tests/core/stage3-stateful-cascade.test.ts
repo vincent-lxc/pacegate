@@ -94,6 +94,18 @@ function makeCascadeEngineHarness(options?: {
     onWorkerCreated?: (workerThreadId: string) => void;
   }) => Promise<{ workerThreadId: string } | null>;
   sendToWorker?: () => Promise<boolean>;
+  appendMainNotice?: (
+    botId: string,
+    threadId: string,
+    text: string,
+    meta?: {
+      kind?: "activity" | "text";
+      turnSucceeded?: boolean;
+      workerThreadId?: string;
+      execution?: unknown;
+      modelSelectionSource?: string;
+    },
+  ) => void;
 }) {
   const dataDir = tempDirs.makeTempDir();
   const workspaceDir = options?.workspaceDir ?? tempDirs.makeTempDir();
@@ -194,7 +206,7 @@ function makeCascadeEngineHarness(options?: {
     },
     sendToWorker: options?.sendToWorker ?? (async () => false),
     deleteWorkerTask: (_b, workerId) => deletedWorkers.push(workerId),
-    appendMainNotice: () => {},
+    appendMainNotice: options?.appendMainNotice ?? (() => {}),
     scheduleWarmCompact: () => {},
     interruptWorker: async (_b, workerId) => {
       interruptedWorkers.push(workerId);
@@ -1265,12 +1277,13 @@ describe("Stage 3 Stateful Cascade core, handoff, telemetry & eval guards", () =
         routeModel: "gpt-5",
         routeTier: "flagship",
         taskDifficulty: "deep_reasoning",
-        taskDifficultyP: 0.45,
+        taskDifficultyP: 0.35,
         taskDifficultyProbs: probs,
       },
       lastDecision: {
         action: "cascade_escalate",
         taskDifficulty: "deep_reasoning",
+        taskDifficultyP: 0.35,
         taskDifficultyProbs: probs,
       },
     });
@@ -1377,5 +1390,118 @@ describe("Stage 3 Stateful Cascade core, handoff, telemetry & eval guards", () =
     expect(redacted).not.toContain("pw12345");
     expect(redacted).toContain("redis://[REDACTED]@redis:6379/0");
     expect(redacted).toContain("postgres://[REDACTED]@db.internal:5432/app");
+  });
+
+  it("keeps isolated worker alive while awaitingExternalWork, propagates execution metadata on completion, respects requiresMainThreadContext, and blocks zero-edit Hop 1", async () => {
+    const notices: Array<{ text: string; meta?: Record<string, unknown> }> = [];
+    const h = makeCascadeEngineHarness({
+      runtime: { model: "gpt-4.1" },
+      policy: makeStage3Policy({}, { checkpointMaxAutoFixRounds: 0 }),
+      appendMainNotice: (_botId, _threadId, text, meta) => {
+        notices.push({ text, meta: meta as Record<string, unknown> | undefined });
+      },
+    });
+
+    // 1. requiresMainThreadContext keeps turn on main thread without spawning an isolated worker.
+    const mainOnly = await h.engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "th-main-ctx",
+      text: "Rewrite report.md with the attached screenshot",
+      requiresMainThreadContext: true,
+    });
+    expect(mainOnly.kind).toBe("proceed");
+    expect(h.spawned).toHaveLength(0);
+
+    // 2. Worker enters awaitingExternalWork (e.g., waiting on async peer/tool): must stay running & NOT verify or delete.
+    writeFileSync(join(h.workspaceDir, "report.md"), "# Old draft\n");
+    const started = await h.engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "th-wait",
+      text: "Update report.md after gathering metrics",
+    });
+    expect(started.kind).toBe("handled_by_worker");
+    const w1 = started.workerThreadId!;
+
+    await h.engine.afterTurn({
+      botId: "b1",
+      threadId: w1,
+      ok: true,
+      stopped: false,
+      awaitingExternalWork: true,
+      awaitingExternalReason: "Waiting for upstream metrics",
+      replyText: "Waiting for metrics before rewriting `report.md`.",
+    });
+    const waitingSnap = h.store.getThread("th-wait");
+    expect(waitingSnap.phase).toBe("executing_isolated");
+    expect(waitingSnap.isolatedTask?.status).toBe("running");
+    expect(waitingSnap.isolatedTask?.recentSteps).toContain("Waiting for upstream metrics");
+    expect(h.deletedWorkers).toHaveLength(0);
+    expect(notices).toHaveLength(0);
+
+    // Follow-up turn completes work -> verifies, passes, closes worker, and forwards execution metadata.
+    writeFileSync(join(h.workspaceDir, "report.md"), "# Updated draft with verified metrics\n");
+    await h.engine.afterTurn({
+      botId: "b1",
+      threadId: w1,
+      ok: true,
+      stopped: false,
+      awaitingExternalWork: false,
+      replyText: "Updated `report.md` with verified metrics.",
+      execution: {
+        model: "gpt-4.1",
+        channelLabel: "OpenAI",
+        selectionSource: "harness",
+        durationMs: 1200,
+      },
+    });
+    const doneSnap = h.store.getThread("th-wait");
+    expect(doneSnap.phase).toBe("direct");
+    expect(doneSnap.isolatedTask?.status).toBe("completed");
+    expect(h.deletedWorkers).toContain(w1);
+    expect(notices).toHaveLength(1);
+    expect(notices[0]?.meta).toMatchObject({
+      workerThreadId: w1,
+      modelSelectionSource: "harness",
+      execution: {
+        model: "gpt-4.1",
+        channelLabel: "OpenAI",
+        selectionSource: "harness",
+        durationMs: 1200,
+      },
+    });
+
+    // 3. Cascade Hop 1 making zero edits on top of Hop 0's partial workspace file must fail L1 instead of false PASS.
+    const hZeroHop = makeCascadeEngineHarness({
+      runtime: { model: "gpt-4.1" },
+      policy: makeStage3Policy({}, { checkpointMaxAutoFixRounds: 0 }),
+    });
+    const startZero = await hZeroHop.engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "th-zero-hop1",
+      text: "Create app.js and verify syntax",
+    });
+    expect(startZero.kind).toBe("handled_by_worker");
+    writeFileSync(join(hZeroHop.workspaceDir, "app.js"), "const broken = ;\n");
+    await hZeroHop.engine.afterTurn({
+      botId: "b1",
+      threadId: startZero.workerThreadId!,
+      ok: true,
+      stopped: false,
+      replyText: "Created `app.js`.",
+    });
+    const hop1WorkerId = hZeroHop.store.getThread("th-zero-hop1").isolatedTask?.workerThreadId;
+    expect(hop1WorkerId).toBe("w-2");
+
+    // Hop 1 exits without touching any file.
+    await hZeroHop.engine.afterTurn({
+      botId: "b1",
+      threadId: hop1WorkerId!,
+      ok: true,
+      stopped: false,
+      replyText: "Still reviewing `app.js`.",
+    });
+    const zeroEndSnap = hZeroHop.store.getThread("th-zero-hop1");
+    expect(zeroEndSnap.phase).toBe("awaiting_fix");
+    expect(zeroEndSnap.isolatedTask?.verificationReport?.verdict).toBe("fail");
   });
 });

@@ -27,6 +27,7 @@ import {
   resetHarnessUiForTest,
   resetLifecycleClientStateForTest,
   resolveFeatureEvalQuickTags,
+  resolveModelTriggerAutoPrefix,
   setBotLifecycleEnabledLocal,
   setFeatureEvalAssignments,
   setHarnessLocale,
@@ -1154,5 +1155,73 @@ describe("pacehelm react-ui", () => {
       botOverride: false,
     });
     await togglePromise;
+  });
+
+  it("renders Auto menu row with inline strategy picker, persists strategy via toggle route, and computes immediate Auto trigger prefix", async () => {
+    setHarnessLocale("zh-Hans");
+    const calls: Array<{ path: string; body?: Record<string, unknown> }> = [];
+    configureHarnessUi({
+      api: vi.fn(async (path: string, init?: RequestInit) => {
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+        calls.push({ path, body });
+        if (path.startsWith("/api/ext/session-lifecycle/state")) {
+          return {
+            toggles: { enabled: true },
+            botId: "bot-auto",
+            botEnabled: true,
+            botOverride: null,
+            botStrategy: null,
+            managedRouting: {
+              managed: true,
+              strategy: "balanced",
+              source: "department",
+              overridden: false,
+              groupManaged: true,
+              groupStrategy: "balanced",
+            },
+          };
+        }
+        return {
+          toggles: { enabled: true },
+          botId: "bot-auto",
+          botEnabled: body?.enabled ?? true,
+          botOverride: body?.enabled ?? null,
+          botStrategy: body?.strategy ?? "quality",
+          managedRouting: {
+            managed: body?.enabled ?? true,
+            strategy: (body?.strategy as string) ?? "quality",
+            source: "bot",
+            overridden: true,
+            groupManaged: true,
+            groupStrategy: "balanced",
+          },
+        };
+      }) as never,
+    });
+
+    await act(async () => {
+      root.render(createElement(HarnessModelMenuRow, { botId: "bot-auto", threadId: "th-auto", variant: "full", position: "top" }));
+    });
+    const toggle = container.querySelector("[data-harness-toggle]") as HTMLButtonElement;
+    expect(toggle.textContent).toContain("Auto");
+    expect(toggle.textContent).toContain("智能编排");
+    expect(container.querySelector("[data-harness-full-row]")?.className).toContain("border-b-[0.5px]");
+
+    const qualityBtn = container.querySelector('[data-harness-strategy="quality"]') as HTMLButtonElement;
+    expect(qualityBtn).not.toBeNull();
+    expect(qualityBtn.getAttribute("aria-pressed")).toBe("false");
+
+    await act(async () => {
+      qualityBtn.click();
+    });
+    const stratCall = calls.find((c) => c.path.includes("/toggle") && c.body?.strategy === "quality");
+    expect(stratCall?.body).toMatchObject({ botId: "bot-auto", threadId: "th-auto", strategy: "quality" });
+    expect((container.querySelector('[data-harness-strategy="quality"]') as HTMLButtonElement).getAttribute("aria-pressed")).toBe("true");
+
+    // Immediate Auto trigger prefix helper
+    expect(resolveModelTriggerAutoPrefix({ managedEnabled: true })).toBe("Auto");
+    expect(resolveModelTriggerAutoPrefix({ managedEnabled: true, setsBotModel: true })).toBeUndefined();
+    expect(resolveModelTriggerAutoPrefix({ managedEnabled: false, selectionSource: "harness" })).toBe("自动");
+    expect(resolveModelTriggerAutoPrefix({ managedEnabled: false, selectionSource: "user" })).toBeUndefined();
   });
 });

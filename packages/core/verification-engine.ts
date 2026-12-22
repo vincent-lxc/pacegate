@@ -1047,6 +1047,53 @@ function normalizeClaimedCandidate(
   return relPosix;
 }
 
+/** Extracts absolute file paths outside `cwd` mentioned in the worker summary. */
+function extractExternalClaimedFilePaths(replyText: string, cwd?: string): string[] {
+  const found = new Set<string>();
+  const sanitized = replyText
+    .replace(FENCED_CODE_RE, " ")
+    .replace(BACKTICK_SHELL_CMD_RE, " ");
+  const inspect = (raw: string, matchIndex: number): void => {
+    const cleaned = raw.trim().replace(/[),.;:'"`]+$/, "");
+    if (!cleaned || /\s/.test(cleaned) || cleaned.startsWith("-") || /^https?:\/\//i.test(cleaned)) return;
+    if (/(?:providers\/antigravity\/|\/antigravity-acp\/brain\/|node_modules\/)/i.test(cleaned)) return;
+    if (cleaned.startsWith("/api/") || cleaned.startsWith("/v1/")) return;
+    if (!path.isAbsolute(cleaned) || !FILE_EXT_TOKEN_RE.test(cleaned)) return;
+    if (isInArchiveMentionContext(sanitized, matchIndex)) return;
+    if (cwd && resolveUnderWorkspace(cwd, cleaned)) return;
+    found.add(cleaned);
+  };
+  for (const match of sanitized.matchAll(BACKTICK_SPAN_RE)) {
+    if (match[1] && match.index !== undefined) inspect(match[1], match.index);
+  }
+  for (const match of sanitized.matchAll(BARE_TOKEN_RE)) {
+    if (match[1] && match.index !== undefined) inspect(match[1], match.index);
+  }
+  return [...found].slice(0, 8);
+}
+
+function evaluateExternalModifiedFiles(
+  externalPaths: readonly string[],
+  minMtimeMs?: number,
+): string[] {
+  if (externalPaths.length === 0 || typeof minMtimeMs !== "number" || !Number.isFinite(minMtimeMs)) {
+    return [];
+  }
+  const threshold = minMtimeMs - 1_000;
+  const modified: string[] = [];
+  for (const absPath of externalPaths) {
+    try {
+      const st = statSync(absPath);
+      if (st.isFile() && st.size > 0 && st.mtimeMs >= threshold) {
+        modified.push(absPath);
+      }
+    } catch {
+      // Ignore missing or unreadable external paths.
+    }
+  }
+  return modified;
+}
+
 /** Extracts plausible file paths mentioned in the worker summary, ignoring URLs, shell cmds, and archive unpack hints. */
 export function extractClaimedFilePaths(replyText: string, cwd?: string): string[] {
   const found = new Set<string>();
@@ -1316,13 +1363,17 @@ function formatArtifactDetail(targetFiles: readonly string[], deletedFiles: read
 
 function buildArtifactCheck(params: {
   requireDiff: boolean;
+  mutatedFiles: readonly string[];
   targetFiles: readonly string[];
   deletedFiles: readonly string[];
   emptyClaimed: readonly string[];
   missingClaimed: readonly string[];
   diff: WorkspaceDiffDetails;
+  requireIncrementalMutation?: boolean;
+  incrementalMutationCount?: number;
 }): { check: VerificationCheckItem; failed: boolean } {
-  const totalMutations = params.targetFiles.length + params.deletedFiles.length;
+  const totalMutations = params.mutatedFiles.length + params.deletedFiles.length;
+  const reportedFiles = params.requireDiff ? params.mutatedFiles : params.targetFiles;
   if (params.emptyClaimed.length > 0) {
     return {
       failed: true,
@@ -1359,6 +1410,18 @@ function buildArtifactCheck(params: {
       },
     };
   }
+  if (params.requireIncrementalMutation && (params.incrementalMutationCount ?? 0) === 0) {
+    return {
+      failed: true,
+      check: {
+        id: "artifact",
+        label: "Workspace artifacts",
+        category: "artifact",
+        status: "fail",
+        detail: "No new created or modified files after previous verification failure",
+      },
+    };
+  }
   if (params.missingClaimed.length > 0) {
     const detail = `unverified path mention(s): ${params.missingClaimed.join(", ")}`;
     return {
@@ -1378,8 +1441,8 @@ function buildArtifactCheck(params: {
       id: "artifact",
       label: "Workspace artifacts",
       category: "artifact",
-      status: totalMutations > 0 ? "pass" : "skipped",
-      detail: formatArtifactDetail(params.targetFiles, params.deletedFiles),
+      status: reportedFiles.length + params.deletedFiles.length > 0 ? "pass" : "skipped",
+      detail: formatArtifactDetail(reportedFiles, params.deletedFiles),
     },
   };
 }
@@ -1500,6 +1563,9 @@ export async function runL1DeterministicChecks(input: {
   cwd?: string;
   beforeSnapshot?: WorkspaceSnapshot;
   beforeBaseline?: WorkspaceBaseline;
+  hopStartBaseline?: WorkspaceBaseline;
+  startedAtMs?: number;
+  hopStartedAtMs?: number;
   replyText: string;
   tier: VerificationTier;
   acceptanceCriteria: readonly string[];
@@ -1512,6 +1578,9 @@ export async function runL1DeterministicChecks(input: {
     cwd,
     beforeSnapshot,
     beforeBaseline,
+    hopStartBaseline,
+    startedAtMs,
+    hopStartedAtMs,
     replyText,
     tier,
     acceptanceCriteria,
@@ -1542,8 +1611,24 @@ export async function runL1DeterministicChecks(input: {
   const diff = await diffWorkspaceBaselineDetailed(effectiveBaseline, cwd, scanOptions);
   const claimedPaths = extractClaimedFilePaths(replyText, cwd);
   const { missingClaimed, emptyClaimed, existingClaimed } = evaluateClaimedFiles(cwd, claimedPaths, diff);
+  const externalClaimedPaths = extractExternalClaimedFilePaths(replyText, cwd);
+  const verifiedExternalModified = evaluateExternalModifiedFiles(externalClaimedPaths, startedAtMs);
 
-  let targetFiles = [...new Set([...diff.changedFiles, ...existingClaimed])].slice(0, 12);
+  let incrementalMutationCount: number | undefined;
+  if (requireDiff && hopStartBaseline) {
+    const hopDiff = await diffWorkspaceBaselineDetailed(hopStartBaseline, cwd, scanOptions);
+    const hopExternalModified = evaluateExternalModifiedFiles(
+      externalClaimedPaths,
+      hopStartedAtMs ?? startedAtMs,
+    );
+    incrementalMutationCount =
+      hopDiff.changedFiles.length + hopDiff.deletedFiles.length + hopExternalModified.length;
+  }
+
+  const mutatedFiles = [...new Set([...diff.changedFiles, ...verifiedExternalModified])].slice(0, 12);
+  let targetFiles = requireDiff
+    ? [...diff.changedFiles].slice(0, 12)
+    : [...new Set([...diff.changedFiles, ...existingClaimed])].slice(0, 12);
   if (!requireDiff && executionKind === "workspace_build" && targetFiles.length === 0 && diff.deletedFiles.length === 0) {
     targetFiles = [...diff.afterFiles.keys()]
       .filter((f) => /\.(?:html?|js|mjs|cjs|json|py|css|ts)$/i.test(f))
@@ -1553,11 +1638,14 @@ export async function runL1DeterministicChecks(input: {
   const checks: VerificationCheckItem[] = [];
   const artifact = buildArtifactCheck({
     requireDiff,
+    mutatedFiles,
     targetFiles,
     deletedFiles: diff.deletedFiles,
     emptyClaimed,
     missingClaimed,
     diff,
+    requireIncrementalMutation: Boolean(requireDiff && hopStartBaseline),
+    incrementalMutationCount,
   });
   checks.push(artifact.check);
 
@@ -1577,7 +1665,7 @@ export async function runL1DeterministicChecks(input: {
   if (viewport) checks.push(viewport.check);
 
   const passed = !artifact.failed && !syntax.failed && !htmlAssets?.failed && !viewport?.failed;
-  return { checks, changedFiles: targetFiles, deletedFiles: diff.deletedFiles, passed };
+  return { checks, changedFiles: requireDiff ? mutatedFiles : targetFiles, deletedFiles: diff.deletedFiles, passed };
 }
 
 /** Parses strict JSON returned by independent L2 verifier model. */
@@ -1671,6 +1759,9 @@ export async function runVerificationPipeline(input: {
   cwd?: string;
   beforeSnapshot?: WorkspaceSnapshot;
   beforeBaseline?: WorkspaceBaseline;
+  hopStartBaseline?: WorkspaceBaseline;
+  startedAtMs?: number;
+  hopStartedAtMs?: number;
   replyText: string;
   userRequirements: readonly string[];
   acceptanceCriteria: readonly string[];
@@ -1692,6 +1783,9 @@ export async function runVerificationPipeline(input: {
     cwd: input.cwd,
     beforeSnapshot: input.beforeSnapshot,
     beforeBaseline: input.beforeBaseline,
+    hopStartBaseline: input.hopStartBaseline,
+    startedAtMs: input.startedAtMs,
+    hopStartedAtMs: input.hopStartedAtMs,
     replyText: input.replyText,
     tier: input.tier,
     acceptanceCriteria: input.acceptanceCriteria,
