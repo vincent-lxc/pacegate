@@ -1,4 +1,5 @@
 import { execFile, execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   accessSync,
   constants as fsConstants,
@@ -1047,14 +1048,63 @@ function normalizeClaimedCandidate(
   return relPosix;
 }
 
-/** Extracts absolute file paths outside `cwd` mentioned in the worker summary. */
-function extractExternalClaimedFilePaths(replyText: string, cwd?: string): string[] {
+const TRAILING_PATH_PUNCTUATION = new Set([")", ",", ".", ";", ":", "'", '"', "`"]);
+const MAX_EXTERNAL_HASH_BYTES = 2 * 1024 * 1024;
+
+function trimTrailingPathPunctuation(raw: string): string {
+  const trimmed = raw.trim();
+  let end = trimmed.length;
+  while (end > 0 && TRAILING_PATH_PUNCTUATION.has(trimmed[end - 1]!)) {
+    end -= 1;
+  }
+  return trimmed.slice(0, end);
+}
+
+export interface ExternalFileFingerprint {
+  size: number;
+  mtimeMs: number;
+  sha256?: string;
+}
+
+function readExternalFileFingerprint(absPath: string): ExternalFileFingerprint | null {
+  try {
+    const st = statSync(absPath);
+    if (!st.isFile()) return null;
+    const sha256 =
+      st.size <= MAX_EXTERNAL_HASH_BYTES
+        ? createHash("sha256").update(readFileSync(absPath)).digest("hex")
+        : undefined;
+    return {
+      size: st.size,
+      mtimeMs: st.mtimeMs,
+      ...(sha256 ? { sha256 } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Captures file fingerprints for external absolute paths outside `cwd` before a run or cascade hop. */
+export function captureExternalFileFingerprints(
+  paths: readonly string[],
+): Record<string, ExternalFileFingerprint> {
+  const out: Record<string, ExternalFileFingerprint> = {};
+  for (const absPath of paths) {
+    if (!absPath || !path.isAbsolute(absPath) || Object.hasOwn(out, absPath)) continue;
+    const fp = readExternalFileFingerprint(absPath);
+    if (fp) out[absPath] = fp;
+  }
+  return out;
+}
+
+/** Extracts absolute file paths outside `cwd` mentioned in text or worker summary. */
+export function extractExternalClaimedFilePaths(replyText: string, cwd?: string): string[] {
   const found = new Set<string>();
   const sanitized = replyText
     .replace(FENCED_CODE_RE, " ")
     .replace(BACKTICK_SHELL_CMD_RE, " ");
   const inspect = (raw: string, matchIndex: number): void => {
-    const cleaned = raw.trim().replace(/[),.;:'"`]+$/, "");
+    const cleaned = trimTrailingPathPunctuation(raw);
     if (!cleaned || /\s/.test(cleaned) || cleaned.startsWith("-") || /^https?:\/\//i.test(cleaned)) return;
     if (/(?:providers\/antigravity\/|\/antigravity-acp\/brain\/|node_modules\/)/i.test(cleaned)) return;
     if (cleaned.startsWith("/api/") || cleaned.startsWith("/v1/")) return;
@@ -1072,23 +1122,43 @@ function extractExternalClaimedFilePaths(replyText: string, cwd?: string): strin
   return [...found].slice(0, 8);
 }
 
+function isExternalFingerprintMutated(
+  current: ExternalFileFingerprint,
+  prior: ExternalFileFingerprint,
+): boolean {
+  if (current.sha256 && prior.sha256) {
+    return current.sha256 !== prior.sha256;
+  }
+  return current.size !== prior.size || current.mtimeMs > prior.mtimeMs;
+}
+
 function evaluateExternalModifiedFiles(
   externalPaths: readonly string[],
-  minMtimeMs?: number,
+  options: {
+    minMtimeMs?: number;
+    priorFingerprints?: Readonly<Record<string, ExternalFileFingerprint>>;
+    strictMtime?: boolean;
+  },
 ): string[] {
-  if (externalPaths.length === 0 || typeof minMtimeMs !== "number" || !Number.isFinite(minMtimeMs)) {
-    return [];
-  }
-  const threshold = minMtimeMs - 1_000;
+  const { minMtimeMs, priorFingerprints, strictMtime = false } = options;
+  if (externalPaths.length === 0) return [];
+  const hasMtimeFloor = typeof minMtimeMs === "number" && Number.isFinite(minMtimeMs);
+  const threshold = hasMtimeFloor ? (strictMtime ? minMtimeMs : minMtimeMs - 1_000) : Number.POSITIVE_INFINITY;
   const modified: string[] = [];
   for (const absPath of externalPaths) {
-    try {
-      const st = statSync(absPath);
-      if (st.isFile() && st.size > 0 && st.mtimeMs >= threshold) {
+    const current = readExternalFileFingerprint(absPath);
+    if (!current || current.size <= 0) continue;
+    const prior = priorFingerprints && Object.hasOwn(priorFingerprints, absPath) ? priorFingerprints[absPath] : undefined;
+    if (prior) {
+      if (isExternalFingerprintMutated(current, prior)) {
         modified.push(absPath);
       }
-    } catch {
-      // Ignore missing or unreadable external paths.
+      continue;
+    }
+    if (!hasMtimeFloor) continue;
+    const passedMtime = strictMtime ? current.mtimeMs > threshold : current.mtimeMs >= threshold;
+    if (passedMtime) {
+      modified.push(absPath);
     }
   }
   return modified;
@@ -1564,6 +1634,8 @@ export async function runL1DeterministicChecks(input: {
   beforeSnapshot?: WorkspaceSnapshot;
   beforeBaseline?: WorkspaceBaseline;
   hopStartBaseline?: WorkspaceBaseline;
+  beforeExternalFingerprints?: Readonly<Record<string, ExternalFileFingerprint>>;
+  hopStartExternalFingerprints?: Readonly<Record<string, ExternalFileFingerprint>>;
   startedAtMs?: number;
   hopStartedAtMs?: number;
   replyText: string;
@@ -1579,6 +1651,8 @@ export async function runL1DeterministicChecks(input: {
     beforeSnapshot,
     beforeBaseline,
     hopStartBaseline,
+    beforeExternalFingerprints,
+    hopStartExternalFingerprints,
     startedAtMs,
     hopStartedAtMs,
     replyText,
@@ -1612,15 +1686,19 @@ export async function runL1DeterministicChecks(input: {
   const claimedPaths = extractClaimedFilePaths(replyText, cwd);
   const { missingClaimed, emptyClaimed, existingClaimed } = evaluateClaimedFiles(cwd, claimedPaths, diff);
   const externalClaimedPaths = extractExternalClaimedFilePaths(replyText, cwd);
-  const verifiedExternalModified = evaluateExternalModifiedFiles(externalClaimedPaths, startedAtMs);
+  const verifiedExternalModified = evaluateExternalModifiedFiles(externalClaimedPaths, {
+    minMtimeMs: startedAtMs,
+    priorFingerprints: beforeExternalFingerprints,
+  });
 
   let incrementalMutationCount: number | undefined;
   if (requireDiff && hopStartBaseline) {
     const hopDiff = await diffWorkspaceBaselineDetailed(hopStartBaseline, cwd, scanOptions);
-    const hopExternalModified = evaluateExternalModifiedFiles(
-      externalClaimedPaths,
-      hopStartedAtMs ?? startedAtMs,
-    );
+    const hopExternalModified = evaluateExternalModifiedFiles(externalClaimedPaths, {
+      minMtimeMs: hopStartedAtMs ?? startedAtMs,
+      priorFingerprints: hopStartExternalFingerprints,
+      strictMtime: true,
+    });
     incrementalMutationCount =
       hopDiff.changedFiles.length + hopDiff.deletedFiles.length + hopExternalModified.length;
   }
@@ -1760,6 +1838,8 @@ export async function runVerificationPipeline(input: {
   beforeSnapshot?: WorkspaceSnapshot;
   beforeBaseline?: WorkspaceBaseline;
   hopStartBaseline?: WorkspaceBaseline;
+  beforeExternalFingerprints?: Readonly<Record<string, ExternalFileFingerprint>>;
+  hopStartExternalFingerprints?: Readonly<Record<string, ExternalFileFingerprint>>;
   startedAtMs?: number;
   hopStartedAtMs?: number;
   replyText: string;
@@ -1784,6 +1864,8 @@ export async function runVerificationPipeline(input: {
     beforeSnapshot: input.beforeSnapshot,
     beforeBaseline: input.beforeBaseline,
     hopStartBaseline: input.hopStartBaseline,
+    beforeExternalFingerprints: input.beforeExternalFingerprints,
+    hopStartExternalFingerprints: input.hopStartExternalFingerprints,
     startedAtMs: input.startedAtMs,
     hopStartedAtMs: input.hopStartedAtMs,
     replyText: input.replyText,

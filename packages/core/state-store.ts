@@ -74,6 +74,26 @@ function atomicWriteJsonSync(filePath: string, payload: string, seq: number): vo
   }
 }
 
+function parseBotEnabledMap(raw: unknown): Record<string, boolean> {
+  const out: Record<string, boolean> = {};
+  if (!raw || typeof raw !== "object") return out;
+  for (const [key, val] of Object.entries(raw)) {
+    if (typeof val === "boolean") out[key] = val;
+  }
+  return out;
+}
+
+function parseBotStrategiesMap(raw: unknown): Record<string, RoutingStrategy> {
+  const out: Record<string, RoutingStrategy> = {};
+  if (!raw || typeof raw !== "object") return out;
+  for (const [key, val] of Object.entries(raw)) {
+    if (typeof val === "string" && VALID_BOT_STRATEGIES.has(val)) {
+      out[key] = val as RoutingStrategy;
+    }
+  }
+  return out;
+}
+
 export interface SessionLifecycleStoreOptions {
   flushDebounceMs?: number;
   maxFlushRetries?: number;
@@ -117,26 +137,10 @@ export class SessionLifecycleStore {
     try {
       if (existsSync(this.filePath)) {
         const parsed = JSON.parse(readFileSync(this.filePath, "utf8")) as Partial<PersistedLifecycleFile>;
-        const rawBotEnabled = parsed.botEnabled;
-        const botEnabled: Record<string, boolean> = {};
-        if (rawBotEnabled && typeof rawBotEnabled === "object") {
-          for (const [key, val] of Object.entries(rawBotEnabled)) {
-            if (typeof val === "boolean") botEnabled[key] = val;
-          }
-        }
-        const rawBotStrategies = parsed.botStrategies;
-        const botStrategies: Record<string, RoutingStrategy> = {};
-        if (rawBotStrategies && typeof rawBotStrategies === "object") {
-          for (const [key, val] of Object.entries(rawBotStrategies)) {
-            if (typeof val === "string" && VALID_BOT_STRATEGIES.has(val)) {
-              botStrategies[key] = val as RoutingStrategy;
-            }
-          }
-        }
         return {
           toggles: { ...DEFAULT_LIFECYCLE_TOGGLES, ...parsed.toggles },
-          botEnabled,
-          botStrategies,
+          botEnabled: parseBotEnabledMap(parsed.botEnabled),
+          botStrategies: parseBotStrategiesMap(parsed.botStrategies),
           metrics: { ...EMPTY_LIFECYCLE_METRICS, ...parsed.metrics },
           threads: parsed.threads && typeof parsed.threads === "object" ? parsed.threads : {},
         };

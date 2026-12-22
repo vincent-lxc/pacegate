@@ -94,6 +94,7 @@ function makeCascadeEngineHarness(options?: {
     onWorkerCreated?: (workerThreadId: string) => void;
   }) => Promise<{ workerThreadId: string } | null>;
   sendToWorker?: () => Promise<boolean>;
+  isWorkerAlive?: (botId: string, workerThreadId: string) => boolean;
   appendMainNotice?: (
     botId: string,
     threadId: string,
@@ -190,6 +191,7 @@ function makeCascadeEngineHarness(options?: {
     getThreadRuntime: () => runtime,
     hasWorkspaceDiff: () => false,
     getWorkspaceDir: () => workspaceDir,
+    ...(options?.isWorkerAlive ? { isWorkerAlive: options.isWorkerAlive } : {}),
     filterCascadeCandidates: options?.filterCascadeCandidates,
     forbiddenEvalIdPrefixes: ["prv_", "cust_"],
     runIndependentAudit: options?.runIndependentAudit,
@@ -1503,5 +1505,111 @@ describe("Stage 3 Stateful Cascade core, handoff, telemetry & eval guards", () =
     const zeroEndSnap = hZeroHop.store.getThread("th-zero-hop1");
     expect(zeroEndSnap.phase).toBe("awaiting_fix");
     expect(zeroEndSnap.isolatedTask?.verificationReport?.verdict).toBe("fail");
+  });
+
+  it("handles ok:false parked awaitingExternalWork, protects awaiting workers from reconcileDeadWorker/hijack, attaches execution on degraded audit, and guards retained phases on requiresMainThreadContext", async () => {
+    const notices: Array<{ text: string; meta?: Record<string, unknown> }> = [];
+    const sendToWorkerSpy = vi.fn(async () => true);
+    let workerBusy = true;
+    const h = makeCascadeEngineHarness({
+      runtime: { model: "gpt-4.1" },
+      verificationTier: "full_signoff",
+      policy: makeStage3Policy({}, { checkpointMaxAutoFixRounds: 0, fullSignoffMaxAutoFixRounds: 0 }),
+      isWorkerAlive: () => workerBusy,
+      sendToWorker: sendToWorkerSpy,
+      appendMainNotice: (_botId, _threadId, text, meta) => {
+        notices.push({ text, meta: meta as Record<string, unknown> | undefined });
+      },
+    });
+
+    // 1. Worker enters awaitingExternalWork with ok:false (e.g. parked.computer) + sensitive/long reason.
+    writeFileSync(join(h.workspaceDir, "parked.md"), "# initial\n");
+    const started = await h.engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "th-parked",
+      text: "Update parked.md via remote computer",
+    });
+    expect(started.kind).toBe("handled_by_worker");
+    const w1 = started.workerThreadId!;
+
+    workerBusy = false;
+    await h.engine.afterTurn({
+      botId: "b1",
+      threadId: w1,
+      ok: false,
+      stopped: false,
+      awaitingExternalWork: true,
+      awaitingExternalReason: `Waiting on Bearer secret_tok_999999999 ${"x".repeat(200)}`,
+      replyText: "",
+    });
+    const parkedSnap = h.store.getThread("th-parked");
+    expect(parkedSnap.phase).toBe("executing_isolated");
+    expect(parkedSnap.isolatedTask?.status).toBe("running");
+    const lastStep = parkedSnap.isolatedTask?.recentSteps.at(-1) ?? "";
+    expect(lastStep).not.toContain("secret_tok_999999999");
+    expect(lastStep.length).toBeLessThanOrEqual(160);
+
+    // 2. While awaitingExternalWork and workerBusy=false, reconcileDeadWorker & main-thread turn must NOT mark stopped or hijack worker.
+    const reconciled = h.engine.reconcileDeadWorker("b1", "th-parked");
+    expect(reconciled.phase).toBe("executing_isolated");
+    expect(reconciled.isolatedTask?.status).toBe("running");
+    const midQuestion = await h.engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "th-parked",
+      text: "How is it going?",
+    });
+    expect(midQuestion.kind).toBe("proceed");
+    expect(midQuestion.planReadOnly).toBe(true);
+    expect(sendToWorkerSpy).not.toHaveBeenCalled();
+
+    // 3. Final turn arrives -> full_signoff audit degrades (no auditor configured) -> degraded notice MUST include execution metadata & enter awaiting_acceptance.
+    writeFileSync(join(h.workspaceDir, "parked.md"), "# updated after computer wait\n");
+    await h.engine.afterTurn({
+      botId: "b1",
+      threadId: w1,
+      ok: true,
+      stopped: false,
+      awaitingExternalWork: false,
+      replyText: "Updated `parked.md`.",
+      execution: {
+        model: "gpt-4.1",
+        channelLabel: "OpenAI",
+        selectionSource: "harness",
+        durationMs: 900,
+      },
+    });
+    const degradedSnap = h.store.getThread("th-parked");
+    expect(degradedSnap.phase).toBe("awaiting_acceptance");
+    expect(degradedSnap.isolatedTask?.verificationReport?.verdict).toBe("degraded");
+    expect(notices).toHaveLength(1);
+    expect(notices[0]?.meta).toMatchObject({
+      workerThreadId: w1,
+      modelSelectionSource: "harness",
+      execution: { model: "gpt-4.1", channelLabel: "OpenAI", selectionSource: "harness" },
+    });
+
+    // 4. Retained awaiting_acceptance turn with requiresMainThreadContext=true must stay on main thread (never routed into worker).
+    const mainCtxInAccept = await h.engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "th-parked",
+      text: "Please fix layout per attached screenshot",
+      requiresMainThreadContext: true,
+    });
+    expect(mainCtxInAccept.kind).toBe("proceed");
+    expect(sendToWorkerSpy).not.toHaveBeenCalled();
+
+    // 5. Retained awaiting_fix turn with requiresMainThreadContext=true must also stay on main thread.
+    h.store.patchThread("th-parked", {
+      phase: "awaiting_fix",
+      isolatedTask: { ...degradedSnap.isolatedTask!, status: "awaiting_fix" },
+    });
+    const mainCtxInFix = await h.engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "th-parked",
+      text: "See attached screenshot and fix it",
+      requiresMainThreadContext: true,
+    });
+    expect(mainCtxInFix.kind).toBe("proceed");
+    expect(sendToWorkerSpy).not.toHaveBeenCalled();
   });
 });

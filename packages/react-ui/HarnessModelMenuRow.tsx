@@ -29,11 +29,9 @@ export function resolveModelTriggerAutoPrefix(input: {
   setsBotModel?: boolean;
 }): string | undefined {
   if (input.setsBotModel) return undefined;
-  if (input.managedEnabled) {
+  if (input.selectionSource === "user") return undefined;
+  if (input.managedEnabled || input.selectionSource === "harness" || input.selectionSource === "failover") {
     return "Auto";
-  }
-  if (input.selectionSource === "harness" || input.selectionSource === "failover") {
-    return tLifecycle("route.autoPrefix");
   }
   return undefined;
 }
@@ -126,11 +124,10 @@ export function HarnessModelMenuRow({
         </span>
       </button>
       {enabled && (
-        <div
-          role="group"
+        <fieldset
           aria-label={tLifecycle("modelMenu.strategyAriaLabel")}
           data-harness-strategy-picker=""
-          className="flex flex-wrap items-center gap-1 px-2 pb-1 pt-0.5"
+          className="m-0 flex flex-wrap items-center gap-1 border-0 px-2 pb-1 pt-0.5"
         >
           {STRATEGY_CHOICES.map((option) => {
             const active = strategy === option.value;
@@ -138,7 +135,6 @@ export function HarnessModelMenuRow({
               <button
                 key={option.value}
                 type="button"
-                tabIndex={-1}
                 aria-pressed={active}
                 title={tLifecycle(option.hintKey)}
                 data-harness-strategy={option.value}
@@ -149,7 +145,7 @@ export function HarnessModelMenuRow({
                     void updateBotLifecycleStrategy(botId, option.value, threadId);
                   }
                 }}
-                className={`rounded-md px-2 py-0.5 text-[11px] leading-4 transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                className={`rounded-md px-2 py-0.5 text-[11px] leading-4 outline-none transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:cursor-not-allowed disabled:opacity-50 ${
                   active
                     ? "bg-accent/15 font-medium text-accent"
                     : "bg-ink/[0.04] text-ink-secondary hover:bg-ink/[0.08] hover:text-ink"
@@ -159,7 +155,7 @@ export function HarnessModelMenuRow({
               </button>
             );
           })}
-        </div>
+        </fieldset>
       )}
       {inheritance.mode === "following" && inheritance.text && (
         <div

@@ -11,6 +11,7 @@ import {
   extractAcceptanceCriteria,
 } from "../../packages/core/readonly-policy.ts";
 import {
+  captureExternalFileFingerprints,
   captureWorkspaceBaseline,
   captureWorkspaceBaselineAsync,
   detectWorkerAwaitingUserInput,
@@ -863,5 +864,57 @@ describe("Adaptive Verification Engine (L1 deterministic + L2 independent audit)
       requireDiff: true,
     });
     expect(hop1Edited.passed).toBe(true);
+
+    // 4. Hop 1 external absolute path unchanged within < 1s MUST FAIL incremental check; edited external file passes.
+    const hopExternalFile = join(outerDir, "hop-external.md");
+    writeFileSync(hopExternalFile, "# hop0 external write\n");
+    const hopStartAt = Date.now();
+    const hop1ExtFps = captureExternalFileFingerprints([hopExternalFile]);
+    const hop1ExternalNoEdit = await runL1DeterministicChecks({
+      cwd: wsDir,
+      beforeBaseline: baseline,
+      hopStartBaseline: captureWorkspaceBaseline(wsDir),
+      hopStartExternalFingerprints: hop1ExtFps,
+      startedAtMs: hopStartAt - 200,
+      hopStartedAtMs: hopStartAt,
+      replyText: `Checked \`${hopExternalFile}\` without editing.`,
+      tier: "checkpoint",
+      acceptanceCriteria: [],
+      userRequirements: ["Update external doc"],
+      requireDiff: true,
+    });
+    expect(hop1ExternalNoEdit.passed).toBe(false);
+
+    // Without fingerprint map either, strictMtime rejects Hop 0 file written before hopStartedAtMs (no -1_000ms bypass).
+    const hop1ExternalNoFpBypass = await runL1DeterministicChecks({
+      cwd: wsDir,
+      beforeBaseline: baseline,
+      hopStartBaseline: captureWorkspaceBaseline(wsDir),
+      startedAtMs: hopStartAt - 200,
+      hopStartedAtMs: hopStartAt + 50,
+      replyText: `Checked \`${hopExternalFile}\` without editing.`,
+      tier: "checkpoint",
+      acceptanceCriteria: [],
+      userRequirements: ["Update external doc"],
+      requireDiff: true,
+    });
+    expect(hop1ExternalNoFpBypass.passed).toBe(false);
+
+    // Actual content mutation on the external file passes Hop 1 incremental check.
+    writeFileSync(hopExternalFile, "# hop1 real edit\n");
+    const hop1ExternalEdited = await runL1DeterministicChecks({
+      cwd: wsDir,
+      beforeBaseline: baseline,
+      hopStartBaseline: captureWorkspaceBaseline(wsDir),
+      hopStartExternalFingerprints: hop1ExtFps,
+      startedAtMs: hopStartAt - 200,
+      hopStartedAtMs: hopStartAt,
+      replyText: `Updated \`${hopExternalFile}\`.`,
+      tier: "checkpoint",
+      acceptanceCriteria: [],
+      userRequirements: ["Update external doc"],
+      requireDiff: true,
+    });
+    expect(hop1ExternalEdited.passed).toBe(true);
   });
 });

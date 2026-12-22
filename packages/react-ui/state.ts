@@ -350,17 +350,34 @@ export async function updateBotLifecycleStrategy(
     managedRouting: botManagedRoutingMap.get(botId),
   };
   botSavingSet.add(botId);
+  nextBotCacheEpoch += 1;
+  botCacheEpochMap.set(botId, nextBotCacheEpoch);
   botStrategyMap.set(botId, nextStrategy);
   if (prevState.managedRouting) {
     const resolvedStrategy = nextStrategy ?? prevState.managedRouting.groupStrategy ?? "balanced";
+    const hasGroupManaged = prevState.managedRouting.groupManaged === true;
     const differsFromGroup =
-      prevState.managedRouting.groupManaged === true &&
+      hasGroupManaged &&
       prevState.managedRouting.groupStrategy !== undefined &&
       prevState.managedRouting.groupStrategy !== resolvedStrategy;
+    const nextSource: ManagedRoutingStateView["source"] = !prevState.managedRouting.managed
+      ? "off"
+      : differsFromGroup
+        ? "bot"
+        : hasGroupManaged
+          ? prevState.managedRouting.source === "group"
+            ? "group"
+            : "department"
+          : "bot";
+    const nextOverridden =
+      differsFromGroup ||
+      (prevState.managedRouting.managed && prevState.managedRouting.groupManaged === false) ||
+      (!prevState.managedRouting.managed && hasGroupManaged);
     botManagedRoutingMap.set(botId, {
       ...prevState.managedRouting,
       strategy: resolvedStrategy,
-      ...(differsFromGroup ? { source: "bot" as const, overridden: true } : {}),
+      source: nextSource,
+      overridden: nextOverridden,
     });
   }
   botHydrateAttempt.set(botId, Date.now());

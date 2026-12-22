@@ -1,5 +1,6 @@
 import {
   DEFAULT_LIFECYCLE_THRESHOLDS,
+  redactSensitiveText,
   resolveCascadePolicy,
   type AutoFreshBannerMeta,
   type CascadeHopRecord,
@@ -48,11 +49,14 @@ import {
 import { selectTurnExecutionPolicy } from "./routing-selector.ts";
 import { SessionLifecycleStore } from "./state-store.ts";
 import {
+  captureExternalFileFingerprints,
   captureWorkspaceBaselineAsync,
   detectWorkerAwaitingUserInput,
   detectWorkspaceProjectState,
+  extractExternalClaimedFilePaths,
   runL1DeterministicChecks,
   runVerificationPipeline,
+  type ExternalFileFingerprint,
   type WorkspaceBaseline,
 } from "./verification-engine.ts";
 
@@ -411,9 +415,12 @@ export class SessionLifecycleEngine {
   private readonly hasExplicitThresholdOverride: boolean;
   private readonly deps: LifecycleEngineDeps;
   private readonly preRunBaselines = new Map<string, WorkspaceBaseline>();
+  private readonly preRunExternalFingerprints = new Map<string, Record<string, ExternalFileFingerprint>>();
   private readonly hopStartBaselines = new Map<string, WorkspaceBaseline>();
+  private readonly hopStartExternalFingerprints = new Map<string, Record<string, ExternalFileFingerprint>>();
   private readonly hopStartedAtMs = new Map<string, number>();
   private readonly workerLastExecution = new Map<string, ExecutionTraceSummary>();
+  private readonly awaitingExternalWorkers = new Set<string>();
   private readonly pendingBaselineCaptures = new Map<string, Promise<void>>();
   private readonly verifyGen = new Map<string, number>();
   private readonly activeVerifyingThreads = new Set<string>();
@@ -466,6 +473,7 @@ export class SessionLifecycleEngine {
     }
     const alive =
       (card.status === "verifying" && this.activeVerifyingThreads.has(threadId)) ||
+      (card.status === "running" && this.awaitingExternalWorkers.has(card.workerThreadId)) ||
       this.deps.isWorkerAlive(botId, card.workerThreadId);
     if (alive) return snap;
 
@@ -662,6 +670,12 @@ export class SessionLifecycleEngine {
     const { now, judged, action, policy, verificationTier } = params;
     const resolvedTier = verificationTier ?? judged.verificationTier;
     const effectiveDifficulty = policy?.autoRoute?.difficulty ?? this.resolveJudgedEffectiveDifficulty(judged);
+    const effectiveDifficultyP =
+      resolveDifficultyConfidence(
+        effectiveDifficulty,
+        policy?.autoRoute?.difficultyP ?? judged.taskDifficultyP,
+        judged.taskDifficultyProbs,
+      ) ?? judged.taskDifficultyP;
     return {
       at: now,
       layer: judged.layer,
@@ -674,7 +688,7 @@ export class SessionLifecycleEngine {
       planConfirmedP: judged.planConfirmedP,
       needsIsolatedExecP: judged.needsIsolatedExecP,
       taskDifficulty: effectiveDifficulty,
-      taskDifficultyP: judged.taskDifficultyP,
+      taskDifficultyP: effectiveDifficultyP,
       ...(judged.taskDifficultyProbs ? { taskDifficultyProbs: { ...judged.taskDifficultyProbs } } : {}),
       ...(judged.executionKind !== undefined ? { executionKind: judged.executionKind } : {}),
       ...(judged.executionKindP !== undefined ? { executionKindP: judged.executionKindP } : {}),
@@ -899,6 +913,13 @@ export class SessionLifecycleEngine {
       params.initialCwd ??
       this.deps.getWorkspaceDir?.(botId, threadId);
     this.scheduleWorkerBaselineCapture(workerThreadId, resolvedCwd, params.initialCwd, params.initialBaseline);
+    const externalMentioned = extractExternalClaimedFilePaths(`${text}\n${brief}`, resolvedCwd);
+    if (externalMentioned.length > 0) {
+      const fps = captureExternalFileFingerprints(externalMentioned);
+      if (Object.keys(fps).length > 0) {
+        this.preRunExternalFingerprints.set(workerThreadId, fps);
+      }
+    }
     this.bumpVerifyGen(threadId);
     const routeModel = policy.modelOverride?.model ?? runtime?.model;
     const routeEffort = policy.effortOverride ?? policy.variantOverride;
@@ -944,9 +965,12 @@ export class SessionLifecycleEngine {
 
   private clearWorkerBaselineState(workerThreadId: string): void {
     this.preRunBaselines.delete(workerThreadId);
+    this.preRunExternalFingerprints.delete(workerThreadId);
     this.hopStartBaselines.delete(workerThreadId);
+    this.hopStartExternalFingerprints.delete(workerThreadId);
     this.hopStartedAtMs.delete(workerThreadId);
     this.workerLastExecution.delete(workerThreadId);
+    this.awaitingExternalWorkers.delete(workerThreadId);
     this.pendingBaselineCaptures.delete(workerThreadId);
   }
 
@@ -958,20 +982,32 @@ export class SessionLifecycleEngine {
     const recorded = this.workerLastExecution.get(workerThreadId);
     if (recorded) {
       const selectionSource = recorded.selectionSource ?? "harness";
+      const safeModel = redactSensitiveText(recorded.model).trim().slice(0, 120) || "unknown";
+      const safeReason = recorded.reason ? redactSensitiveText(recorded.reason).trim().slice(0, 160) || undefined : undefined;
       return {
-        execution: recorded.selectionSource ? recorded : { ...recorded, selectionSource },
+        execution: {
+          ...recorded,
+          model: safeModel,
+          selectionSource,
+          ...(safeReason !== undefined ? { reason: safeReason } : { reason: undefined }),
+        },
         modelSelectionSource: selectionSource,
       };
     }
-    const model = card.routeModel?.trim();
-    if (!model) return {};
+    const rawModel = card.routeModel?.trim();
+    if (!rawModel) return {};
+    const safeModel = redactSensitiveText(rawModel).trim().slice(0, 120);
+    if (!safeModel) return {};
     const durationMs =
       typeof card.startedAt === "number" && now >= card.startedAt ? Math.round(now - card.startedAt) : undefined;
+    const safeReason = card.cascadeReason
+      ? redactSensitiveText(card.cascadeReason).trim().slice(0, 160) || undefined
+      : undefined;
     const execution: ExecutionTraceSummary = {
-      model,
+      model: safeModel,
       selectionSource: "harness",
       ...(durationMs !== undefined ? { durationMs } : {}),
-      ...(card.cascadeReason ? { reason: card.cascadeReason } : {}),
+      ...(safeReason ? { reason: safeReason } : {}),
     };
     return { execution, modelSelectionSource: "harness" };
   }
@@ -1334,6 +1370,8 @@ export class SessionLifecycleEngine {
         cwd,
         beforeBaseline: this.preRunBaselines.get(workerThreadId),
         hopStartBaseline: this.hopStartBaselines.get(workerThreadId),
+        beforeExternalFingerprints: this.preRunExternalFingerprints.get(workerThreadId),
+        hopStartExternalFingerprints: this.hopStartExternalFingerprints.get(workerThreadId),
         startedAtMs: card.startedAt,
         hopStartedAtMs: this.hopStartedAtMs.get(workerThreadId),
         replyText: summaryText,
@@ -1383,10 +1421,12 @@ export class SessionLifecycleEngine {
       // L2 independent audit could not complete: retain worker for explicit human review without rework/cascade or pass inflation.
       const degradedSummary = (summaryText.trim() || currentCard.summary || "Isolated execution completed.").slice(0, 3_500);
       if (postNoticeOnPass) {
+        const execMeta = this.resolveWorkerNoticeExecution(currentCard, workerThreadId, doneNow);
         this.deps.appendMainNotice(botId, mainThreadId, degradedSummary, {
           kind: "text",
           turnSucceeded: true,
           workerThreadId,
+          ...execMeta,
         });
       }
       const degradedCard: IsolatedTaskCardState = {
@@ -1620,6 +1660,8 @@ export class SessionLifecycleEngine {
     cleanNewWorkerId: string;
     originalBaseline?: WorkspaceBaseline;
     hopBaseline?: WorkspaceBaseline;
+    originalExternalFingerprints?: Record<string, ExternalFileFingerprint>;
+    hopExternalFingerprints?: Record<string, ExternalFileFingerprint>;
     preCascadeCard: IsolatedTaskCardState;
     escalation: CascadeEscalationPolicyResult;
     workerInstanceId?: string;
@@ -1634,6 +1676,8 @@ export class SessionLifecycleEngine {
       cleanNewWorkerId,
       originalBaseline,
       hopBaseline,
+      originalExternalFingerprints,
+      hopExternalFingerprints,
       preCascadeCard,
       escalation,
       workerInstanceId,
@@ -1645,8 +1689,14 @@ export class SessionLifecycleEngine {
     if (originalBaseline) {
       this.preRunBaselines.set(cleanNewWorkerId, originalBaseline);
     }
+    if (originalExternalFingerprints && Object.keys(originalExternalFingerprints).length > 0) {
+      this.preRunExternalFingerprints.set(cleanNewWorkerId, originalExternalFingerprints);
+    }
     if (hopBaseline) {
       this.hopStartBaselines.set(cleanNewWorkerId, hopBaseline);
+    }
+    if (hopExternalFingerprints && Object.keys(hopExternalFingerprints).length > 0) {
+      this.hopStartExternalFingerprints.set(cleanNewWorkerId, hopExternalFingerprints);
     }
     this.hopStartedAtMs.set(cleanNewWorkerId, cascadeNow);
     const routeEffort = escalation.policy.effortOverride ?? escalation.policy.variantOverride;
@@ -1800,6 +1850,8 @@ export class SessionLifecycleEngine {
     handoffBrief: string;
     originalBaseline?: WorkspaceBaseline;
     hopBaseline?: WorkspaceBaseline;
+    originalExternalFingerprints?: Record<string, ExternalFileFingerprint>;
+    hopExternalFingerprints?: Record<string, ExternalFileFingerprint>;
     preCascadeCard: IsolatedTaskCardState;
     escalation: CascadeEscalationPolicyResult;
     workerInstanceId?: string;
@@ -1835,6 +1887,8 @@ export class SessionLifecycleEngine {
             cleanNewWorkerId: cleanNewId,
             originalBaseline: params.originalBaseline,
             hopBaseline: params.hopBaseline,
+            originalExternalFingerprints: params.originalExternalFingerprints,
+            hopExternalFingerprints: params.hopExternalFingerprints,
             preCascadeCard: params.preCascadeCard,
             escalation: params.escalation,
             workerInstanceId: params.workerInstanceId,
@@ -1952,6 +2006,17 @@ export class SessionLifecycleEngine {
     if (this.getVerifyGen(mainThreadId) !== gen) {
       return { handled: true, snapshot: this.deps.store.getThread(mainThreadId) };
     }
+    const originalExternalFingerprints = this.preRunExternalFingerprints.get(oldWorkerThreadId);
+    const hopExternalCandidates = new Set<string>([
+      ...Object.keys(originalExternalFingerprints ?? {}),
+      ...packet.changedFiles.filter((p) => p.startsWith("/")),
+      ...extractExternalClaimedFilePaths(
+        [preCascadeCard.triggerText ?? "", preCascadeCard.brief, preCascadeCard.summary ?? "", handoffBrief].join("\n"),
+        cwd,
+      ),
+    ]);
+    const hopExternalFingerprints =
+      hopExternalCandidates.size > 0 ? captureExternalFileFingerprints([...hopExternalCandidates]) : undefined;
 
     const spawnRes = await this.spawnCascadeWorker({
       botId,
@@ -1960,6 +2025,8 @@ export class SessionLifecycleEngine {
       handoffBrief,
       originalBaseline,
       hopBaseline,
+      originalExternalFingerprints,
+      hopExternalFingerprints,
       preCascadeCard,
       escalation,
       workerInstanceId,
@@ -2257,8 +2324,11 @@ export class SessionLifecycleEngine {
     if (!inRetainedPhase || !snap.isolatedTask?.workerThreadId) {
       return { outcome: null, snap };
     }
+    if (this.awaitingExternalWorkers.has(snap.isolatedTask.workerThreadId)) {
+      return { outcome: null, snap };
+    }
     const isVerify = SLASH_VERIFY_RE.test(ctx.trimmed);
-    if (!isVerify && NO_EDIT_OR_EXPLAIN_RE.test(ctx.trimmed)) {
+    if (!isVerify && (ctx.requiresMainThreadContext || NO_EDIT_OR_EXPLAIN_RE.test(ctx.trimmed))) {
       return { outcome: null, snap };
     }
 
@@ -2433,6 +2503,10 @@ export class SessionLifecycleEngine {
     if (!ctx.isShortAnaphora && ctx.judged.topicShiftP >= ctx.thresholds.topicShiftMinConfidence) {
       // User clearly moved on to another task -> accept & close out the awaiting session quietly, then continue to auto_fresh.
       return { outcome: null, snap: this.acceptIsolated(ctx.botId, ctx.threadId) };
+    }
+    if (ctx.requiresMainThreadContext) {
+      // Preserve attachments, dataContext, replyTo, mentions, voice, or pending app context on the main thread.
+      return { outcome: null, snap: ctx.snap };
     }
     return this.sendAcceptanceReworkToWorker(ctx, ctx.snap.isolatedTask);
   }
@@ -2991,6 +3065,98 @@ export class SessionLifecycleEngine {
     this.emitState(snap.threadId);
   }
 
+  private recordWorkerAwaitingExternal(params: {
+    mainThreadId: string;
+    workerThreadId: string;
+    card: IsolatedTaskCardState;
+    reason?: string;
+    now: number;
+  }): void {
+    const { mainThreadId, workerThreadId, card, reason, now } = params;
+    this.awaitingExternalWorkers.add(workerThreadId);
+    const cleanedReason = reason ? redactSensitiveText(reason).trim().slice(0, 160) : "";
+    const prevSteps = card.recentSteps;
+    const steps =
+      cleanedReason && prevSteps.at(-1) !== cleanedReason ? [...prevSteps.slice(-7), cleanedReason] : prevSteps;
+    this.deps.store.patchThread(mainThreadId, {
+      phase: "executing_isolated",
+      isolatedTask: {
+        ...card,
+        status: "running",
+        recentSteps: steps,
+        updatedAt: now,
+      },
+    });
+    this.emitState(mainThreadId);
+  }
+
+  private pauseWorkerAwaitingUserInput(params: {
+    botId: string;
+    mainThreadId: string;
+    workerThreadId: string;
+    parentSnap: ThreadLifecycleSnapshot;
+    card: IsolatedTaskCardState;
+    replyText: string;
+    reason?: string;
+    now: number;
+  }): void {
+    const { botId, mainThreadId, workerThreadId, parentSnap, card, replyText, reason, now } = params;
+    const noticeText = (replyText.trim() || reason || "Waiting for user input.").slice(0, 3_500);
+    const execMeta = this.resolveWorkerNoticeExecution(card, workerThreadId, now);
+    this.deps.appendMainNotice(botId, mainThreadId, noticeText, {
+      kind: "text",
+      turnSucceeded: true,
+      workerThreadId,
+      ...execMeta,
+    });
+    this.deps.store.patchThread(mainThreadId, {
+      phase: "awaiting_fix",
+      turnsSinceFreshOrCompact: parentSnap.turnsSinceFreshOrCompact + 1,
+      isolatedTask: {
+        ...card,
+        status: "awaiting_fix",
+        blockerSummary: reason,
+        summary: noticeText.slice(0, 400),
+        verificationReport: null,
+        updatedAt: now,
+      },
+    });
+    this.emitState(mainThreadId);
+  }
+
+  private settleFailedOrStoppedWorker(params: {
+    botId: string;
+    mainThreadId: string;
+    parentSnap: ThreadLifecycleSnapshot;
+    card: IsolatedTaskCardState;
+    wasStoppedByUser: boolean;
+    errorText?: string;
+    replyText: string;
+    now: number;
+  }): void {
+    const { botId, mainThreadId, parentSnap, card, wasStoppedByUser, errorText, replyText, now } = params;
+    const blocker = wasStoppedByUser ? undefined : (errorText || replyText || "Execution failed.").slice(0, 600);
+    const retainedCard: IsolatedTaskCardState = {
+      ...card,
+      status: wasStoppedByUser ? "stopped" : "awaiting_fix",
+      blockerSummary: blocker,
+      updatedAt: now,
+    };
+    this.deps.store.patchThread(mainThreadId, {
+      phase: "awaiting_fix",
+      isolatedTask: retainedCard,
+    });
+    this.emitState(mainThreadId);
+    this.emitIsolatedTelemetry({
+      botId,
+      mainThreadId,
+      snap: parentSnap,
+      outcome: wasStoppedByUser ? "stopped" : "failed",
+      ...(wasStoppedByUser ? {} : { failureKind: "infra" as const }),
+      now,
+    });
+  }
+
   private async handleWorkerAfterTurn(params: {
     botId: string;
     workerThreadId: string;
@@ -3026,105 +3192,70 @@ export class SessionLifecycleEngine {
       this.workerLastExecution.set(workerThreadId, execution);
     }
 
-    if (ok && !wasStoppedByUser) {
-      if (awaitingExternalWork) {
-        const reasonLine = awaitingExternalReason?.trim();
-        const prevSteps = card.recentSteps;
-        const steps =
-          reasonLine && prevSteps[prevSteps.length - 1] !== reasonLine
-            ? [...prevSteps.slice(-7), reasonLine]
-            : prevSteps;
-        this.deps.store.patchThread(mainThreadId, {
-          phase: "executing_isolated",
-          isolatedTask: {
-            ...card,
-            status: "running",
-            recentSteps: steps,
-            updatedAt: now,
-          },
-        });
-        this.emitState(mainThreadId);
-        return;
-      }
+    if (!wasStoppedByUser && awaitingExternalWork) {
+      this.recordWorkerAwaitingExternal({ mainThreadId, workerThreadId, card, reason: awaitingExternalReason, now });
+      return;
+    }
+    this.awaitingExternalWorkers.delete(workerThreadId);
 
-      const awaitingInput = detectWorkerAwaitingUserInput(replyText);
-      if (awaitingInput.awaiting) {
-        const noticeText = (replyText.trim() || awaitingInput.reason || "Waiting for user input.").slice(0, 3_500);
-        const execMeta = this.resolveWorkerNoticeExecution(card, workerThreadId, now);
-        this.deps.appendMainNotice(botId, mainThreadId, noticeText, {
-          kind: "text",
-          turnSucceeded: true,
-          workerThreadId,
-          ...execMeta,
-        });
-        this.deps.store.patchThread(mainThreadId, {
-          phase: "awaiting_fix",
-          turnsSinceFreshOrCompact: parentSnap.turnsSinceFreshOrCompact + 1,
-          isolatedTask: {
-            ...card,
-            status: "awaiting_fix",
-            blockerSummary: awaitingInput.reason,
-            summary: noticeText.slice(0, 400),
-            verificationReport: null,
-            updatedAt: now,
-          },
-        });
-        this.emitState(mainThreadId);
-        return;
-      }
-
-      const tier: VerificationTier = verifyEnabled ? (card.verificationTier ?? "checkpoint") : "none";
-      if (tier === "none") {
-        const summary = (replyText.trim() || "Isolated execution completed.").slice(0, 3_500);
-        this.closeCompletedWorker({
-          botId,
-          mainThreadId,
-          card,
-          summary,
-          workerThreadId,
-          report: null,
-          now,
-          baseTurns: parentSnap.turnsSinceFreshOrCompact,
-          postNotice: true,
-        });
-        await this.maybeScheduleWarmCompact(botId, mainThreadId, true);
-        return;
-      }
-
-      const cardKind = card.executionKind ?? "workspace_build";
-      await this.runVerificationCycle({
+    if (!ok || wasStoppedByUser) {
+      this.settleFailedOrStoppedWorker({
         botId,
         mainThreadId,
-        workerThreadId,
+        parentSnap,
         card,
-        summaryText: replyText,
-        requireDiff: cardKind === "workspace_build",
-        allowAutoRework: true,
-        executionKind: cardKind,
-        postNoticeOnPass: true,
+        wasStoppedByUser,
+        errorText,
+        replyText,
+        now,
       });
       return;
     }
 
-    const blocker = wasStoppedByUser ? undefined : (errorText || replyText || "Execution failed.").slice(0, 600);
-    const retainedCard: IsolatedTaskCardState = {
-      ...card,
-      status: wasStoppedByUser ? "stopped" : "awaiting_fix",
-      blockerSummary: blocker,
-      updatedAt: now,
-    };
-    this.deps.store.patchThread(mainThreadId, {
-      phase: "awaiting_fix",
-      isolatedTask: retainedCard,
-    });
-    this.emitState(mainThreadId);
-    this.emitIsolatedTelemetry({
+    const awaitingInput = detectWorkerAwaitingUserInput(replyText);
+    if (awaitingInput.awaiting) {
+      this.pauseWorkerAwaitingUserInput({
+        botId,
+        mainThreadId,
+        workerThreadId,
+        parentSnap,
+        card,
+        replyText,
+        reason: awaitingInput.reason,
+        now,
+      });
+      return;
+    }
+
+    const tier: VerificationTier = verifyEnabled ? (card.verificationTier ?? "checkpoint") : "none";
+    if (tier === "none") {
+      const summary = (replyText.trim() || "Isolated execution completed.").slice(0, 3_500);
+      this.closeCompletedWorker({
+        botId,
+        mainThreadId,
+        card,
+        summary,
+        workerThreadId,
+        report: null,
+        now,
+        baseTurns: parentSnap.turnsSinceFreshOrCompact,
+        postNotice: true,
+      });
+      await this.maybeScheduleWarmCompact(botId, mainThreadId, true);
+      return;
+    }
+
+    const cardKind = card.executionKind ?? "workspace_build";
+    await this.runVerificationCycle({
       botId,
       mainThreadId,
-      snap: parentSnap,
-      outcome: wasStoppedByUser ? "stopped" : "failed",
-      ...(wasStoppedByUser ? {} : { failureKind: "infra" as const }),
-      now,
+      workerThreadId,
+      card,
+      summaryText: replyText,
+      requireDiff: cardKind === "workspace_build",
+      allowAutoRework: true,
+      executionKind: cardKind,
+      postNoticeOnPass: true,
     });
   }
 
@@ -3371,6 +3502,7 @@ export class SessionLifecycleEngine {
     if (card?.workerThreadId && isNonTerminalIsolatedStatus(card.status)) {
       const now = this.now();
       this.bumpVerifyGen(mainThreadId);
+      this.awaitingExternalWorkers.delete(card.workerThreadId);
       this.deps.store.patchThread(mainThreadId, {
         phase: "awaiting_fix",
         isolatedTask: { ...card, status: "stopped", blockerSummary: undefined, updatedAt: now },

@@ -430,7 +430,7 @@ function resolveEffectiveBotState(
   if (!globalEnabled && managedRouting?.managed) {
     managedRouting = { ...managedRouting, managed: false, source: "off" };
   }
-  if (managedRouting && managedRouting.managed && botStrategy !== null) {
+  if (managedRouting?.managed && botStrategy !== null) {
     const strategyDiffersFromGroup =
       managedRouting.groupManaged === true &&
       managedRouting.groupStrategy !== undefined &&
@@ -606,6 +606,31 @@ function resolveToggleTarget(
   return { botId, threadId };
 }
 
+function applyBotToggleMutation(
+  store: SessionLifecycleStore,
+  botId: string,
+  body: { enabled?: boolean; strategy?: RoutingStrategy | null; clearOverride?: boolean },
+): string | null {
+  if (body.clearOverride === true) {
+    store.clearBotOverride(botId);
+    return null;
+  }
+  const hasEnabled = typeof body.enabled === "boolean";
+  const hasStrategy = body.strategy !== undefined;
+  if (!hasEnabled && !hasStrategy) {
+    return "Missing boolean enabled flag or strategy for bot toggle.";
+  }
+  if (hasEnabled) {
+    store.setBotEnabled(botId, body.enabled as boolean);
+  }
+  if (body.strategy === null) {
+    store.clearBotStrategy(botId);
+  } else if (body.strategy !== undefined) {
+    store.setBotStrategy(botId, body.strategy);
+  }
+  return null;
+}
+
 function handleBotToggle(
   deps: SessionLifecycleHostDeps,
   store: SessionLifecycleStore,
@@ -618,23 +643,9 @@ function handleBotToggle(
     return ctx.json(ctx.res, 403, { error: "Forbidden." });
   }
   if (!deps.mayChat(ctx.auth, target.botId)) return ctx.json(ctx.res, 403, { error: "Forbidden." });
-  const hasEnabled = typeof body.enabled === "boolean";
-  const hasStrategy = body.strategy !== undefined;
-  if (body.clearOverride === true) {
-    store.clearBotOverride(target.botId);
-  } else if (hasEnabled || hasStrategy) {
-    if (hasEnabled) {
-      store.setBotEnabled(target.botId, body.enabled as boolean);
-    }
-    if (hasStrategy) {
-      if (body.strategy === null) {
-        store.clearBotStrategy(target.botId);
-      } else if (body.strategy !== undefined) {
-        store.setBotStrategy(target.botId, body.strategy);
-      }
-    }
-  } else {
-    return ctx.json(ctx.res, 400, { error: "Missing boolean enabled flag or strategy for bot toggle." });
+  const mutationError = applyBotToggleMutation(store, target.botId, body);
+  if (mutationError) {
+    return ctx.json(ctx.res, 400, { error: mutationError });
   }
   const effective = resolveEffectiveBotState(deps, store, target.botId, target.threadId);
   if (!effective.botEnabled && target.threadId && store.getThread(target.threadId).phase === "clarifying") {
