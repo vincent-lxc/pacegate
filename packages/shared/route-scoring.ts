@@ -648,33 +648,46 @@ function evaluateSingleQuotaWindow(
   return { exhausted: false, reserved: false, fit };
 }
 
+function evaluateWindowList(
+  windows: readonly RouteQuotaWindow[],
+  nowMs: number,
+  isCritical: boolean,
+): CandidateQuotaAssessment | null {
+  let validCount = 0;
+  let minFit = 1;
+  let anyExhausted = false;
+  let anyReserved = false;
+  for (const window of windows.slice(0, MAX_ROUTE_QUOTA_WINDOWS)) {
+    if (typeof window.remainingFraction !== "number" || !Number.isFinite(window.remainingFraction)) continue;
+    validCount += 1;
+    const result = evaluateSingleQuotaWindow(window, nowMs, isCritical);
+    if (result.exhausted) anyExhausted = true;
+    if (result.reserved) anyReserved = true;
+    if (result.fit < minFit) minFit = result.fit;
+  }
+  if (validCount === 0) return null;
+  return { exhausted: anyExhausted, reserved: anyReserved, fit: anyExhausted ? 0 : minFit };
+}
+
+function resolveFallbackQuota(candidate: RouteCandidate): CandidateQuotaAssessment {
+  if (typeof candidate.quotaHeadroom === "number" && Number.isFinite(candidate.quotaHeadroom)) {
+    return { exhausted: candidate.quotaHeadroom <= 0, reserved: false, fit: clamp01(candidate.quotaHeadroom) };
+  }
+  if (candidate.billingKind === "pay_per_use") return { exhausted: false, reserved: false, fit: 0.85 };
+  if (candidate.billingKind === "unknown") return { exhausted: false, reserved: false, fit: 0.55 };
+  return { exhausted: false, reserved: false, fit: 0.75 };
+}
+
 function evaluateCandidateQuota(
   candidate: RouteCandidate,
   nowMs: number,
   isCritical: boolean,
 ): CandidateQuotaAssessment {
-  const windows = candidate.quotaWindows;
-  if (windows && windows.length > 0) {
-    let minFit = 1;
-    let anyExhausted = false;
-    let anyReserved = false;
-    for (const window of windows.slice(0, MAX_ROUTE_QUOTA_WINDOWS)) {
-      if (typeof window.remainingFraction !== "number" || !Number.isFinite(window.remainingFraction)) continue;
-      const result = evaluateSingleQuotaWindow(window, nowMs, isCritical);
-      if (result.exhausted) anyExhausted = true;
-      if (result.reserved) anyReserved = true;
-      if (result.fit < minFit) minFit = result.fit;
-    }
-    return { exhausted: anyExhausted, reserved: anyReserved, fit: anyExhausted ? 0 : minFit };
+  if (candidate.quotaWindows && candidate.quotaWindows.length > 0) {
+    const assessed = evaluateWindowList(candidate.quotaWindows, nowMs, isCritical);
+    if (assessed) return assessed;
   }
-
-  if (typeof candidate.quotaHeadroom === "number" && Number.isFinite(candidate.quotaHeadroom)) {
-    const clamped = clamp01(candidate.quotaHeadroom);
-    return { exhausted: candidate.quotaHeadroom <= 0, reserved: false, fit: clamped };
-  }
-  if (candidate.billingKind === "pay_per_use") return { exhausted: false, reserved: false, fit: 0.85 };
-  if (candidate.billingKind === "unknown") return { exhausted: false, reserved: false, fit: 0.55 };
-  return { exhausted: false, reserved: false, fit: 0.75 };
+  return resolveFallbackQuota(candidate);
 }
 
 function makeHardExclusion(
@@ -874,16 +887,25 @@ function applyReserveProtection<T extends { entry: RouteScoringCandidateInput; q
   eligible: readonly T[],
   excluded: RouteExclusion[],
 ): readonly T[] {
-  const unreserved = eligible.filter((item) => !item.quotaAssessment.reserved);
-  if (unreserved.length === 0 || unreserved.length === eligible.length) {
+  const unreservedNonExhausted = eligible.filter(
+    (item) => !item.quotaAssessment.reserved && !item.quotaAssessment.exhausted,
+  );
+  if (unreservedNonExhausted.length === 0) {
     return eligible;
   }
+  const hasReserved = eligible.some((item) => item.quotaAssessment.reserved);
+  if (!hasReserved) {
+    return eligible;
+  }
+  const kept: T[] = [];
   for (const item of eligible) {
     if (item.quotaAssessment.reserved) {
       excluded.push(makeHardExclusion(item.entry.candidate, "quota_reserved"));
+    } else {
+      kept.push(item);
     }
   }
-  return unreserved;
+  return kept;
 }
 
 /**

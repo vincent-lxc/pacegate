@@ -809,6 +809,37 @@ describe("scoreRouteCandidates", () => {
     });
     expect(allReservedFallback.selected?.candidate.routeKey).toBe("reserved-flagship::m1");
     expect(allReservedFallback.excluded).toEqual([]);
+
+    // 5. All-NaN quotaWindows falls back to quotaHeadroom/billing default instead of returning quotaFit = 1.
+    const nanWindowsRoute = {
+      candidate: mkCandidate({
+        routeKey: "nan-windows::m1",
+        instanceId: "inst-nan",
+        quotaHeadroom: 0.4,
+        quotaWindows: [{ remainingFraction: Number.NaN, periodMs: FIVE_HOURS_MS }],
+      }),
+    };
+    const nanRes = scoreRouteCandidates({ candidates: [nanWindowsRoute], nowMs });
+    expect(nanRes.selected?.score.components.quotaFit).toBeCloseTo(0.4, 3);
+
+    // 6. With excludeExhaustedQuota=false, an exhausted unreserved route must NOT cause a reserved non-exhausted route to be excluded.
+    const exhaustedOnlyOther = {
+      candidate: mkCandidate({
+        routeKey: "exhausted-other::m1",
+        instanceId: "inst-ex2",
+        quotaHeadroom: undefined,
+        quotaWindows: [{ remainingFraction: 0, periodMs: FIVE_HOURS_MS, resetsAtMs: nowMs + 3_600_000 }],
+      }),
+    };
+    const reserveVsExhausted = scoreRouteCandidates({
+      candidates: [exhaustedOnlyOther, reservedFlagship],
+      strategy: "balanced",
+      difficulty: "standard",
+      excludeExhaustedQuota: false,
+      nowMs,
+    });
+    expect(reserveVsExhausted.excluded).toEqual([]);
+    expect(reserveVsExhausted.ranked.some((r) => r.candidate.routeKey === "reserved-flagship::m1")).toBe(true);
   });
 });
 
