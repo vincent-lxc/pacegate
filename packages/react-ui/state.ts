@@ -337,6 +337,37 @@ export async function toggleBotLifecycleEnabled(
   }
 }
 
+function resolveOptimisticStrategySource(
+  prev: ManagedRoutingStateView,
+  hasGroupManaged: boolean,
+  differsFromGroup: boolean,
+): ManagedRoutingStateView["source"] {
+  if (!prev.managed) return "off";
+  if (differsFromGroup) return "bot";
+  if (!hasGroupManaged) return "bot";
+  return prev.source === "group" ? "group" : "department";
+}
+
+function buildOptimisticStrategyRouting(
+  prev: ManagedRoutingStateView,
+  nextStrategy: RoutingStrategy | null,
+): ManagedRoutingStateView {
+  const resolvedStrategy = nextStrategy ?? prev.groupStrategy ?? "balanced";
+  const hasGroupManaged = prev.groupManaged === true;
+  const differsFromGroup =
+    hasGroupManaged && prev.groupStrategy !== undefined && prev.groupStrategy !== resolvedStrategy;
+  const nextOverridden =
+    differsFromGroup ||
+    (prev.managed && prev.groupManaged === false) ||
+    (!prev.managed && hasGroupManaged);
+  return {
+    ...prev,
+    strategy: resolvedStrategy,
+    source: resolveOptimisticStrategySource(prev, hasGroupManaged, differsFromGroup),
+    overridden: nextOverridden,
+  };
+}
+
 export async function updateBotLifecycleStrategy(
   botId: string,
   nextStrategy: RoutingStrategy | null,
@@ -354,31 +385,7 @@ export async function updateBotLifecycleStrategy(
   botCacheEpochMap.set(botId, nextBotCacheEpoch);
   botStrategyMap.set(botId, nextStrategy);
   if (prevState.managedRouting) {
-    const resolvedStrategy = nextStrategy ?? prevState.managedRouting.groupStrategy ?? "balanced";
-    const hasGroupManaged = prevState.managedRouting.groupManaged === true;
-    const differsFromGroup =
-      hasGroupManaged &&
-      prevState.managedRouting.groupStrategy !== undefined &&
-      prevState.managedRouting.groupStrategy !== resolvedStrategy;
-    const nextSource: ManagedRoutingStateView["source"] = !prevState.managedRouting.managed
-      ? "off"
-      : differsFromGroup
-        ? "bot"
-        : hasGroupManaged
-          ? prevState.managedRouting.source === "group"
-            ? "group"
-            : "department"
-          : "bot";
-    const nextOverridden =
-      differsFromGroup ||
-      (prevState.managedRouting.managed && prevState.managedRouting.groupManaged === false) ||
-      (!prevState.managedRouting.managed && hasGroupManaged);
-    botManagedRoutingMap.set(botId, {
-      ...prevState.managedRouting,
-      strategy: resolvedStrategy,
-      source: nextSource,
-      overridden: nextOverridden,
-    });
+    botManagedRoutingMap.set(botId, buildOptimisticStrategyRouting(prevState.managedRouting, nextStrategy));
   }
   botHydrateAttempt.set(botId, Date.now());
   notify();

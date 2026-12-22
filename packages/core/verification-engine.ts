@@ -1,5 +1,5 @@
 import { execFile, execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   accessSync,
   constants as fsConstants,
@@ -1132,6 +1132,28 @@ function isExternalFingerprintMutated(
   return current.size !== prior.size || current.mtimeMs > prior.mtimeMs;
 }
 
+function computeExternalMtimeThreshold(minMtimeMs: number | undefined, strictMtime: boolean): number | null {
+  if (typeof minMtimeMs !== "number" || !Number.isFinite(minMtimeMs)) {
+    return null;
+  }
+  return strictMtime ? minMtimeMs : minMtimeMs - 1_000;
+}
+
+function isExternalPathModified(
+  absPath: string,
+  threshold: number | null,
+  priorFingerprints: Readonly<Record<string, ExternalFileFingerprint>> | undefined,
+  strictMtime: boolean,
+): boolean {
+  const current = readExternalFileFingerprint(absPath);
+  if (!current || current.size <= 0) return false;
+  if (priorFingerprints && Object.hasOwn(priorFingerprints, absPath)) {
+    return isExternalFingerprintMutated(current, priorFingerprints[absPath]!);
+  }
+  if (threshold === null) return false;
+  return strictMtime ? current.mtimeMs > threshold : current.mtimeMs >= threshold;
+}
+
 function evaluateExternalModifiedFiles(
   externalPaths: readonly string[],
   options: {
@@ -1142,22 +1164,10 @@ function evaluateExternalModifiedFiles(
 ): string[] {
   const { minMtimeMs, priorFingerprints, strictMtime = false } = options;
   if (externalPaths.length === 0) return [];
-  const hasMtimeFloor = typeof minMtimeMs === "number" && Number.isFinite(minMtimeMs);
-  const threshold = hasMtimeFloor ? (strictMtime ? minMtimeMs : minMtimeMs - 1_000) : Number.POSITIVE_INFINITY;
+  const threshold = computeExternalMtimeThreshold(minMtimeMs, strictMtime);
   const modified: string[] = [];
   for (const absPath of externalPaths) {
-    const current = readExternalFileFingerprint(absPath);
-    if (!current || current.size <= 0) continue;
-    const prior = priorFingerprints && Object.hasOwn(priorFingerprints, absPath) ? priorFingerprints[absPath] : undefined;
-    if (prior) {
-      if (isExternalFingerprintMutated(current, prior)) {
-        modified.push(absPath);
-      }
-      continue;
-    }
-    if (!hasMtimeFloor) continue;
-    const passedMtime = strictMtime ? current.mtimeMs > threshold : current.mtimeMs >= threshold;
-    if (passedMtime) {
+    if (isExternalPathModified(absPath, threshold, priorFingerprints, strictMtime)) {
       modified.push(absPath);
     }
   }
@@ -1233,7 +1243,7 @@ export function readGroundedFileExcerpts(
 async function checkModuleScriptSyntax(code: string): Promise<string | null> {
   const tempDir = path.join(tmpdir(), "pacehelm-checks");
   mkdirSync(tempDir, { recursive: true, mode: 0o700 });
-  const tempFile = path.join(tempDir, `mod-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.mjs`);
+  const tempFile = path.join(tempDir, `mod-${process.pid}-${Date.now()}-${randomBytes(6).toString("hex")}.mjs`);
   try {
     writeFileSync(tempFile, code, { mode: 0o600 });
     await execFileAsync("node", ["--check", tempFile], { timeout: 5_000 });
