@@ -17,6 +17,7 @@ import {
   type StructuredLayer0RuleSet,
   type ThreadLifecycleSnapshot,
   type TurnExecutionPolicy,
+  type WorkerResolvedRoute,
 } from "../shared/contracts.ts";
 import {
   buildExecutionTraceSummary,
@@ -112,8 +113,8 @@ export interface SessionLifecycleHostDeps {
     mainThreadId: string;
     brief: string;
     policy?: TurnExecutionPolicy;
-    onWorkerCreated?: (workerThreadId: string) => void;
-  }) => Promise<{ workerThreadId: string } | null>;
+    onWorkerCreated?: (workerThreadId: string, resolvedRoute?: WorkerResolvedRoute) => void;
+  }) => Promise<{ workerThreadId: string; resolvedRoute?: WorkerResolvedRoute } | null>;
   sendToWorker: (input: { botId: string; workerThreadId: string; text: string; policy?: TurnExecutionPolicy }) => Promise<boolean>;
   deleteWorkerTask: (botId: string, workerThreadId: string) => void;
   appendMainNotice: (

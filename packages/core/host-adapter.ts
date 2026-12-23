@@ -5,7 +5,9 @@ import type {
   SignalProvider,
   StructuredLayer0RuleSet,
   TurnExecutionPolicy,
+  WorkerResolvedRoute,
 } from "../shared/contracts.ts";
+export type { WorkerResolvedRoute };
 import type { LegacySystemOneConfig } from "./judge-client.ts";
 import { createSessionLifecycle } from "./session-lifecycle.ts";
 

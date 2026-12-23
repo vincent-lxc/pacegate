@@ -268,6 +268,7 @@ export interface IsolatedTaskCardState {
   acceptanceCriteria?: string[];
   routeModel?: string;
   routeEffort?: string;
+  routeVariant?: string;
   routeTier?: string;
   routeInstanceId?: string;
   cascadeHops?: number;
@@ -405,6 +406,15 @@ export type RetryReadOnlyReplyResult =
       blockingTools?: readonly string[];
     };
 
+export interface WorkerResolvedRoute {
+  routeModel?: string;
+  routeInstanceId?: string;
+  routeTier?: ModelTier;
+  routeEffort?: string;
+  routeVariant?: string;
+  policy?: TurnExecutionPolicy;
+}
+
 /**
  * Clean, minimal boundary contract every host runtime (desktop, server, CLI, or mobile)
  * implements once so PaceHelm stays decoupled and independently upgradeable.
@@ -450,8 +460,8 @@ export interface HarnessHostAdapter {
     mainThreadId: string;
     brief: string;
     policy: TurnExecutionPolicy;
-    onWorkerCreated?: (workerThreadId: string) => void;
-  }): Promise<{ workerThreadId: string } | null>;
+    onWorkerCreated?: (workerThreadId: string, resolvedRoute?: WorkerResolvedRoute) => void;
+  }): Promise<{ workerThreadId: string; resolvedRoute?: WorkerResolvedRoute } | null>;
   sendToWorker(input: { botId: string; workerThreadId: string; text: string; policy?: TurnExecutionPolicy }): Promise<boolean>;
   deleteWorkerTask(botId: string, workerThreadId: string): void;
   interruptWorker(botId: string, workerThreadId: string): Promise<void>;
