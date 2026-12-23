@@ -5,6 +5,7 @@ export * from "./local-usage.ts";
 export * from "./managed-routing.ts";
 export * from "./policy-eval.ts";
 export * from "./policy-schema.ts";
+export * from "./quota-pacing.ts";
 export * from "./route-scoring.ts";
 export * from "./routing-benchmark.ts";
 export * from "./signals.ts";
