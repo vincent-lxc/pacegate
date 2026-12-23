@@ -28,7 +28,12 @@ export const ALLOWED_DECIDER_SEAMS = new Set<string>([
 
 export type PlanTier = "free" | "pro" | "pro_plus";
 
-const PLAN_LIMITS: Record<PlanTier, { perMinute: number; perDay: number }> = {
+export interface PlanRateLimit {
+  perMinute: number;
+  perDay: number;
+}
+
+export const DEFAULT_PLAN_LIMITS: Record<PlanTier, PlanRateLimit> = {
   free: { perMinute: 20, perDay: 300 },
   pro: { perMinute: 60, perDay: 2_000 },
   pro_plus: { perMinute: 120, perDay: 5_000 },
@@ -132,6 +137,7 @@ export interface DeciderResolutionOptions {
   defaultWorkersAiModel?: string;
   extraBackends?: (env: Env) => DeciderBackend[];
   defaultPolicy?: HarnessPolicyBundle;
+  planLimits?: Partial<Record<PlanTier, PlanRateLimit>>;
   fallbackProvider?: string;
   fallbackModel?: string;
   legacySeamHeader?: string;
@@ -199,12 +205,25 @@ function pruneCounters(map: Map<string, WindowCounter>, currentBucket: number): 
   }
 }
 
+function resolvePlanLimits(plan: PlanTier, overrides?: Partial<Record<PlanTier, PlanRateLimit>>): PlanRateLimit {
+  const custom = overrides?.[plan];
+  const fallback = DEFAULT_PLAN_LIMITS[plan] ?? DEFAULT_PLAN_LIMITS.free;
+  if (!custom) return fallback;
+  const perMinute = Number.isFinite(custom.perMinute) ? Math.trunc(custom.perMinute) : 0;
+  const perDay = Number.isFinite(custom.perDay) ? Math.trunc(custom.perDay) : 0;
+  return {
+    perMinute: perMinute >= 1 ? perMinute : fallback.perMinute,
+    perDay: perDay >= 1 ? perDay : fallback.perDay,
+  };
+}
+
 function checkRateLimit(
   userId: string,
   plan: PlanTier,
   nowMs: number,
+  planLimits?: Partial<Record<PlanTier, PlanRateLimit>>,
 ): { allowed: true } | { allowed: false; retryAfterSec: number } {
-  const limits = PLAN_LIMITS[plan] ?? PLAN_LIMITS.free;
+  const limits = resolvePlanLimits(plan, planLimits);
   const minuteBucket = Math.floor(nowMs / 60_000);
   const dayBucket = Math.floor(nowMs / 86_400_000);
 
@@ -363,7 +382,7 @@ async function runDeciderCascade(
   }
 
   const safeNowMs = normalizeEpochMs(nowMs, Date.now());
-  const rate = checkRateLimit(caller.userId, caller.plan, safeNowMs);
+  const rate = checkRateLimit(caller.userId, caller.plan, safeNowMs, options?.planLimits);
   if (!rate.allowed) {
     return {
       ok: false as const,
@@ -376,7 +395,7 @@ async function runDeciderCascade(
   }
 
   const day = new Date(safeNowMs).toISOString().slice(0, 10);
-  const limits = PLAN_LIMITS[caller.plan] ?? PLAN_LIMITS.free;
+  const limits = resolvePlanLimits(caller.plan, options?.planLimits);
   const dayRetryAfterSec = Math.max(1, Math.ceil(((Math.floor(safeNowMs / 86_400_000) + 1) * 86_400_000 - safeNowMs) / 1_000));
   const stateDo = resolveStateDoNamespace(env);
   let handledByDo = false;

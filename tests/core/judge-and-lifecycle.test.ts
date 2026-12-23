@@ -818,7 +818,7 @@ describe("FeatureEvalClient redaction and context modes", () => {
     };
     const dir = makeTempDir();
     const store = new SessionLifecycleStore(dir);
-    store.patchThread("t-olive", { phase: "clarifying", clarifyingRounds: 1, turnsSinceFreshOrCompact: 2 });
+    store.patchThread("t-stale-clarify", { phase: "clarifying", clarifyingRounds: 1, turnsSinceFreshOrCompact: 2 });
     const judge = new SessionLifecycleJudgeClient({
       gatewayBaseUrl: () => "https://edge.example.com/v1",
       gatewayToken: () => "pg_desktop_token_1234",
@@ -850,38 +850,38 @@ describe("FeatureEvalClient redaction and context modes", () => {
     });
 
     // High-confidence continue_clarifying keeps clarifying active.
-    const stay = await engine.beforeUserTurn({ botId: "b1", threadId: "t-olive", text: "后端用 Go，数据库还没定" });
+    const stay = await engine.beforeUserTurn({ botId: "b1", threadId: "t-stale-clarify", text: "后端用 Go，数据库还没定" });
     expect(stay.planReadOnly).toBe(true);
     expect(stay.decision?.action).toBe("stay_clarifying");
-    expect(store.getThread("t-olive").phase).toBe("clarifying");
+    expect(store.getThread("t-stale-clarify").phase).toBe("clarifying");
 
-    // Borderline/low continue_clarifying (0.34, simulating Olive "让他再检查一次" even with topicShift 0.03) exits cleanly.
+    // Borderline/low continue_clarifying (0.34, e.g. quick follow-up even with topicShift 0.03) exits cleanly.
     nextWireAnswer = {
       intentClarity: { choice: "clear_small", probabilities: { clear_small: 0.5, clear_actionable: 0.4, ambiguous_needs_plan: 0.1 } },
       topicShift: { noul: 0.03 },
       clarifyAction: { choice: "continue_clarifying", probabilities: { continue_clarifying: 0.34, confirm_and_execute: 0.35, exit_to_direct: 0.31 } },
     };
-    const exitLow = await engine.beforeUserTurn({ botId: "b1", threadId: "t-olive", text: "让他再检查一次" });
+    const exitLow = await engine.beforeUserTurn({ botId: "b1", threadId: "t-stale-clarify", text: "让他再检查一次" });
     expect(exitLow.planReadOnly).toBe(false);
     expect(exitLow.decision?.action).toBe("exit_clarifying_direct");
-    expect(store.getThread("t-olive").phase).toBe("direct");
-    expect(store.getThread("t-olive").clarifyingRounds).toBe(0);
+    expect(store.getThread("t-stale-clarify").phase).toBe("direct");
+    expect(store.getThread("t-stale-clarify").clarifyingRounds).toBe(0);
 
     // Explicit exit_to_direct also exits immediately.
-    store.patchThread("t-olive", { phase: "clarifying", clarifyingRounds: 1 });
+    store.patchThread("t-stale-clarify", { phase: "clarifying", clarifyingRounds: 1 });
     nextWireAnswer = {
       intentClarity: { choice: "clear_actionable", probabilities: { clear_small: 0.05, clear_actionable: 0.9, ambiguous_needs_plan: 0.05 } },
       topicShift: { noul: 0.1 },
       clarifyAction: { choice: "exit_to_direct", probabilities: { continue_clarifying: 0.04, confirm_and_execute: 0.03, exit_to_direct: 0.93 } },
     };
-    const exitExplicit = await engine.beforeUserTurn({ botId: "b1", threadId: "t-olive", text: "查一下系统时间" });
+    const exitExplicit = await engine.beforeUserTurn({ botId: "b1", threadId: "t-stale-clarify", text: "查一下系统时间" });
     expect(exitExplicit.planReadOnly).toBe(false);
     expect(exitExplicit.decision?.action).toBe("exit_clarifying_direct");
-    expect(store.getThread("t-olive").phase).toBe("direct");
+    expect(store.getThread("t-stale-clarify").phase).toBe("direct");
 
     // Manual Start fresh clears stuck clarifying phase and rounds.
-    store.patchThread("t-olive", { phase: "clarifying", clarifyingRounds: 2, turnsSinceFreshOrCompact: 5 });
-    const afterFresh = engine.onManualFreshStart("t-olive");
+    store.patchThread("t-stale-clarify", { phase: "clarifying", clarifyingRounds: 2, turnsSinceFreshOrCompact: 5 });
+    const afterFresh = engine.onManualFreshStart("t-stale-clarify");
     expect(afterFresh.phase).toBe("direct");
     expect(afterFresh.clarifyingRounds).toBe(0);
     expect(afterFresh.turnsSinceFreshOrCompact).toBe(0);
@@ -2525,8 +2525,8 @@ describe("Signal-Decision Router & PaceHelmHostAdapter", () => {
       clarifyAction?: { instructions: string };
       needsIsolatedExec: { instructions: string };
     };
-    expect(clarifyQ.clarifyAction?.instructions).toContain("开始做");
-    expect(clarifyQ.needsIsolatedExec.instructions).toContain("开始做 V1");
+    expect(clarifyQ.clarifyAction?.instructions).toContain("confirm_and_execute");
+    expect(clarifyQ.needsIsolatedExec.instructions).toContain("confirmed-plan implementation");
 
     const dir = makeTempDir();
     const store = new SessionLifecycleStore(dir);

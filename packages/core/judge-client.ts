@@ -1,20 +1,25 @@
 import {
   redactSensitiveText,
+  StructuredLayer0RuleSetSchema,
+  type ClarifyAction,
   type ExecutionKind,
   type HarnessPolicyBundle,
   type HarnessTelemetryEvent,
   type IntentClarity,
   type JudgeLayer,
   type LifecyclePhase,
-  type ModelTier,
+  type PostTurnSignalRequest,
+  type PreTurnSignalRequest,
   type SessionLifecycleDecision,
+  type SignalProvider,
+  type StructuredLayer0RuleSet,
   type TaskDifficulty,
+  type TaskSignals,
   type VerificationTier,
 } from "../shared/contracts.ts";
 import { DEFAULT_HARNESS_POLICY } from "../shared/default-policy.ts";
 import { extractTaskDifficultyProbs, type TaskDifficultyProbs } from "../shared/policy-eval.ts";
 import { evaluateLayer0PreTurn, fallbackDifficultyFromSignals } from "./layer0-signals.ts";
-import type { BriefExchange } from "./readonly-policy.ts";
 
 export const GATEWAY_DECIDER_TIMEOUT_MS = 1_800;
 export const CAPABILITIES_CACHE_TTL_MS = 15 * 60_000;
@@ -22,70 +27,10 @@ export const BREAKER_503_COOLDOWN_MS = 15 * 60_000;
 export const BREAKER_ERR_COOLDOWN_MS = 3 * 60_000;
 export const HARNESS_JUDGE_TIMEOUT_MS = 2_500;
 
-export interface PreTurnJudgeInput {
-  botId: string;
-  threadId: string;
-  message: string;
-  phase: LifecyclePhase;
-  clarifyingRounds: number;
-  turnsSinceFreshOrCompact: number;
-  contextUsagePct: number | null;
-  hasWorkspaceDiff: boolean;
-  hasExistingProject?: boolean;
-  hasIsolatedExecutionActive: boolean;
-  recentExchanges: readonly BriefExchange[];
-  runtime?: {
-    driverKind: string;
-    model: string;
-    effort?: string;
-    variant?: string;
-    pinnedEffort?: boolean;
-    pinnedModel?: boolean;
-    contextTokens?: number;
-    windowTokens?: number;
-    priorTurnUsedTools?: boolean;
-    autoRoute?: boolean;
-    offeredEffortLevels?: readonly string[];
-    offeredVariants?: readonly string[];
-    supportsModelVariants?: boolean;
-    tierHint?: ModelTier;
-  };
-}
-
-export type ClarifyAction = "continue_clarifying" | "confirm_and_execute" | "exit_to_direct";
-
-export interface PreTurnJudgeResult {
-  layer: JudgeLayer;
-  provider: string;
-  model?: string;
-  latencyMs: number;
-  intentClarity: IntentClarity;
-  clarityP: number;
-  topicShiftP: number;
-  planConfirmedP: number;
-  needsIsolatedExecP: number;
-  taskDifficulty: TaskDifficulty;
-  taskDifficultyP: number;
-  taskDifficultyProbs?: TaskDifficultyProbs;
-  executionKind?: ExecutionKind;
-  executionKindP?: number;
-  verificationTier?: VerificationTier;
-  verificationTierP?: number;
-  forceVerify?: boolean;
-  policyVersion?: string;
-  clarifyAction?: ClarifyAction;
-  clarifyContinueP?: number;
-  clarifyExitP?: number;
-  circuitBroken: boolean;
-}
-
-export interface PostTurnPhaseInput {
-  botId: string;
-  threadId: string;
-  turnsSinceFreshOrCompact: number;
-  contextUsagePct: number | null;
-  recentExchanges: readonly BriefExchange[];
-}
+export type PreTurnJudgeInput = PreTurnSignalRequest;
+export type { ClarifyAction };
+export type PreTurnJudgeResult = TaskSignals;
+export type PostTurnPhaseInput = PostTurnSignalRequest;
 
 export interface OwnEngineJudgeTarget {
   lightweight: boolean;
@@ -119,6 +64,9 @@ export interface JudgeClientDeps {
   gatewayBaseUrl: () => string | null;
   gatewayToken: () => string | null;
   defaultPolicy?: HarnessPolicyBundle;
+  layer0Rules?: StructuredLayer0RuleSet;
+  signalProvider?: SignalProvider;
+  onPolicyUpdated?: (bundle: HarnessPolicyBundle) => void;
   legacySystemOne?: LegacySystemOneConfig;
   localDecide?: (input: {
     kind: "pre" | "post";
@@ -202,51 +150,51 @@ export function buildPreTurnQuestions(phase: LifecyclePhase) {
     intentClarity: {
       type: "choice",
       instructions:
-        "Classify ONLY currentMessage on its own (ignore phase and prior recentExchanges). Use clear_small for greetings, general Q&A, status/time/system lookups, short follow-ups, or tiny pinpoint edits; clear_actionable for concrete, well-specified tasks OR explicit confirmation/commands to execute a plan or build files right now; ambiguous_needs_plan ONLY when currentMessage itself asks to design/plan a broad underspecified system, feature, or refactor first WITHOUT commanding immediate execution.",
+        "Classify ONLY currentMessage on its own (ignore phase and prior recentExchanges). Use clear_small for greetings, general Q&A, status/quick lookups, short follow-ups, or tiny pinpoint edits; clear_actionable for concrete, well-specified tasks OR explicit confirmation/commands to execute a plan or build files right now; ambiguous_needs_plan ONLY when currentMessage itself asks to design/plan a broad underspecified software/workspace task first WITHOUT commanding immediate execution.",
       criteria: {
         clear_small: "Greeting, general explanation/Q&A, short follow-up, or small explicit change",
         clear_actionable: "Concrete, well-scoped task, OR explicit confirmation/command to execute a plan or build files right now",
-        ambiguous_needs_plan: "Broad or underspecified goal needing clarifying questions/planning first (never when explicitly confirming/commanding execution now)",
+        ambiguous_needs_plan: "Broad or underspecified engineering goal needing clarifying questions/planning first (never when explicitly confirming/commanding execution now)",
       },
     },
     needsIsolatedExec: {
       type: "noul",
       instructions:
-        "Evaluate ONLY currentMessage on its own (ignore prior recentExchanges and phase). True ONLY if currentMessage itself asks the assistant to execute a substantive multi-step coding, file-building, app-creation, refactoring, heavy deep research/QA audit, or plan-implementation task right now (for example: locking final scope/requirements and commanding immediate execution like '开始做 V1'/'start implementing', confirming a plan to start creating/updating files, building or upgrading an HTML/web app with self-checks, or running a deep multi-repo investigation). False for greetings, self-introduction, questions/Q&A, notifying/coordinating teammates, rewriting/updating an existing document or report that depends on ongoing conversation history or teammate consultation, status checks, reminders, human login/device-code auth setup, still clarifying/planning without executing yet, or tiny single-step edits.",
+        "Evaluate ONLY currentMessage on its own (ignore prior recentExchanges and phase). True ONLY if currentMessage itself asks the assistant to execute a substantive multi-step coding, file-building, refactoring, deep audit, or confirmed-plan implementation task right now. False for greetings, Q&A, coordination/discussion turns, context-dependent edits requiring ongoing thread history, status checks, still clarifying/planning without executing yet, or tiny single-step edits.",
       criteria: {
-        true: "currentMessage itself requests executing multi-step coding, app/file building, heavy deep research/audit, or confirmed-plan implementation now",
-        false: "Greeting, Q&A, teammate notification/coordination, context-dependent document rewrite requiring ongoing thread history or peer input, status check, human auth/setup prompt, still planning/clarifying, or tiny one-step edit",
+        true: "currentMessage itself requests executing multi-step coding, file building, deep audit, or confirmed-plan implementation now",
+        false: "Greeting, Q&A, coordination/discussion, context-dependent follow-up, status check, still planning/clarifying, or tiny one-step edit",
       },
     },
     executionKind: {
       type: "choice",
       instructions:
-        "Classify the primary work type of currentMessage. Choose workspace_build when creating, editing, or fixing code, apps, tests, or workspace files; research_or_audit when conducting research, codebase/design analysis, visual/spec proposals, or QA verification without primary code authoring; interactive_or_coordination when notifying/coordinating teammates, rewriting/updating an existing report using ongoing thread context or peer feedback, checking status, issuing reminders, or guiding human sign-in, device-code auth, credentials, or environment setup.",
+        "Classify the primary work type of currentMessage. Choose workspace_build when creating, editing, or fixing code, tests, or workspace files; research_or_audit when conducting research, codebase/design analysis, or verification without primary code authoring; interactive_or_coordination when holding discussions, answering numbered questions, checking status, coordinating tasks, or guiding setup.",
       criteria: {
         workspace_build: "Creating, editing, refactoring, debugging, or building code, scripts, tests, or workspace files",
-        research_or_audit: "Deep investigation, architecture/visual design proposals, comparative analysis, or QA audit",
-        interactive_or_coordination: "Multi-agent coordination/notifications, ongoing-context report updates requiring peer consultation, status checks, follow-up pings, or human login/device-code/setup assistance",
+        research_or_audit: "Deep investigation, architecture/design analysis, comparative evaluation, or verification audit",
+        interactive_or_coordination: "Interactive discussion, answering questions, task coordination, status checks, or setup assistance",
       },
     },
     taskDifficulty: {
       type: "choice",
       instructions:
-        "Estimate reasoning complexity required for currentMessage and context. Use trivial for greetings/acks/factual Q&A/short explanations or summary tables/quick lookups requiring no coding or file edits; standard for routine single-goal edits or clear clarifications; complex for multi-file features, system planning, or multi-step browser/code tasks; deep_reasoning ONLY for hard root-cause debugging, security audits, or complex multi-component architecture trade-offs.",
+        "Estimate reasoning complexity required for currentMessage and context. Use trivial for greetings/acks/factual Q&A/quick lookups requiring no coding or file edits; standard for routine single-goal edits or clear clarifications; complex for multi-file features, system planning, or multi-step code tasks; deep_reasoning ONLY for hard root-cause debugging, security audits, or complex multi-component architecture trade-offs.",
       criteria: {
-        trivial: "Greeting, factual Q&A, concise explanation or summary table, quick lookup, or acknowledgement requiring no coding or file changes",
+        trivial: "Greeting, factual Q&A, concise explanation, quick lookup, or acknowledgement requiring no coding or file changes",
         standard: "Routine focused request, straightforward single-file task, or supplying clear requirements",
-        complex: "Multi-step coding, standalone app creation with tests, broad design planning, or refactoring",
+        complex: "Multi-step coding, feature implementation with tests, broad design planning, or refactoring",
         deep_reasoning: "Hard multi-system debugging, race conditions, architecture trade-offs, or security analysis",
       },
     },
     verificationTier: {
       type: "choice",
       instructions:
-        "Classify post-execution verification rigor for currentMessage and context. Choose none for greetings/Q&A/still planning without executing yet; checkpoint for prototypes, MVPs, drafts, or straightforward single-module builds; full_signoff for production/launch releases, complete solutions, multi-role/permission workflows, multi-terminal/mobile+desktop responsive apps, or explicit verification requests.",
+        "Classify post-execution verification rigor for currentMessage and context. Choose none for greetings/Q&A/still planning without executing yet; checkpoint for prototypes, MVPs, drafts, or straightforward single-module builds; full_signoff for release-ready builds, complete multi-role or multi-component systems, or explicit acceptance verification requests.",
       criteria: {
         none: "No code execution yet, greeting, Q&A, or still planning",
         checkpoint: "Prototype, MVP, draft, intermediate change, or single-module task needing quick automated checks",
-        full_signoff: "Release/production build, complete multi-role or multi-terminal/responsive solution, or explicit acceptance audit",
+        full_signoff: "Release/production build, complete multi-role/multi-component solution, or explicit acceptance audit",
       },
     },
     ...(phase === "clarifying"
@@ -254,9 +202,9 @@ export function buildPreTurnQuestions(phase: LifecyclePhase) {
           clarifyAction: {
             type: "choice",
             instructions:
-              "The thread is currently in read-only planning/clarifying mode. Decide what should happen on currentMessage: choose continue_clarifying if the user is answering questions, asking to inspect existing modules/files, or supplying requirements/constraints WITHOUT commanding immediate execution; choose confirm_and_execute when the user approves the plan OR locks final requirements/scope together with an explicit command to start building/implementing now (for example: '开始做', '开始实现', '开工', 'start building', 'go ahead and implement'); choose exit_to_direct if the user switched to an unrelated topic/task, issued a standalone command unrelated to the plan, or recentExchanges is no longer an active planning discussion.",
+              "The thread is currently in read-only planning/clarifying mode. Decide what should happen on currentMessage: choose continue_clarifying if the user is answering questions, asking to inspect existing modules/files, or supplying requirements/constraints WITHOUT commanding immediate execution; choose confirm_and_execute when the user approves the plan OR locks final scope together with an explicit command to start implementing now; choose exit_to_direct if the user switched to an unrelated topic/task, issued a standalone command unrelated to the plan, or recentExchanges is no longer an active planning discussion.",
             criteria: {
-              continue_clarifying: "User answers planning questions, asks to inspect existing files, or specifies requirements/constraints/tech stack without commanding execution yet",
+              continue_clarifying: "User answers planning questions, asks to inspect existing files, or specifies requirements/constraints without commanding execution yet",
               confirm_and_execute: "User approves the plan or locks scope AND instructs to start implementing/executing now",
               exit_to_direct: "Unrelated topic/task, standalone concrete command unrelated to plan, or conversation is no longer in planning",
             },
@@ -324,6 +272,7 @@ function parseClarifyChoice(
 function parseDeciderAnswers(
   body: unknown,
   input: PreTurnJudgeInput,
+  layer0Rules?: StructuredLayer0RuleSet,
 ): {
   intentClarity: IntentClarity;
   clarityP: number;
@@ -368,6 +317,7 @@ function parseDeciderAnswers(
     intentClarity: choice,
     needsIsolatedExecP,
     hasWorkspaceDiff: input.hasWorkspaceDiff,
+    layer0Rules,
   });
   const diffChoice = isTaskDifficulty(diffRaw?.choice) ? diffRaw.choice : fallbackDiff.difficulty;
   const diffP = isTaskDifficulty(diffRaw?.choice)
@@ -480,6 +430,14 @@ export class SessionLifecycleJudgeClient {
     return this.cachedPolicy?.bundle ?? this.defaultBundle();
   }
 
+  getActiveLayer0Rules(): StructuredLayer0RuleSet | undefined {
+    const providerRules = this.deps.signalProvider?.getLayer0Rules?.();
+    if (providerRules) return providerRules;
+    const policyRules = this.getActivePolicy().layer0Rules;
+    if (policyRules) return policyRules;
+    return this.deps.layer0Rules;
+  }
+
   setPolicyForTests(bundle: HarnessPolicyBundle): void {
     this.cachedPolicy = { key: "test", bundle, fetchedAt: this.now() };
   }
@@ -568,7 +526,17 @@ export class SessionLifecycleJudgeClient {
       if (!res.ok) return;
       const body = (await res.json()) as { policy?: HarnessPolicyBundle };
       if (body?.policy?.version && Array.isArray(body.policy.difficultyRules) && Array.isArray(body.policy.models)) {
-        this.cachedPolicy = { key, bundle: body.policy, fetchedAt: now };
+        const sanitizedPolicy: HarnessPolicyBundle = { ...body.policy };
+        if (sanitizedPolicy.layer0Rules !== undefined) {
+          const parsedRules = StructuredLayer0RuleSetSchema.safeParse(sanitizedPolicy.layer0Rules);
+          if (parsedRules.success) {
+            sanitizedPolicy.layer0Rules = parsedRules.data;
+          } else {
+            delete sanitizedPolicy.layer0Rules;
+          }
+        }
+        this.cachedPolicy = { key, bundle: sanitizedPolicy, fetchedAt: now };
+        this.deps.onPolicyUpdated?.(sanitizedPolicy);
       }
     } catch {}
   }
@@ -662,7 +630,8 @@ export class SessionLifecycleJudgeClient {
 
   async decidePreTurn(input: PreTurnJudgeInput): Promise<PreTurnJudgeResult> {
     const started = this.now();
-    const l0 = evaluateLayer0PreTurn(input.message, input.phase);
+    const activeLayer0Rules = this.getActiveLayer0Rules();
+    const l0 = evaluateLayer0PreTurn(input.message, input.phase, activeLayer0Rules);
     if (l0) {
       return {
         layer: "layer0",
@@ -686,8 +655,20 @@ export class SessionLifecycleJudgeClient {
       };
     }
 
+    if (this.deps.signalProvider?.resolvePreTurnSignals) {
+      try {
+        const provided = await this.deps.signalProvider.resolvePreTurnSignals(input);
+        if (provided) {
+          return {
+            ...provided,
+            policyVersion: provided.policyVersion ?? this.getActivePolicy().version,
+          };
+        }
+      } catch {}
+    }
+
     const state = buildSanitizedJudgeState(input);
-    const questions = buildPreTurnQuestions(input.phase);
+    const questions = this.deps.signalProvider?.buildPreTurnQuestions?.(input.phase) ?? buildPreTurnQuestions(input.phase);
     let circuitBroken = this.isCircuitOpen();
 
     // Layer 1a: Edge Signal-Decision endpoint (with opt-in legacy fallback when enabled).
@@ -750,7 +731,7 @@ export class SessionLifecycleJudgeClient {
         const latencyMs = Math.max(1, this.now() - t0);
         if (res.ok) {
           const rawJson = (await res.json()) as { model?: unknown; policyVersion?: unknown; provider?: unknown } | null;
-          const parsed = parseDeciderAnswers(rawJson, input);
+          const parsed = parseDeciderAnswers(rawJson, input, activeLayer0Rules);
           if (parsed) {
             const resolvedModel =
               typeof rawJson?.model === "string" && rawJson.model.trim() ? rawJson.model.trim() : fallbackModel;
@@ -845,6 +826,7 @@ export class SessionLifecycleJudgeClient {
               intentClarity: choice,
               needsIsolatedExecP: needsIso,
               hasWorkspaceDiff: input.hasWorkspaceDiff,
+              layer0Rules: activeLayer0Rules,
             });
             const diffChoice = isTaskDifficulty(local.answers.taskDifficulty?.choice)
               ? local.answers.taskDifficulty.choice
@@ -939,6 +921,7 @@ export class SessionLifecycleJudgeClient {
             intentClarity: ic,
             needsIsolatedExecP: needsIso,
             hasWorkspaceDiff: input.hasWorkspaceDiff,
+            layer0Rules: activeLayer0Rules,
           });
           const diffChoice = isTaskDifficulty(parsed?.taskDifficulty)
             ? parsed.taskDifficulty
@@ -984,6 +967,7 @@ export class SessionLifecycleJudgeClient {
       intentClarity: "clear_actionable",
       needsIsolatedExecP: 0,
       hasWorkspaceDiff: input.hasWorkspaceDiff,
+      layer0Rules: activeLayer0Rules,
     });
     return {
       layer: "layer0",
@@ -1003,6 +987,13 @@ export class SessionLifecycleJudgeClient {
 
   /** Asynchronous post-turn evaluation of whether a work phase just closed and qualifies for warm compaction. */
   async decidePostTurnPhaseCompleted(input: PostTurnPhaseInput): Promise<{ phaseCompletedP: number; layer: JudgeLayer }> {
+    if (this.deps.signalProvider?.resolvePostTurnPhaseCompleted) {
+      try {
+        const provided = await this.deps.signalProvider.resolvePostTurnPhaseCompleted(input);
+        if (provided) return provided;
+      } catch {}
+    }
+
     const state = {
       turnsSinceFreshOrCompact: input.turnsSinceFreshOrCompact,
       contextUsagePct: input.contextUsagePct,

@@ -17,7 +17,7 @@ export const VOLATILE_CLARIFYING_PROTOCOL = [
   "Do not modify workspace files, create branches, run git commit/push, or write plans into external artifact/markdown files such as implementation_plan.md.",
   "If the workspace already contains an existing project, you may use targeted read-only file reads or read-only inspection commands (such as ls, find, rg, cat, or git status/diff) to ground your plan in the actual codebase; never execute write, build, install, or side-effecting commands.",
   "Always write the full structured proposal and clarifying options directly in your inline chat reply text, referencing concrete existing files or interfaces when relevant, then clarify ambiguous requirements and key trade-offs with concise numbered questions.",
-  "Include a short structured '验收标准 / Acceptance Criteria' bullet section (covering key user flows, constraints, and edge cases; include roles and desktop/mobile viewports when relevant) inside your proposal.",
+  "Include a short structured 'Acceptance Criteria' bullet section covering key user flows, constraints, and edge cases inside your proposal.",
   "Wait for the user's confirmation before executing code edits.",
 ].join(" ");
 
@@ -30,7 +30,7 @@ export const VOLATILE_CLARIFYING_PROTOCOL_EMPTY_WORKSPACE = [
   "Do not modify workspace files, create branches, run git commit/push, or write plans into external artifact/markdown files such as implementation_plan.md.",
   "The workspace currently has no existing project files; do NOT invoke shell, terminal, or command-execution tools (including ls, pwd, find, or cat) to probe an empty directory in this turn — respond directly with inline Markdown text from the prompt context.",
   "Always write the full structured proposal and clarifying options directly in your inline chat reply text, then clarify ambiguous requirements and key trade-offs with concise numbered questions.",
-  "Include a short structured '验收标准 / Acceptance Criteria' bullet section (covering key user flows, constraints, and edge cases; include roles and desktop/mobile viewports when relevant) inside your proposal.",
+  "Include a short structured 'Acceptance Criteria' bullet section covering key user flows, constraints, and edge cases inside your proposal.",
   "Wait for the user's confirmation before executing code edits.",
 ].join(" ");
 

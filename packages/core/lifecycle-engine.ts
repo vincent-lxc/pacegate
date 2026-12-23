@@ -40,8 +40,11 @@ import {
   buildExecutionBrief,
   buildPriorContextSummary,
   buildVerificationReworkPrompt,
+  cleanConfirmedPlanText,
   cleanExchangeText,
+  cleanTaskRequestText,
   extractAcceptanceCriteria,
+  extractAttachmentTags,
   stripAbandonedExchanges,
   type BriefExchange,
   type WorkspaceProjectState,
@@ -103,6 +106,7 @@ export interface LifecycleEngineDeps {
   getThreadRuntime?: (botId: string, threadId: string) => HarnessThreadRuntimeContext | undefined;
   hasWorkspaceDiff: (botId: string, threadId: string) => boolean;
   getWorkspaceDir?: (botId: string, threadId: string) => string | undefined;
+  isThreadBusy?: (botId: string, threadId: string) => boolean;
   isWorkerAlive?: (botId: string, workerThreadId: string) => boolean;
   hasWorkerTask?: (botId: string, workerThreadId: string) => boolean;
   runIndependentAudit?: (input: {
@@ -304,6 +308,7 @@ interface BeforeTurnContext {
   thresholds: LifecycleThresholds;
   runtime?: HarnessThreadRuntimeContext;
   requiresMainThreadContext?: boolean;
+  skipClarifyOnce?: boolean;
 }
 
 function resolveDifficultyConfidence(
@@ -426,6 +431,8 @@ export class SessionLifecycleEngine {
   private readonly verifyGen = new Map<string, number>();
   private readonly activeVerifyingThreads = new Set<string>();
   private readonly beforeTurnLocks = new Map<string, Promise<void>>();
+  private readonly skipClarifyInFlight = new Set<string>();
+  private readonly skipClarifyOnceTokens = new Map<string, symbol>();
 
   constructor(deps: LifecycleEngineDeps) {
     this.deps = deps;
@@ -744,6 +751,7 @@ export class SessionLifecycleEngine {
       cloudTierP: params.judged.verificationTierP,
       taskDifficulty: effectiveDifficulty,
       executionKind,
+      layer0Rules: this.deps.judge.getActiveLayer0Rules(),
     });
     return { activePolicy, acceptanceCriteria, verificationTier };
   }
@@ -2260,6 +2268,7 @@ export class SessionLifecycleEngine {
       return { kind: "proceed", planReadOnly: false };
     }
 
+    const skipClarifyOnce = this.skipClarifyOnceTokens.delete(input.threadId);
     const toggles = this.deps.store.getToggles();
     const { snap, justAbandoned } = this.reconcileBeforeTurnSnapshot(input.botId, input.threadId);
     const ctx: BeforeTurnContext = {
@@ -2271,6 +2280,7 @@ export class SessionLifecycleEngine {
       thresholds: this.activeThresholds(),
       runtime: this.deps.getThreadRuntime?.(input.botId, input.threadId),
       ...(input.requiresMainThreadContext ? { requiresMainThreadContext: true } : {}),
+      ...(skipClarifyOnce ? { skipClarifyOnce: true } : {}),
     };
 
     const executingGuard = this.guardActiveExecutingIsolated(ctx.threadId, ctx.runtime);
@@ -2520,6 +2530,8 @@ export class SessionLifecycleEngine {
   private handleAwaitingAcceptanceReadOnly(ctx: JudgedBeforeTurnContext): BeforeTurnOutcome {
     const needsClarify =
       ctx.toggles.clarify &&
+      !ctx.skipClarifyOnce &&
+      resolveExecutionKind(ctx.judged) === "workspace_build" &&
       (ctx.judged.intentClarity === "ambiguous_needs_plan" || PLAN_INTENT_RE.test(ctx.trimmed));
     if (needsClarify) {
       const acceptedSnap = this.acceptIsolated(ctx.botId, ctx.threadId);
@@ -2776,8 +2788,10 @@ export class SessionLifecycleEngine {
 
     const willEnterClarifying =
       ctx.toggles.clarify &&
+      !ctx.skipClarifyOnce &&
       freshJudge.intentClarity === "ambiguous_needs_plan" &&
-      freshJudge.clarityP >= ctx.thresholds.clarifyMinConfidence;
+      freshJudge.clarityP >= ctx.thresholds.clarifyMinConfidence &&
+      resolveExecutionKind(freshJudge) === "workspace_build";
 
     const freshPolicy = this.buildPolicy({
       phase: willEnterClarifying ? "clarifying" : "direct",
@@ -3014,8 +3028,10 @@ export class SessionLifecycleEngine {
     if (
       ctx.snap.phase === "direct" &&
       ctx.toggles.clarify &&
+      !ctx.skipClarifyOnce &&
       ctx.judged.intentClarity === "ambiguous_needs_plan" &&
-      ctx.judged.clarityP >= ctx.thresholds.clarifyMinConfidence
+      ctx.judged.clarityP >= ctx.thresholds.clarifyMinConfidence &&
+      resolveExecutionKind(ctx.judged) === "workspace_build"
     ) {
       return this.enterClarifyingPhase({
         threadId: ctx.threadId,
@@ -3298,11 +3314,27 @@ export class SessionLifecycleEngine {
       return;
     }
 
-    if (input.isAutomatedOrInternal || !input.ok || input.stopped) return;
+    if (input.isAutomatedOrInternal) return;
 
     const snap = this.deps.store.getThread(input.threadId);
-    const nextTurns = snap.turnsSinceFreshOrCompact + 1;
     const trimmedReply = input.replyText.trim();
+    if (
+      snap.phase === "clarifying" &&
+      !snap.planAnchor?.planText?.trim() &&
+      (!input.ok || input.stopped || !trimmedReply)
+    ) {
+      this.deps.store.patchThread(input.threadId, {
+        phase: "direct",
+        clarifyingRounds: 0,
+        planAnchor: null,
+      });
+      this.emitState(input.threadId);
+      return;
+    }
+
+    if (!input.ok || input.stopped) return;
+
+    const nextTurns = snap.turnsSinceFreshOrCompact + 1;
     if (snap.phase === "clarifying" && trimmedReply) {
       const userRequirements = snap.planAnchor?.userRequirements ?? [];
       const acceptanceCriteria = extractAcceptanceCriteria(trimmedReply, userRequirements);
@@ -3436,13 +3468,149 @@ export class SessionLifecycleEngine {
     });
   }
 
+  private resolveFullUserRequirementForSkipClarify(
+    exchanges: readonly BriefExchange[],
+    anchorReqs: readonly string[],
+  ): { text: string; rawMatched: string[] } {
+    const userTexts = exchanges
+      .filter((e) => e.role === "user")
+      .map((e) => e.text.trim())
+      .filter(Boolean);
+    const uniqueReqs: string[] = [];
+    const seenReqs = new Set<string>();
+    for (const rawReq of anchorReqs) {
+      const req = rawReq.trim();
+      if (!req || seenReqs.has(req)) continue;
+      seenReqs.add(req);
+      uniqueReqs.push(req);
+    }
+
+    if (uniqueReqs.length > 0) {
+      const resolvedParts: string[] = [];
+      const seenResolved = new Set<string>();
+      const rawMatched: string[] = [];
+      for (const req of uniqueReqs) {
+        const prefix = req.endsWith("…") ? req.slice(0, -1).trim() : req;
+        let matchedCandidate: string | undefined;
+        for (let i = userTexts.length - 1; i >= 0; i -= 1) {
+          const candidate = userTexts[i]!;
+          const cleaned = cleanExchangeText(candidate, 280);
+          if (cleaned === req || (prefix.length >= 8 && cleaned.startsWith(prefix))) {
+            matchedCandidate = candidate;
+            break;
+          }
+        }
+        const segment = matchedCandidate ?? req;
+        if (matchedCandidate) rawMatched.push(matchedCandidate);
+        if (!seenResolved.has(segment)) {
+          seenResolved.add(segment);
+          resolvedParts.push(segment);
+        }
+      }
+      return {
+        text: cleanTaskRequestText(resolvedParts.join("\n"), 8_000),
+        rawMatched,
+      };
+    }
+
+    if (userTexts.length > 0) {
+      const latest = userTexts[userTexts.length - 1]!;
+      return { text: cleanTaskRequestText(latest, 8_000), rawMatched: [latest] };
+    }
+    return { text: "", rawMatched: [] };
+  }
+
+  private buildSkipClarifyExecutePrompt(
+    threadId: string,
+    anchor: ThreadLifecycleSnapshot["planAnchor"],
+  ): string {
+    const exchanges = this.deps.getRecentExchanges(threadId);
+    const anchorReqs = anchor?.userRequirements ?? [];
+    const resolvedReq = this.resolveFullUserRequirementForSkipClarify(exchanges, anchorReqs);
+    const trimmedPlan = anchor?.planText?.trim() ?? "";
+    const attachmentTags = extractAttachmentTags([...resolvedReq.rawMatched, ...anchorReqs]);
+
+    if (trimmedPlan) {
+      const lines = [
+        "[Skip clarifying and execute directly]",
+        "Proceed to execute directly based on the current plan without asking further clarifying questions.",
+      ];
+      if (resolvedReq.text) {
+        lines.push("", "User Request:", resolvedReq.text);
+      }
+      lines.push("", "Current Plan:", cleanConfirmedPlanText(trimmedPlan, 3_600));
+      if (attachmentTags.length > 0) {
+        lines.push("", "Attached Files (read directly from these paths):", ...attachmentTags);
+      }
+      return lines.join("\n");
+    }
+
+    if (!resolvedReq.text) return "";
+    const lines = [
+      "[Skip clarifying and execute directly]",
+      "Proceed to execute the following request directly without entering read-only planning mode:",
+      "",
+      resolvedReq.text,
+    ];
+    if (attachmentTags.length > 0) {
+      lines.push("", "Attached Files (read directly from these paths):", ...attachmentTags);
+    }
+    return lines.join("\n");
+  }
+
   skipClarify(threadId: string): ThreadLifecycleSnapshot {
+    this.skipClarifyOnceTokens.delete(threadId);
     const snap = this.deps.store.getThread(threadId);
     if (snap.phase === "clarifying") {
       this.deps.store.recordMetric("clarifySkippedCount", 1);
     }
     this.deps.store.patchThread(threadId, { phase: "direct", clarifyingRounds: 0 });
     return this.emitState(threadId);
+  }
+
+  /**
+   * Exits clarifying mode and immediately dispatches direct execution when the thread is idle
+   * and an executable request/plan exists. Guarded against double-clicks, non-clarifying calls,
+   * busy-thread overlap, and re-entering clarifying on the replayed turn.
+   */
+  async skipClarifyAndExecute(botId: string, threadId: string): Promise<ThreadLifecycleSnapshot> {
+    if (this.skipClarifyInFlight.has(threadId)) {
+      return this.deps.store.getThread(threadId);
+    }
+    const snap = this.deps.store.getThread(threadId);
+    if (snap.phase !== "clarifying") {
+      return snap;
+    }
+
+    this.skipClarifyInFlight.add(threadId);
+    try {
+      const anchor = snap.planAnchor;
+      this.deps.store.recordMetric("clarifySkippedCount", 1);
+      this.deps.store.patchThread(threadId, { phase: "direct", clarifyingRounds: 0 });
+      const clearedSnap = this.emitState(threadId);
+
+      if (this.deps.isThreadBusy?.(botId, threadId)) {
+        return clearedSnap;
+      }
+
+      const executePrompt = this.buildSkipClarifyExecutePrompt(threadId, anchor);
+      if (!executePrompt) {
+        return clearedSnap;
+      }
+
+      const skipToken = Symbol("skip-clarify-once");
+      this.skipClarifyOnceTokens.set(threadId, skipToken);
+      try {
+        await this.deps.replayWithPriorContext({ botId, threadId, text: executePrompt });
+      } finally {
+        if (this.skipClarifyOnceTokens.get(threadId) === skipToken) {
+          this.skipClarifyOnceTokens.delete(threadId);
+        }
+      }
+      return this.deps.store.getThread(threadId);
+    } finally {
+      this.skipClarifyInFlight.delete(threadId);
+    }
   }
 
   /** Returns the active non-terminal isolated worker for `mainThreadId`, or `null`. */
@@ -3480,6 +3648,7 @@ export class SessionLifecycleEngine {
   }
 
   onManualFreshStart(threadId: string, botId?: string): ThreadLifecycleSnapshot {
+    this.skipClarifyOnceTokens.delete(threadId);
     const snap = this.deps.store.getThread(threadId);
     const card = snap.isolatedTask;
     this.bumpVerifyGen(threadId);
