@@ -97,7 +97,7 @@ pnpm check
 
 依次执行 `oxlint --deny-warnings`、TypeScript 类型检查（`tsconfig.server.json`、`tsconfig.ui.json` 与 `@pacehelm/cloud`）、Vitest 测试套件（`tests/` 与 `cloud/test/`）、`pnpm build`、`pnpm pack:smoke`（发包清单与 ESM / NodeNext / bundler 声明检查）、独立示例（`pnpm example`）、额度回放（`pnpm replay`）与合成轨迹基准流水线（`pnpm bench:traces`）。
 
-> **版本口径说明**：npm 已发布的 `@pacehelm/core@0.3.0` 切自 `v0.3.0` 标签。下文标注 **（`main` 分支）** 的新增能力（多周期 `RouteQuotaWindow[]` 在线 pacing、可插拔 `SignalProvider` / `StructuredLayer0RuleSet`、`examples/trace-benchmark/` 与只读规划状态机加固）已合入仓库 `main`，将在下一 npm 版本一并发布。
+> **版本口径说明**：npm 已发布的 `@pacehelm/core@0.3.0` 切自 `v0.3.0` 标签。下文标注 **（`main` 分支）** 的新增能力（多周期 `RouteQuotaWindow[]` 在线 pacing、可插拔 `SignalProvider` / `StructuredLayer0RuleSet` 与只读规划状态机加固）已合入仓库 `main`，将在下一 npm 版本一并发布。
 
 ### 接入你自己的 Agent Host
 
@@ -287,7 +287,7 @@ PaceHelm 的路由策略、验证升级机制与评测体系建立在以下五�
 
 - **`v0.1`（已完成）**：有状态生命周期状态机、`executionKind` 工作类型分流、缓存安全的双轴算力分配、L0/L1/L2 自适应验收与收敛阻塞、三语 React 生命周期组件（`en` / `zh-Hans` / `zh-Hant`）、零云端本地模式 + 可选 Cloudflare Worker、`OptimalThinkingBench` 离线评估器，以及区分 `infraFailed` 的在线遥测。
 - **`v0.2`（核心能力已落地，实测校准持续推进）**：已提供离线共享额度回放与 `Gain@R` / `Gain@B` / `Gap@O` 准确率基线（`routing-benchmark.ts`）、支持三档策略与互斥组过滤的无状态多目标打分器（`route-scoring.ts`）、分组托管继承与单 Agent 三态覆写（`managed-routing.ts`）、脱敏执行追踪与只读重试门禁（`execution-trace.ts`）、合规本机调用量与 429 冷却契约/组件（`local-usage.ts`），以及扩展三语 React 组件；待补充多厂商实测追踪与阈值校准。
-- **`v0.3`（有状态级联与离线额度分流已发版；`0.3.0` 后续演进已合入 `main`）**：已实现离线 `headroom` 额度分流与关键任务预留，并已上线**有状态级联（Stateful Cascade）**核心（面向编程 Agent 改造的 FrugalGPT：当 `fast`/`balanced` Worker 在 L1/L2 质量失败后，构造继承原始基线的脱敏交接包干净升级至 `flagship` 隔离 Worker，不破坏主会话 Prompt KV-Cache，且不与 `infraFailed` 混计）。当前仓库 `main`（待下一 npm 版本发布）已新增多周期 `RouteQuotaWindow[]` 在线 pacing 与关键任务预留保护、可插拔 `SignalProvider` / `StructuredLayer0RuleSet` 信号层解耦与可配置 Worker `planLimits`、只读规划 `clarifying` 门控/自动回滚/跳过执行加固，以及 `examples/trace-benchmark/` 基准流水线。跨智能体协同在线预算预留仍在规划中。
+- **`v0.3`（有状态级联、离线额度分流与轨迹基准工具已发版；`0.3.0` 后续演进已合入 `main`）**：已实现离线 `headroom` 额度分流与关键任务预留、仓库级 `examples/trace-benchmark/` 基准流水线，并已上线**有状态级联（Stateful Cascade）**核心（面向编程 Agent 改造的 FrugalGPT：当 `fast`/`balanced` Worker 在 L1/L2 质量失败后，构造继承原始基线的脱敏交接包干净升级至 `flagship` 隔离 Worker，不破坏主会话 Prompt KV-Cache，且不与 `infraFailed` 混计）。当前仓库 `main`（待下一 npm 版本发布）已新增多周期 `RouteQuotaWindow[]` 在线 pacing 与关键任务预留保护、可插拔 `SignalProvider` / `StructuredLayer0RuleSet` 信号层解耦与可配置 Worker `planLimits`，以及只读规划 `clarifying` 门控/自动回滚/跳过执行加固。跨智能体协同在线预算预留仍在规划中。
 - **`v0.4–v1.0`（规划中）**：在线跨智能体预算预留、基于验收结果学习任务偏好，以及评估上下文多臂老虎机。
 
 ---
