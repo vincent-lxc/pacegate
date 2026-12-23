@@ -7,5 +7,6 @@ export * from "./policy-eval.ts";
 export * from "./policy-schema.ts";
 export * from "./route-scoring.ts";
 export * from "./routing-benchmark.ts";
+export * from "./signals.ts";
 export * from "./thinking-eval.ts";
 export * from "./wire.ts";

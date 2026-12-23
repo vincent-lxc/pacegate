@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { StructuredLayer0RuleSetSchema } from "./signals.ts";
 
 export const VERIFICATION_TIERS = ["none", "checkpoint", "full_signoff"] as const;
 export type VerificationTier = (typeof VERIFICATION_TIERS)[number];
@@ -135,6 +136,7 @@ export const HarnessPolicyBundleSchema = z.object({
   models: z.array(ModelTierProfileSchema),
   engineGuardrails: z.array(EngineGuardrailSchema),
   verification: VerificationPolicySchema.optional(),
+  layer0Rules: StructuredLayer0RuleSetSchema.optional(),
 });
 export type HarnessPolicyBundle = z.infer<typeof HarnessPolicyBundleSchema>;
 

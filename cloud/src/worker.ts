@@ -12,6 +12,7 @@ import {
   type DeciderBackend,
   type DeciderCallerContext,
   type DeciderResolutionOptions,
+  type PlanRateLimit,
   type PlanTier,
 } from "./decider.ts";
 import { loadActivePolicy } from "./policy.ts";
@@ -112,6 +113,7 @@ export interface PaceHelmCloudWorkerOptions {
   upstreamFetch?: typeof fetch;
   serviceName?: string;
   defaultPolicy?: HarnessPolicyBundle;
+  planLimits?: Partial<Record<PlanTier, PlanRateLimit>>;
   defaultWorkersAiModel?: string;
   enableLegacySystemOne?: boolean;
   legacySeamHeader?: string;
@@ -452,6 +454,7 @@ export function createPaceHelmCloudWorker(options?: PaceHelmCloudWorkerOptions) 
   const allowHeaders = buildPaceHelmCorsAllowHeaders(options?.legacySeamHeader);
   const resolution: DeciderResolutionOptions = {
     defaultPolicy,
+    planLimits: options?.planLimits,
     defaultWorkersAiModel: options?.defaultWorkersAiModel,
     extraBackends: options?.extraBackends,
     fallbackProvider: options?.fallbackProvider,

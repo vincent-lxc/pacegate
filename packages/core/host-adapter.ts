@@ -2,6 +2,8 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type {
   HarnessHostAdapter,
   HarnessPolicyBundle,
+  SignalProvider,
+  StructuredLayer0RuleSet,
   TurnExecutionPolicy,
 } from "../shared/contracts.ts";
 import type { LegacySystemOneConfig } from "./judge-client.ts";
@@ -20,6 +22,9 @@ export function createPaceHelmHost<TPass extends symbol>(input: {
   dataDir: string;
   adapter: HarnessHostAdapter;
   defaultPolicy?: HarnessPolicyBundle;
+  layer0Rules?: StructuredLayer0RuleSet;
+  signalProvider?: SignalProvider;
+  onPolicyUpdated?: (bundle: HarnessPolicyBundle) => void;
   legacySystemOne?: LegacySystemOneConfig;
   ownEngineJudge?: (botId: string, threadId: string) => {
     lightweight: boolean;
@@ -41,6 +46,9 @@ export function createPaceHelmHost<TPass extends symbol>(input: {
     gatewayBaseUrl: () => adapter.getAuthContext().gatewayBaseUrl,
     userToken: () => adapter.getAuthContext().userToken,
     defaultPolicy: input.defaultPolicy,
+    layer0Rules: input.layer0Rules,
+    signalProvider: input.signalProvider,
+    onPolicyUpdated: input.onPolicyUpdated,
     legacySystemOne: input.legacySystemOne,
     ownEngineJudge: input.ownEngineJudge,
     getRecentExchanges: adapter.getRecentExchanges,
@@ -54,6 +62,7 @@ export function createPaceHelmHost<TPass extends symbol>(input: {
     getThreadRuntime: (botId, threadId) => adapter.getThreadContext(botId, threadId),
     hasWorkspaceDiff: adapter.hasWorkspaceDiff,
     getWorkspaceDir: adapter.getWorkspaceDir,
+    isThreadBusy: adapter.isThreadBusy,
     isWorkerAlive: adapter.isWorkerAlive,
     hasWorkerTask: adapter.hasWorkerTask,
     runIndependentAudit: adapter.runIndependentAudit,

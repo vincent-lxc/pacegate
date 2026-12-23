@@ -13,6 +13,8 @@ import {
   type RoutingStrategy,
   type SessionLifecycleDecision,
   type SessionLifecycleToggles,
+  type SignalProvider,
+  type StructuredLayer0RuleSet,
   type ThreadLifecycleSnapshot,
   type TurnExecutionPolicy,
 } from "../shared/contracts.ts";
@@ -55,6 +57,9 @@ export interface SessionLifecycleHostDeps {
   gatewayBaseUrl: () => string | null;
   userToken: () => string | null;
   defaultPolicy?: HarnessPolicyBundle;
+  layer0Rules?: StructuredLayer0RuleSet;
+  signalProvider?: SignalProvider;
+  onPolicyUpdated?: (bundle: HarnessPolicyBundle) => void;
   legacySystemOne?: LegacySystemOneConfig;
   localDecide?: (input: {
     kind: "pre" | "post";
@@ -85,6 +90,7 @@ export interface SessionLifecycleHostDeps {
   getThreadRuntime?: (botId: string, threadId: string) => HarnessThreadRuntimeContext | undefined;
   hasWorkspaceDiff: (botId: string, threadId: string) => boolean;
   getWorkspaceDir?: (botId: string, threadId: string) => string | undefined;
+  isThreadBusy?: (botId: string, threadId: string) => boolean;
   isWorkerAlive?: (botId: string, workerThreadId: string) => boolean;
   hasWorkerTask?: (botId: string, workerThreadId: string) => boolean;
   runIndependentAudit?: (input: {
@@ -732,7 +738,7 @@ async function handleThreadActionRoute(
   if (!payload) return true;
   switch (path) {
     case "/api/ext/session-lifecycle/skip-clarify":
-      return ctx.json(ctx.res, 200, { snapshot: engine.skipClarify(payload.threadId) });
+      return ctx.json(ctx.res, 200, { snapshot: await engine.skipClarifyAndExecute(payload.botId, payload.threadId) });
     case "/api/ext/session-lifecycle/stop-isolated":
       return ctx.json(ctx.res, 200, { snapshot: await engine.stopIsolated(payload.botId, payload.threadId) });
     case "/api/ext/session-lifecycle/abandon-isolated":
@@ -847,6 +853,9 @@ export function createSessionLifecycle(deps: SessionLifecycleHostDeps) {
     gatewayBaseUrl: deps.gatewayBaseUrl,
     gatewayToken: deps.userToken,
     defaultPolicy: deps.defaultPolicy,
+    layer0Rules: deps.layer0Rules,
+    signalProvider: deps.signalProvider,
+    onPolicyUpdated: deps.onPolicyUpdated,
     legacySystemOne: deps.legacySystemOne,
     localDecide: deps.localDecide,
     ownEngineJudge: deps.ownEngineJudge,
@@ -868,6 +877,7 @@ export function createSessionLifecycle(deps: SessionLifecycleHostDeps) {
     getThreadRuntime: deps.getThreadRuntime,
     hasWorkspaceDiff: deps.hasWorkspaceDiff,
     getWorkspaceDir: deps.getWorkspaceDir,
+    isThreadBusy: deps.isThreadBusy,
     isWorkerAlive: deps.isWorkerAlive,
     hasWorkerTask: deps.hasWorkerTask,
     runIndependentAudit: deps.runIndependentAudit,

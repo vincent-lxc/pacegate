@@ -57,6 +57,32 @@ export type {
   VerificationTier,
 } from "./policy-schema.ts";
 
+export {
+  MAX_LAYER0_CUSTOM_PREFIXES,
+  MAX_LAYER0_CUSTOM_RULES,
+  MAX_LAYER0_CUSTOM_TERMS,
+  MAX_LAYER0_LIST_ITEMS,
+  MAX_LAYER0_TERM_LEN,
+  StructuredLayer0CustomRuleSchema,
+  StructuredLayer0DecisionSchema,
+  StructuredLayer0MatchSchema,
+  StructuredLayer0RuleSetSchema,
+} from "./signals.ts";
+export type {
+  ClarifyAction,
+  PostTurnPhaseSignal,
+  PostTurnSignalRequest,
+  PreTurnSignalRequest,
+  PreTurnSignalRuntimeContext,
+  SignalExchange,
+  SignalProvider,
+  StructuredLayer0CustomRule,
+  StructuredLayer0Decision,
+  StructuredLayer0Match,
+  StructuredLayer0RuleSet,
+  TaskSignals,
+} from "./signals.ts";
+
 export type PaceHelmPolicyBundle = import("./policy-schema.ts").HarnessPolicyBundle;
 export type PaceHelmTurnExecutionPolicy = TurnExecutionPolicy;
 export type PaceHelmTelemetryEvent = import("./policy-schema.ts").HarnessTelemetryEvent;
@@ -402,6 +428,7 @@ export interface HarnessHostAdapter {
   forbiddenEvalIdPrefixes?: readonly string[];
   hasWorkspaceDiff(botId: string, threadId: string): boolean;
   getWorkspaceDir?(botId: string, threadId: string): string | undefined;
+  isThreadBusy?(botId: string, threadId: string): boolean;
   isWorkerAlive?(botId: string, workerThreadId: string): boolean;
   hasWorkerTask?(botId: string, workerThreadId: string): boolean;
   runIndependentAudit?(input: {

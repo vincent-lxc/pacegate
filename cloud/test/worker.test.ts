@@ -1486,4 +1486,53 @@ describe("pacehelm-cloud Worker", () => {
     );
     expect(deniedGet.headers.get("access-control-allow-origin")).toBeNull();
   });
+
+  it("supports configurable planLimits and serves optional layer0Rules via /v1/harness/policy while staying backward compatible", async () => {
+    const kv = mockKvStore({
+      "harness:policy:active:v1": JSON.stringify({
+        ...DEFAULT_HARNESS_POLICY,
+        version: "2026.12.23-l0-v1",
+        layer0Rules: {
+          version: "host-l0-v1",
+          planPrefixes: ["/plan", "/design"],
+          fullSignoffKeywords: ["production-ready", "full-audit"],
+        },
+      }),
+    });
+    const worker = createPaceHelmCloudWorker({
+      planLimits: { free: { perMinute: 2, perDay: 5 } },
+      now: () => FIXED_NOW_MS,
+    });
+    const env = withAuthEnv({
+      AI: {
+        run: vi.fn(async () => ({
+          answers: { intentClarity: { choice: "clear_small", probabilities: { clear_small: 0.9 } }, topicShift: { noul: 0.05 } },
+        })),
+      },
+      HARNESS_POLICY_KV: kv,
+    });
+
+    const policyRes = await worker.fetch(
+      new Request("https://internal/v1/harness/policy", {
+        headers: await signedHeaders("GET", "/v1/harness/policy", "usr_l0", "free"),
+      }),
+      env,
+    );
+    expect(policyRes.status).toBe(200);
+    const policyBody = (await policyRes.json()) as {
+      ok: boolean;
+      policy: { version: string; layer0Rules?: { planPrefixes?: string[] } };
+    };
+    expect(policyBody.ok).toBe(true);
+    expect(policyBody.policy.version).toBe("2026.12.23-l0-v1");
+    expect(policyBody.policy.layer0Rules?.planPrefixes).toEqual(["/plan", "/design"]);
+
+    // Custom planLimits.free.perMinute = 2 enforces 429 on 3rd request
+    const r1 = await postSignedDecide(worker, env, { userId: "usr_lim", plan: "free", currentMessage: "a" });
+    const r2 = await postSignedDecide(worker, env, { userId: "usr_lim", plan: "free", currentMessage: "b" });
+    const r3 = await postSignedDecide(worker, env, { userId: "usr_lim", plan: "free", currentMessage: "c" });
+    expect(r1.status).toBe(200);
+    expect(r2.status).toBe(200);
+    expect(r3.status).toBe(429);
+  });
 });
