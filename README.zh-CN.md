@@ -48,7 +48,7 @@
 
 PaceHelm 的核心目标，是让有状态、多轮工具调用的 AI Agent 自动在**完成质量、推理成本、响应速度与工作区安全**之间达到最优平衡：
 
-- **提高共享额度下的团队完成量**。比较每次额度恢复前正确完成的任务数，优先保障关键工作。当前支持离线回放，在线预留仍在规划中。
+- **提高共享额度下的团队完成量**：比较每次额度恢复前正确完成的任务数，优先保障关键工作。当前已提供离线额度回放（`pnpm replay`），仓库 `main` 分支（`0.3.0` 之后）已落地多周期额度窗口在线 pacing 与关键任务预留保护（`RouteQuotaWindow[]`），跨智能体协同在线预算预留仍在规划中。
 - **控成本而不损复杂任务质量**：根据任务难度与工作类型（`executionKind`）动态匹配推理强度与模型档位——避免在简单问答、寒暄与流程协调上过度思考（`overthinking`），同时为复杂多步工程任务保留足够算力，防止欠思考（`underthinking`）。
 - **在保护 Prompt KV-Cache 的前提下路由**：会话内保持主模型与稳定系统前缀逐字节不变，只在干净会话边界（临时隔离 Worker 或新开会话）执行模型档位升级。
 - **保护工作区，让有副作用的执行可收敛、可验收**：宽泛目标先在只读规划阶段澄清再动文件，多步构建隔离在临时 Worker 中执行，并用基于工作区差异的 L1/L2 验证、人工决策门禁和原地增量返工替代盲目整轮重跑。
@@ -95,7 +95,9 @@ pnpm example
 pnpm check
 ```
 
-依次执行 `oxlint --deny-warnings`、TypeScript 类型检查（`tsconfig.server.json`、`tsconfig.ui.json` 与 `@pacehelm/cloud`）、Vitest 测试套件（`tests/` 与 `cloud/test/`）以及独立示例和额度回放。
+依次执行 `oxlint --deny-warnings`、TypeScript 类型检查（`tsconfig.server.json`、`tsconfig.ui.json` 与 `@pacehelm/cloud`）、Vitest 测试套件（`tests/` 与 `cloud/test/`）、`pnpm build`、`pnpm pack:smoke`（发包清单与 ESM / NodeNext / bundler 声明检查）、独立示例（`pnpm example`）、额度回放（`pnpm replay`）与合成轨迹基准流水线（`pnpm bench:traces`）。
+
+> **版本口径说明**：npm 已发布的 `@pacehelm/core@0.3.0` 切自 `v0.3.0` 标签。下文标注 **（`main` 分支）** 的新增能力（多周期 `RouteQuotaWindow[]` 在线 pacing、可插拔 `SignalProvider` / `StructuredLayer0RuleSet`、`examples/trace-benchmark/` 与只读规划状态机加固）已合入仓库 `main`，将在下一 npm 版本一并发布。
 
 ### 接入你自己的 Agent Host
 
@@ -106,7 +108,10 @@ import { createPaceHelmHost } from "@pacehelm/core";
 
 const { lifecycle, routeHandler } = createPaceHelmHost({
   dataDir: "./.pacehelm-data",
-  adapter, // 实现 HarnessHostAdapter（可选实现 isWorkerAlive 以支持重启自愈）
+  adapter, // 实现 HarnessHostAdapter（可选实现 isWorkerAlive、isThreadBusy）
+  // main 分支可选：注入自定义结构化 Layer 0 词表或 Layer 1a SignalProvider
+  // signalProvider,
+  // layer0Rules,
   botIdForMainThread: (threadId) => threadToBot.get(threadId),
   runTurn: (botId, threadId, text, policy) => myAgent.runTurn({ botId, threadId, text, policy }),
   readBody,
@@ -138,7 +143,7 @@ await myAgent.runTurn({
 
 ### 可选边缘 Worker（`cloud/`）
 
-如需将分类判定、热策略下发与每日遥测聚合部署到 Cloudflare Workers，可参考 [`cloud/wrangler.example.jsonc`](cloud/wrangler.example.jsonc) 并通过 [`createPaceHelmCloudWorker`](cloud/src/worker.ts) 暴露 `/v1/harness/decide`、`/v1/harness/capabilities`、`/v1/harness/telemetry` 等端点。
+如需将分类判定、热策略下发（`main` 分支支持附带可选 `policy.layer0Rules`）与每日遥测聚合部署到 Cloudflare Workers，可参考 [`cloud/wrangler.example.jsonc`](cloud/wrangler.example.jsonc) 并通过 [`createPaceHelmCloudWorker`](cloud/src/worker.ts) 暴露 `/v1/harness/decide`、`/v1/harness/capabilities`、`/v1/harness/telemetry` 与 `/v1/harness/policy` 等端点。`main` 分支同时支持通过 `createPaceHelmCloudWorker({ planLimits })` 自定义各档套餐限流。
 
 部署时请至少通过 `wrangler secret put` 配置一种鉴权密钥（默认 Fail-Closed 拒绝未授权请求）：
 - `HARNESS_HMAC_SECRET` — 供网关 HMAC-SHA256 签名调用使用（`x-pacehelm-ts` / `x-pacehelm-sig`）。
@@ -152,11 +157,11 @@ await myAgent.runTurn({
 
 ```mermaid
 flowchart LR
-    U["用户输入 + 工作区状态"] --> L0["Layer 0 本地信号 (中英文规则)"]
+    U["用户输入 + 工作区状态"] --> L0["Layer 0 结构化规则 (宿主可注入 / 极简默认)"]
     L0 -->|寒暄 / 确认 / 斜杠指令| Engine["SessionLifecycleEngine + ExecutionKind 路由"]
-    L0 -->|模糊需求 / 多步任务| Decider["可选 Edge / 本地 / 自有引擎判定器"]
-    Decider --> Eval["信号-决策策略评估器"]
-    PolicyCfg["热更新策略包 (JSON / KV)"] --> Eval
+    L0 -->|模糊需求 / 多步任务| Decider["可插拔 SignalProvider / 可选 Edge、本地、自有引擎判定器"]
+    Decider -->|TaskSignals| Eval["信号-决策策略评估器"]
+    PolicyCfg["热更新策略包 (JSON / KV + 可选 layer0Rules)"] --> Eval
     Eval --> Engine
     Engine --> Turn["TurnExecutionPolicy { planReadOnly, modelOverride, effortOverride, variantOverride }"]
     Turn --> Host["HarnessHostAdapter (宿主运行时与工具)"]
@@ -164,9 +169,10 @@ flowchart LR
     Verify -->|Telemetry| OTB["OptimalThinkingBench 评估器 (AUC_OAC, Score_ut, F1_otb)"]
 ```
 
-### 有状态生命周期与工作类型分流
+### 可插拔信号边界与有状态生命周期
 
-- **兼顾已有项目的只读规划**：宽泛未细化的请求会进入 `clarifying`，并通过易变层指令限制只读（`buildClarifyingProtocol`），不改动系统稳定前缀。面对已有代码仓库时允许有针对性的只读查看、同时禁止改写文件；面对确认空白目录时则阻止无意义探测命令；无关旁路提问可退出澄清并保留既有 `planAnchor`。
+- **宿主可注入的信号与 Layer 0 边界（`main` 分支）**：[`packages/shared/signals.ts`](packages/shared/signals.ts) 定义了 `SignalProvider`、`TaskSignals` 与非 strict、带 Zod 上限约束的 `StructuredLayer0RuleSetSchema`（仅支持字面量 `prefixes` / `exactPhrases` / `keywords` 匹配，严禁任意正则以杜绝 ReDoS）。宿主可通过 `SignalProvider.getLayer0Rules()` 或 `HarnessPolicyBundle.layer0Rules` 热下发业务词表，并通过 `SignalProvider.resolvePreTurnSignals()` / `buildPreTurnQuestions()` 接管 Layer 1a 分类器与提示词，使 PaceHelm 核心保持领域无关的极简路由与状态机内核。
+- **兼顾已有项目的只读规划与安全回滚**：自动进入 `clarifying` 现已严格收敛至 `workspace_build`（`main` 分支，缺省 `executionKind` 仍向后兼容回退 `workspace_build`），避免调研审计或协作讨论被误锁入只读规划。面对已有代码仓库时允许有针对性的只读查看、同时禁止改写文件；面对确认空白目录时阻止无意义探测命令；空方案下的失败、中断或空回复回合自动回滚至 `direct` 并广播清除横幅；同步纯清态 `skipClarify(threadId)` 与异步执行 `skipClarifyAndExecute(botId, threadId)` 分离，后者内置 `isThreadBusy` 忙碌检测、并发双击幂等、作用域一次性防重入令牌及多轮未截断原需求恢复。
 - **工作类型路由（`executionKind`）**：将请求区分为 `workspace_build`、`research_or_audit` 与 `interactive_or_coordination`。团队协调、巡检通知与授权等待默认留在主会话（`direct`），而重度多步调研/设计/审计任务可按高推理档位进入隔离执行并关闭强制改盘要求（`requireDiff = false`）。
 - **干净的 Brief 交接与重启自愈**：`buildExecutionBrief` 保留长任务原文（8,000 字符内完整保留），在缺少已确认 `planAnchor` 时不再误将上一条助手寒暄或通报塞入 `Confirmed Plan`；支持中英文短接续识别（如「继续」「好的」「continue」）与中文方案锚点匹配；宿主重启后可通过 `adapter.isWorkerAlive` 自动将僵死 Worker 转为 `stopped` 并解锁主会话。
 
@@ -186,7 +192,7 @@ flowchart LR
 
 ### 多目标选路、分组托管继承与合规本机用量
 
-- **无状态选路打分与互斥组护栏**：[`packages/shared/route-scoring.ts`](packages/shared/route-scoring.ts) 将长期先验与近期滑窗观测融合（`fuseRouteStats`），按 `balanced`（省额均衡）、`quality`（质量优先）与 `speed`（速度优先）三档策略对候选通道打分（`scoreRouteCandidates`），并通过 [`filterByExclusivityGroup`](packages/shared/route-scoring.ts) 严格执行互斥边界，防止同组多订阅账号之间被静默轮换。
+- **无状态选路打分、多周期额度 Pacing 与互斥组护栏**：[`packages/shared/route-scoring.ts`](packages/shared/route-scoring.ts) 将长期先验与近期滑窗观测融合（`fuseRouteStats`），按 `balanced`（省额均衡）、`quality`（质量优先）与 `speed`（速度优先）三档策略对候选通道打分（`scoreRouteCandidates`），在 `main` 分支支持供应商无关的多周期额度窗口在线 pacing 与关键任务预留保护（`RouteQuotaWindow[]`，含 `remainingFraction`、`periodMs`、`resetsAtMs`、`reserveFraction`），并通过 [`filterByExclusivityGroup`](packages/shared/route-scoring.ts) 严格执行互斥边界，防止同组多订阅账号之间被静默轮换。
 - **分组默认托管与三态覆写**：[`packages/shared/managed-routing.ts`](packages/shared/managed-routing.ts)（`resolveManagedRoutingPolicy`）、[`packages/core/state-store.ts`](packages/core/state-store.ts) 与 [`packages/react-ui/GroupManagedRoutingControl.tsx`](packages/react-ui/GroupManagedRoutingControl.tsx) 支持分组/部门级一键托管与策略继承、单 Agent 三态覆写（显式开启 `true` / 关闭 `false` / 继承 `null`）、只读路由白名单（[`PACEHELM_LIFECYCLE_READ_EXT_ROUTES`](packages/core/session-lifecycle.ts)）与即时缓存失效（[`invalidateLifecycleBotCache`](packages/react-ui/state.ts)）。
 - **脱敏执行追踪与只读分支重试门禁**：[`packages/shared/execution-trace.ts`](packages/shared/execution-trace.ts)（`buildExecutionTraceSummary`、`evaluateReadOnlyRetryEligibility`）剥离追踪元信息中的敏感前缀与凭据片段，并仅对无工作区写盘、无写入命令且无外部副作用的只读回复开放换模型重试入口（[`packages/react-ui/ReplyExecutionBadge.tsx`](packages/react-ui/ReplyExecutionBadge.tsx)、[`packages/react-ui/ReadOnlyRetryAction.tsx`](packages/react-ui/ReadOnlyRetryAction.tsx)）。
 - **合规本机调用摘要与 429 冷却态**：[`packages/shared/local-usage.ts`](packages/shared/local-usage.ts)（`aggregateLocalUsageSummary`、`computeRateLimitCooldown`）、`GET /api/ext/session-lifecycle/local-usage` 与 [`packages/react-ui/LocalUsageSummaryRow.tsx`](packages/react-ui/LocalUsageSummaryRow.tsx) 汇总 5 小时 / 24 小时本机已调用量与基于响应头或退避估算的限流冷却倒计时，并支持可选的宿主 HTTPS 用量外链——不读取本地私有认证文件，也不调用未公开供应商接口。
@@ -200,10 +206,11 @@ pacehelm/
 ├── packages/
 │   ├── shared/                             # 运行时无关（无宿主/浏览器耦合）的 Zod 契约、策略与评估模块
 │   │   ├── contracts.ts                    # 阶段状态、决策结构、HarnessHostAdapter 与脱敏工具
-│   │   ├── policy-schema.ts                # HarnessPolicyBundle、ExecutionKind、FailureKind 与遥测契约
+│   │   ├── signals.ts                      # SignalProvider、TaskSignals 与防 ReDoS 结构化 StructuredLayer0RuleSetSchema
+│   │   ├── policy-schema.ts                # HarnessPolicyBundle（含可选 layer0Rules）、ExecutionKind 与遥测契约
 │   │   ├── default-policy.ts               # 通用多厂商默认策略基线
 │   │   ├── policy-eval.ts                  # 双轴分配、动态模型路由与厂商/档位推断
-│   │   ├── route-scoring.ts                # 先验/滑窗融合、三档策略打分与互斥组过滤
+│   │   ├── route-scoring.ts                # 先验/滑窗融合、三档策略打分、多周期 quotaWindows pacing 与互斥组过滤
 │   │   ├── execution-trace.ts              # 脱敏执行追踪摘要与只读重试门禁判定
 │   │   ├── managed-routing.ts              # 分组托管继承与单 Agent 三态覆写解析
 │   │   ├── local-usage.ts                  # 5h/24h 本机用量聚合、429 冷却态与安全 HTTPS 外链校验
@@ -212,10 +219,10 @@ pacehelm/
 │   │   ├── wire.ts                         # 边缘判定器 HTTP/RPC 协议校验
 │   │   └── index.ts                        # Shared 公共导出入口
 │   ├── core/                               # Node >= 22 编排核心（兼容 erasableSyntaxOnly）
-│   │   ├── layer0-signals.ts               # 确定性中英文启发式信号与验证等级判定
+│   │   ├── layer0-signals.ts               # 极简参考 Layer 0 规则、结构化匹配器与验证等级判定
 │   │   ├── readonly-policy.ts              # 易变层只读协议、Execution Brief 与验收标准抽取
 │   │   ├── routing-selector.ts             # 基于策略包的 TurnExecutionPolicy 解析
-│   │   ├── judge-client.ts                 # 多层判定器（Layer 0 -> Edge -> Local -> 自有引擎）
+│   │   ├── judge-client.ts                 # 可插拔 SignalProvider + 多层参考判定器（Layer 0 -> Edge -> Local -> 自有引擎）
 │   │   ├── verification-engine.ts          # 异步多仓 Git 基线、L1 确定性检查与 L2 审计
 │   │   ├── cascade-handoff.ts              # 继承原始基线的脱敏交接包与交接 Brief 构造
 │   │   ├── lifecycle-engine.ts             # 完整状态机（澄清 / 隔离 / 验证 / 级联 / 签收 / 压缩）
@@ -241,9 +248,15 @@ pacehelm/
 ├── cloud/                                  # 可选 Cloudflare Worker (@pacehelm/cloud)
 │   ├── wrangler.example.jsonc              # 模板配置（Workers AI + PaceHelmStateDO + KV 策略与遥测）
 │   └── src/                                # createPaceHelmCloudWorker、判定器、策略与遥测
-├── examples/minimal-agent/                 # 零云端依赖的独立演示脚本
-│   ├── demo.ts                             # 澄清 -> 隔离执行 -> L1 验收 -> OTB 评估完整演示
-│   └── replay.ts                           # 合成共享额度回放与准确率基线对比脚本
+├── examples/
+│   ├── minimal-agent/                      # 零云端依赖的独立演示脚本
+│   │   ├── demo.ts                         # 澄清 -> 隔离执行 -> L1 验收 -> OTB 评估完整演示
+│   │   └── replay.ts                       # 合成共享额度回放与准确率基线对比脚本
+│   └── trace-benchmark/                    # 带 schema 校验的三策略轨迹基准工具（合成样本 + 真实轨迹契约）
+│       ├── README.md                       # 样本来源声明规范与核算公式说明
+│       ├── run.ts                          # CLI 运行入口（pnpm bench:traces）
+│       ├── schema.ts                       # 严格来源声明与凭据脱敏拦截 Zod schema
+│       └── sample-synthetic.trace.json     # 默认合成冒烟样本（非实测基准数据）
 └── tests/                                  # Core、Shared、UI 与回归测试套件
 ```
 
@@ -274,7 +287,7 @@ PaceHelm 的路由策略、验证升级机制与评测体系建立在以下五�
 
 - **`v0.1`（已完成）**：有状态生命周期状态机、`executionKind` 工作类型分流、缓存安全的双轴算力分配、L0/L1/L2 自适应验收与收敛阻塞、三语 React 生命周期组件（`en` / `zh-Hans` / `zh-Hant`）、零云端本地模式 + 可选 Cloudflare Worker、`OptimalThinkingBench` 离线评估器，以及区分 `infraFailed` 的在线遥测。
 - **`v0.2`（核心能力已落地，实测校准持续推进）**：已提供离线共享额度回放与 `Gain@R` / `Gain@B` / `Gap@O` 准确率基线（`routing-benchmark.ts`）、支持三档策略与互斥组过滤的无状态多目标打分器（`route-scoring.ts`）、分组托管继承与单 Agent 三态覆写（`managed-routing.ts`）、脱敏执行追踪与只读重试门禁（`execution-trace.ts`）、合规本机调用量与 429 冷却契约/组件（`local-usage.ts`），以及扩展三语 React 组件；待补充多厂商实测追踪与阈值校准。
-- **`v0.3`（有状态级联与离线额度分流已落地）**：已实现离线 `headroom` 额度分流与关键任务预留，并已上线**有状态级联（Stateful Cascade）**核心（面向编程 Agent 改造的 FrugalGPT：当 `fast`/`balanced` Worker 在 L1/L2 质量失败后，构造继承原始基线的脱敏交接包干净升级至 `flagship` 隔离 Worker，不破坏主会话 Prompt KV-Cache，且不与 `infraFailed` 混计）。在线跨智能体预算预留仍在规划中。
+- **`v0.3`（有状态级联与离线额度分流已发版；`0.3.0` 后续演进已合入 `main`）**：已实现离线 `headroom` 额度分流与关键任务预留，并已上线**有状态级联（Stateful Cascade）**核心（面向编程 Agent 改造的 FrugalGPT：当 `fast`/`balanced` Worker 在 L1/L2 质量失败后，构造继承原始基线的脱敏交接包干净升级至 `flagship` 隔离 Worker，不破坏主会话 Prompt KV-Cache，且不与 `infraFailed` 混计）。当前仓库 `main`（待下一 npm 版本发布）已新增多周期 `RouteQuotaWindow[]` 在线 pacing 与关键任务预留保护、可插拔 `SignalProvider` / `StructuredLayer0RuleSet` 信号层解耦与可配置 Worker `planLimits`、只读规划 `clarifying` 门控/自动回滚/跳过执行加固，以及 `examples/trace-benchmark/` 基准流水线。跨智能体协同在线预算预留仍在规划中。
 - **`v0.4–v1.0`（规划中）**：在线跨智能体预算预留、基于验收结果学习任务偏好，以及评估上下文多臂老虎机。
 
 ---

@@ -8,7 +8,7 @@ PaceHelm wraps multi-turn agent hosts outside each turn without replacing the ho
 2. **Dirty workspace retries**: Converges underspecified tasks in read-only `clarifying` mode before writing files, isolates multi-step edits in ephemeral workers, verifies outputs via L0/L1/L2 grounded checks, and escalates quality failures via redacted baseline-grounded handoff packets (`Stateful Cascade`) rather than blind full-prompt retries.
 3. **Overthinking vs underthinking imbalance**: Routes by `executionKind` (`workspace_build`, `research_or_audit`, `interactive_or_coordination`), separates infrastructure drops (`infraFailed`) from quality failures, and implements `OptimalThinkingBench` (`AUC_OAC`, `Score_ut`, `F1_otb`, `gainOverBaseline`) plus `LLMRouterBench` offline accuracy ratios (`Gain@R`, `Gain@B`, `Gap@O`).
 
-Note on benchmark data: Current standalone scripts (`examples/minimal-agent/demo.ts` and `examples/minimal-agent/replay.ts`) use **synthetic sample fixtures** for deterministic zero-cloud verification. Real multi-provider coding trace collection and empirical threshold calibration are ongoing; do not cite synthetic demo numbers as empirical production savings.
+Note on benchmark data & release baseline: Current standalone scripts (`examples/minimal-agent/demo.ts`, `examples/minimal-agent/replay.ts`, and the default fixture in `examples/trace-benchmark/sample-synthetic.trace.json`) use **synthetic sample fixtures** for deterministic zero-cloud verification; never cite synthetic outputs as empirical production savings. Published npm `@pacehelm/core@0.3.0` was cut from `v0.3.0`; post-`0.3.0` capabilities noted as `on main` (`SignalProvider`/`StructuredLayer0RuleSet`, multi-window `RouteQuotaWindow[]` online pacing, `examples/trace-benchmark/`, and `clarifying` lifecycle hardening) live on repository `main` ahead of the next npm release.
 
 ## Zero-Cloud Quickstart
 
@@ -17,14 +17,15 @@ Requires Node.js >= 22 and pnpm:
 - `pnpm install`
 - `pnpm example` — End-to-end lifecycle run: read-only clarifying, side-question preserving `planAnchor`, clean-boundary isolated worker upgrade, L1 verification, and `evaluateOptimalThinking()` summary (synthetic eval records).
 - `pnpm replay` — Offline shared-quota replay comparing fixed, per-agent, round-robin, fallback, difficulty, and `headroom` policies with critical reserves (synthetic arrivals).
-- `pnpm check` — `oxlint --deny-warnings`, TypeScript checks, Vitest suites, demo, and replay.
+- `pnpm bench:traces` — Schema-validated 3-policy trace benchmark harness (`Fixed Flagship` vs `Stateless Mid-Thread Router` vs `PaceHelm Cache-Safe`) with strict `synthetic`/`real-trace` provenance tagging (on `main`).
+- `pnpm check` — `oxlint --deny-warnings`, TypeScript checks, Vitest suites, `pnpm build`, `pnpm pack:smoke`, demo, replay, and synthetic trace benchmark.
 
 ## Packages & Entrypoints
 
-- `packages/shared/` (`./shared`) — Runtime-agnostic Zod contracts, policy evaluation (`policy-eval.ts`), stateless multi-objective route scoring and exclusivity guard (`route-scoring.ts`), group managed routing inheritance (`managed-routing.ts`), credential-sanitized execution traces & read-only retry gating (`execution-trace.ts`), privacy-safe local usage & 429 cooldown helpers (`local-usage.ts`), offline quota replay (`routing-benchmark.ts`), and `OptimalThinkingBench` evaluator (`thinking-eval.ts`).
-- `packages/core/` (`./core`) — Node >= 22 orchestration runtime: `createPaceHelmHost`, `SessionLifecycleEngine`, `SessionLifecycleJudgeClient`, `SessionLifecycleStore`, Layer 0 EN/ZH signals, read-only clarifying protocol, async multi-repo git baseline & L1/L2 verification engine, redacted `cascade-handoff.ts`, and lifecycle HTTP routes.
+- `packages/shared/` (`./shared`) — Runtime-agnostic Zod contracts, pluggable signal contracts (`signals.ts`: `SignalProvider`, `TaskSignals`, ReDoS-safe `StructuredLayer0RuleSetSchema` on `main`), policy evaluation (`policy-eval.ts`), stateless multi-objective route scoring with multi-window `RouteQuotaWindow[]` online pacing/reserve protection (on `main`) and exclusivity guard (`route-scoring.ts`), group managed routing inheritance (`managed-routing.ts`), credential-sanitized execution traces & read-only retry gating (`execution-trace.ts`), privacy-safe local usage & 429 cooldown helpers (`local-usage.ts`), offline quota replay (`routing-benchmark.ts`), and `OptimalThinkingBench` evaluator (`thinking-eval.ts`).
+- `packages/core/` (`./core`) — Node >= 22 orchestration runtime: `createPaceHelmHost`, `SessionLifecycleEngine` (with `workspace_build`-gated `clarifying`, empty-plan failure rollback, and separate `skipClarify` / `skipClarifyAndExecute` on `main`), `SessionLifecycleJudgeClient` (accepting `signalProvider` / `layer0Rules`), `SessionLifecycleStore`, minimal reference Layer 0 structured rules, read-only clarifying protocol, async multi-repo git baseline & L1/L2 verification engine, redacted `cascade-handoff.ts`, and lifecycle HTTP routes.
 - `packages/react-ui/` (`./react-ui`) — Host-agnostic React lifecycle widgets with Tier-1 i18n (`en`, `zh-Hans`, `zh-Hant`): `ClarifyingBadge`, `IsolatedTaskCard`, `AutoFreshActions`, `HarnessModelMenuRow`, `GroupManagedRoutingControl`, `ReplyExecutionBadge`, `ReadOnlyRetryAction`, `LocalUsageSummaryRow`, `FeatureEvalTrigger`, and `FeatureEvalModal`.
-- `cloud/` (`@pacehelm/cloud`) — Optional Cloudflare Worker (`createPaceHelmCloudWorker`) exposing `/v1/harness/decide`, `/v1/harness/capabilities`, `/v1/harness/telemetry`, and hot policy KV/DO endpoints.
+- `cloud/` (`@pacehelm/cloud`) — Optional Cloudflare Worker (`createPaceHelmCloudWorker`, with configurable `planLimits` and optional `policy.layer0Rules` distribution on `main`) exposing `/v1/harness/decide`, `/v1/harness/capabilities`, `/v1/harness/telemetry`, and hot policy KV/DO endpoints.
 
 ## Key Links
 
@@ -37,7 +38,9 @@ Requires Node.js >= 22 and pnpm:
 - [Host Adapter](packages/core/host-adapter.ts)
 - [Minimal Agent Demo](examples/minimal-agent/demo.ts)
 - [Quota Replay Example](examples/minimal-agent/replay.ts)
+- [Trace Benchmark Harness](examples/trace-benchmark/README.md)
 - [Contracts](packages/shared/contracts.ts)
+- [Signal Contracts](packages/shared/signals.ts)
 - [Policy Evaluator](packages/shared/policy-eval.ts)
 - [Thinking Evaluator](packages/shared/thinking-eval.ts)
 - [Routing Benchmark](packages/shared/routing-benchmark.ts)

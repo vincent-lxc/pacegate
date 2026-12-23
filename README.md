@@ -48,7 +48,7 @@ Most LLM routers assume stateless, single-turn Q&A: swapping models mid-thread i
 
 PaceHelm's overarching goal is to help stateful AI agents automatically reach the **optimal balance across task completion quality, compute cost, latency, and workspace safety**:
 
-- **Keep teams working within shared quotas**. Compare how many tasks finish correctly before each reset, while protecting critical work. Offline replay is available today. Live reservations are planned.
+- **Keep teams working within shared quotas**: Compare how many tasks finish correctly before each reset while protecting critical work. Offline quota replay (`pnpm replay`) ships today, multi-window online pacing with critical-task reserve protection (`RouteQuotaWindow[]`) is implemented on `main` (post-`0.3.0`), and coordinated cross-agent live budget reservations remain planned.
 - **Cut wasted compute without hurting hard tasks**: Match reasoning effort and model tier to task difficulty and workload type (`executionKind`) — avoiding overthinking on trivial lookups, greetings, and coordination while reserving deeper reasoning for complex multi-step work.
 - **Route without breaking Prompt KV-Caches**: Keep the primary model and stable system prefix byte-fixed inside active threads, and perform model-tier upgrades only at cache-clean boundaries (ephemeral isolated workers or fresh sessions).
 - **Keep stateful workspaces clean and verifiable**: Converge underspecified goals in read-only planning before writing files, isolate multi-step builds in ephemeral workers, and replace blind full-prompt retries with grounded L1/L2 verification, human-decision gates, and targeted in-place rework.
@@ -95,7 +95,9 @@ Run `pnpm replay` after installation. The [synthetic example](examples/minimal-a
 pnpm check
 ```
 
-Runs `oxlint --deny-warnings`, TypeScript checks (`tsconfig.server.json`, `tsconfig.ui.json`, and `@pacehelm/cloud`), Vitest suites (`tests/` and `cloud/test/`), and the standalone demo and quota replay.
+Runs `oxlint --deny-warnings`, TypeScript checks (`tsconfig.server.json`, `tsconfig.ui.json`, and `@pacehelm/cloud`), Vitest suites (`tests/` and `cloud/test/`), `pnpm build`, `pnpm pack:smoke` (tarball manifest + ESM/NodeNext/bundler declaration checks), the standalone demo (`pnpm example`), quota replay (`pnpm replay`), and the synthetic trace-benchmark pipeline (`pnpm bench:traces`).
+
+> **Version note**: Published npm `@pacehelm/core@0.3.0` was cut from tag `v0.3.0`. Additions noted below as **on `main`** (multi-window `RouteQuotaWindow[]` online pacing, pluggable `SignalProvider` / `StructuredLayer0RuleSet`, `examples/trace-benchmark/`, and read-only clarifying hardening) are available on the repository's `main` branch ahead of the next npm release.
 
 ### Embed in your agent host
 
@@ -106,7 +108,10 @@ import { createPaceHelmHost } from "@pacehelm/core";
 
 const { lifecycle, routeHandler } = createPaceHelmHost({
   dataDir: "./.pacehelm-data",
-  adapter, // Implement HarnessHostAdapter (and optional isWorkerAlive for restart recovery)
+  adapter, // Implement HarnessHostAdapter (optional isWorkerAlive, isThreadBusy)
+  // Optional on main: inject custom Layer 0 structured rules or Layer 1a SignalProvider
+  // signalProvider,
+  // layer0Rules,
   botIdForMainThread: (threadId) => threadToBot.get(threadId),
   runTurn: (botId, threadId, text, policy) => myAgent.runTurn({ botId, threadId, text, policy }),
   readBody,
@@ -138,7 +143,7 @@ await myAgent.runTurn({
 
 ### Optional edge worker (`cloud/`)
 
-To offload classification, hot policy distribution, and daily telemetry aggregation to Cloudflare Workers, copy [`cloud/wrangler.example.jsonc`](cloud/wrangler.example.jsonc) and expose [`createPaceHelmCloudWorker`](cloud/src/worker.ts) (`/v1/harness/decide`, `/v1/harness/capabilities`, `/v1/harness/telemetry`, and policy endpoints).
+To offload classification, hot policy distribution (including optional `policy.layer0Rules` on `main`), and daily telemetry aggregation to Cloudflare Workers, copy [`cloud/wrangler.example.jsonc`](cloud/wrangler.example.jsonc) and expose [`createPaceHelmCloudWorker`](cloud/src/worker.ts) (`/v1/harness/decide`, `/v1/harness/capabilities`, `/v1/harness/telemetry`, and `/v1/harness/policy`). Hosts can also pass custom per-tier `planLimits` via `createPaceHelmCloudWorker({ planLimits })` on `main`.
 
 Configure at least one authentication secret via `wrangler secret put` (fail-closed by default):
 - `HARNESS_HMAC_SECRET` — shared HMAC-SHA256 secret for gateway-signed callers (`x-pacehelm-ts` / `x-pacehelm-sig`).
@@ -152,11 +157,11 @@ When pointing a host runtime at this Worker, `gatewayBaseUrl` **must include the
 
 ```mermaid
 flowchart LR
-    U["User Prompt + Workspace State"] --> L0["Layer 0 Local Signals (EN/ZH Rules)"]
+    U["User Prompt + Workspace State"] --> L0["Layer 0 Structured Rules (Host-Injectable / Minimal Default)"]
     L0 -->|greeting / ack / slash cmd| Engine["SessionLifecycleEngine + ExecutionKind Router"]
-    L0 -->|ambiguous / multi-step| Decider["Optional Edge / Local / Own-Engine Decider"]
-    Decider --> Eval["Signal-Decision Policy Evaluator"]
-    PolicyCfg["Hot-Reloadable Policy Bundle (JSON / KV)"] --> Eval
+    L0 -->|ambiguous / multi-step| Decider["Pluggable SignalProvider / Optional Edge, Local, Own-Engine Decider"]
+    Decider -->|TaskSignals| Eval["Signal-Decision Policy Evaluator"]
+    PolicyCfg["Hot-Reloadable Policy Bundle (JSON / KV + optional layer0Rules)"] --> Eval
     Eval --> Engine
     Engine --> Turn["TurnExecutionPolicy { planReadOnly, modelOverride, effortOverride, variantOverride }"]
     Turn --> Host["HarnessHostAdapter (Host Runtime & Tools)"]
@@ -164,9 +169,10 @@ flowchart LR
     Verify -->|Telemetry| OTB["OptimalThinkingBench Evaluator (AUC_OAC, Score_ut, F1_otb)"]
 ```
 
-### Stateful Lifecycle & Workload Profiles
+### Pluggable Signal Boundary & Stateful Lifecycle
 
-- **Read-Only Planning with Brownfield Awareness**: Broad underspecified requests enter `clarifying`, enforced via volatile-layer instructions without mutating the stable system prefix (`buildClarifyingProtocol`). Existing repositories allow targeted read-only inspection while blocking file edits, whereas confirmed empty workspaces block redundant probing commands; unrelated side questions exit cleanly while keeping `planAnchor` intact.
+- **Host-Injectable Signal & Layer 0 Boundary (on `main`)**: [`packages/shared/signals.ts`](packages/shared/signals.ts) defines `SignalProvider`, `TaskSignals`, and bounded, non-strict `StructuredLayer0RuleSetSchema` (literal `prefixes`, `exactPhrases`, and `keywords` only — zero arbitrary regexes for ReDoS safety). Hosts can inject domain-specific Layer 0 vocabularies (statically, via `SignalProvider.getLayer0Rules()`, or hot-distributed through `HarnessPolicyBundle.layer0Rules`) and custom Layer 1a classifiers/prompts (`SignalProvider.resolvePreTurnSignals()` / `buildPreTurnQuestions()`) while PaceHelm's core stays a minimal, domain-agnostic routing and lifecycle state machine.
+- **Read-Only Planning with Brownfield Awareness & Safe Rollback**: Automatic `clarifying` entry is gated strictly to `workspace_build` turns (on `main`, defaulting omitted `executionKind` to `workspace_build` for backward compatibility) so research/audit and coordination turns are never locked into read-only planning. Existing repositories allow targeted read-only inspection while blocking file edits, whereas confirmed empty workspaces block redundant probing commands. Empty-plan failed, stopped, or blank turns automatically roll back to `direct` and dismiss the clarifying banner; `skipClarify(threadId)` (pure state reset) is separated from `skipClarifyAndExecute(botId, threadId)` (guarded by `isThreadBusy`, concurrency idempotency, scoped one-shot anti-re-entry token, and full untruncated multi-round prompt recovery).
 - **Workload Profile Routing (`executionKind`)**: Turns are classified as `workspace_build`, `research_or_audit`, or `interactive_or_coordination`. Coordination, status checks, and human-approval flows stay in the main thread (`direct`), while heavy `research_or_audit` tasks can isolate with deeper reasoning and `requireDiff = false`.
 - **Clean Execution Briefs & Restart Self-Healing**: `buildExecutionBrief` preserves long task requests (up to 8,000 characters), strips prior assistant greetings/abandoned turns when no confirmed `planAnchor` exists, matches bilingual EN/ZH follow-up phrases (`继续`, `好的`, `continue`), and reconciles orphaned `running`/`verifying` workers across host restarts via `adapter.isWorkerAlive`.
 
@@ -186,7 +192,7 @@ flowchart LR
 
 ### Multi-Objective Scoring, Managed Inheritance & Local Usage
 
-- **Stateless Route Scoring & Exclusivity Guard**: [`packages/shared/route-scoring.ts`](packages/shared/route-scoring.ts) fuses long-horizon priors with sliding-window observations (`fuseRouteStats`) and scores eligible channels under `balanced`, `quality`, and `speed` strategies (`scoreRouteCandidates`), while [`filterByExclusivityGroup`](packages/shared/route-scoring.ts) enforces fail-closed exclusivity boundaries so sibling subscription accounts in an exclusive group are never silently rotated.
+- **Stateless Route Scoring, Multi-Window Pacing & Exclusivity Guard**: [`packages/shared/route-scoring.ts`](packages/shared/route-scoring.ts) fuses long-horizon priors with sliding-window observations (`fuseRouteStats`), scores eligible channels under `balanced`, `quality`, and `speed` strategies (`scoreRouteCandidates`), supports provider-agnostic multi-window online pacing and critical-task reserve protection via `RouteQuotaWindow[]` (`remainingFraction`, `periodMs`, `resetsAtMs`, `reserveFraction`, on `main`), and enforces fail-closed exclusivity boundaries via [`filterByExclusivityGroup`](packages/shared/route-scoring.ts) so sibling subscription accounts in an exclusive group are never silently rotated.
 - **Group-Level Managed Routing & Tri-State Overrides**: [`packages/shared/managed-routing.ts`](packages/shared/managed-routing.ts) (`resolveManagedRoutingPolicy`), [`packages/core/state-store.ts`](packages/core/state-store.ts), and [`packages/react-ui/GroupManagedRoutingControl.tsx`](packages/react-ui/GroupManagedRoutingControl.tsx) support group/department managed defaults with tri-state per-agent overrides (`true` / `false` / `null` inherit), read-only introspection ([`PACEHELM_LIFECYCLE_READ_EXT_ROUTES`](packages/core/session-lifecycle.ts)), and immediate client cache invalidation ([`invalidateLifecycleBotCache`](packages/react-ui/state.ts)).
 - **Sanitized Execution Traces & Read-Only Retry Gating**: [`packages/shared/execution-trace.ts`](packages/shared/execution-trace.ts) (`buildExecutionTraceSummary`, `evaluateReadOnlyRetryEligibility`) strips credential/token prefixes from trace metadata and restricts branch-safe alternate-model retries to turns verified free of workspace writes, write commands, and external side effects ([`packages/react-ui/ReplyExecutionBadge.tsx`](packages/react-ui/ReplyExecutionBadge.tsx), [`packages/react-ui/ReadOnlyRetryAction.tsx`](packages/react-ui/ReadOnlyRetryAction.tsx)).
 - **Privacy-Safe Local Usage & 429 Cooldowns**: [`packages/shared/local-usage.ts`](packages/shared/local-usage.ts) (`aggregateLocalUsageSummary`, `computeRateLimitCooldown`), `GET /api/ext/session-lifecycle/local-usage`, and [`packages/react-ui/LocalUsageSummaryRow.tsx`](packages/react-ui/LocalUsageSummaryRow.tsx) report bounded 5h/24h local invocation counts and header/backoff rate-limit cooldown countdowns alongside an optional host-provided HTTPS link—without reading credential files or calling undocumented provider endpoints.
@@ -200,10 +206,11 @@ pacehelm/
 ├── packages/
 │   ├── shared/                             # Runtime-agnostic Zod contracts, policy, scoring & eval
 │   │   ├── contracts.ts                    # Phases, Decisions, HarnessHostAdapter, redaction helpers
-│   │   ├── policy-schema.ts                # HarnessPolicyBundle, ExecutionKind, FailureKind, Telemetry
+│   │   ├── signals.ts                      # SignalProvider, TaskSignals & ReDoS-safe StructuredLayer0RuleSetSchema
+│   │   ├── policy-schema.ts                # HarnessPolicyBundle (+ optional layer0Rules), ExecutionKind, Telemetry
 │   │   ├── default-policy.ts               # Generic multi-vendor baseline policy bundle
 │   │   ├── policy-eval.ts                  # Dual-axis selector, dynamic model & vendor/tier inference
-│   │   ├── route-scoring.ts                # Bayesian prior/window fusion, 3-strategy scorer & exclusivity guard
+│   │   ├── route-scoring.ts                # Bayesian fusion, 3-strategy scorer, multi-window quotaWindows pacing & exclusivity guard
 │   │   ├── execution-trace.ts              # Sanitized execution trace summary & read-only retry eligibility
 │   │   ├── managed-routing.ts              # Group/department inheritance & tri-state override resolver
 │   │   ├── local-usage.ts                  # 5h/24h local usage buckets, 429 cooldowns & safe HTTPS URL guard
@@ -212,10 +219,10 @@ pacehelm/
 │   │   ├── wire.ts                         # Edge decider HTTP/RPC schemas
 │   │   └── index.ts                        # Shared public barrel exports
 │   ├── core/                               # Node >= 22 orchestration engine (erasableSyntaxOnly)
-│   │   ├── layer0-signals.ts               # Deterministic EN/ZH heuristics & verification tiering
+│   │   ├── layer0-signals.ts               # Minimal reference Layer 0 rules, structured matcher & verification tiering
 │   │   ├── readonly-policy.ts              # Volatile clarifying protocol, brief & criteria extraction
 │   │   ├── routing-selector.ts             # Policy-backed TurnExecutionPolicy resolution
-│   │   ├── judge-client.ts                 # Multi-tier judge (Layer 0 -> Edge -> Local -> Own-engine)
+│   │   ├── judge-client.ts                 # Pluggable SignalProvider + reference multi-tier decider (Layer 0 -> Edge -> Local -> Own-engine)
 │   │   ├── verification-engine.ts          # Async multi-repo git baselines, L1 checks & L2 audit
 │   │   ├── cascade-handoff.ts              # Redacted baseline-grounded handoff packet & brief builder
 │   │   ├── lifecycle-engine.ts             # State machine (clarify / isolate / verify / cascade / accept)
@@ -241,9 +248,15 @@ pacehelm/
 ├── cloud/                                  # Optional Cloudflare Worker (@pacehelm/cloud)
 │   ├── wrangler.example.jsonc              # Template config (Workers AI + PaceHelmStateDO + KV policy/telemetry)
 │   └── src/                                # createPaceHelmCloudWorker, decider, policy & telemetry
-├── examples/minimal-agent/                 # Zero-cloud standalone lifecycle, eval & quota replay demos
-│   ├── demo.ts                             # End-to-end clarifying -> isolated -> L1 verify -> OTB eval demo
-│   └── replay.ts                           # Synthetic shared-quota & accuracy baseline replay script
+├── examples/
+│   ├── minimal-agent/                      # Zero-cloud standalone lifecycle, eval & quota replay demos
+│   │   ├── demo.ts                         # End-to-end clarifying -> isolated -> L1 verify -> OTB eval demo
+│   │   └── replay.ts                       # Synthetic shared-quota & accuracy baseline replay script
+│   └── trace-benchmark/                    # Schema-validated 3-policy trace benchmark harness (synthetic fixture + real-trace schema)
+│       ├── README.md                       # Provenance policy & accounting formulas
+│       ├── run.ts                          # CLI runner (pnpm bench:traces)
+│       ├── schema.ts                       # Strict provenance & credential-screening Zod schemas
+│       └── sample-synthetic.trace.json     # Default synthetic smoke fixture (not empirical data)
 └── tests/                                  # Core, shared, UI & regression Vitest suites
 ```
 
@@ -271,7 +284,7 @@ If your work builds on PaceHelm or its underlying evaluation metrics, please cit
 
 - **`v0.1` (Shipped)**: Stateful lifecycle state machine, workload profiles (`executionKind`), cache-safe dual-axis compute allocation, L0/L1/L2 verification with narrowed blocking, trilingual React UI (`en` / `zh-Hans` / `zh-Hant`), zero-cloud local mode + optional Cloudflare Worker, `OptimalThinkingBench` offline evaluator (`AUC_OAC`, `Score_ut`, `F1_otb`, `gainOverBaseline`), and online telemetry separating `infraFailed`.
 - **`v0.2` (Core shipped; empirical calibration ongoing)**: Offline quota replay and `Gain@R` / `Gain@B` / `Gap@O` accuracy baselines (`routing-benchmark.ts`), stateless 3-strategy multi-objective route scoring with exclusivity-group filtering (`route-scoring.ts`), group-level managed-routing inheritance with tri-state agent overrides (`managed-routing.ts`), credential-sanitized execution traces & read-only retry gating (`execution-trace.ts`), privacy-safe local usage & 429 cooldown contract/UI (`local-usage.ts`), and expanded trilingual React UI controls. Multi-provider empirical traces and threshold calibration remain pending.
-- **`v0.3` (Stateful Cascade & offline quota routing shipped)**: Offline quota headroom routing, critical reserves, and **Stateful Cascade** core escalation (FrugalGPT adapted for stateful coding agents: redacted, baseline-grounded handoff from `fast`/`balanced` L1/L2 quality failures to a clean `flagship` isolated worker without invalidating main-thread Prompt KV-Caches or mixing metrics with `infraFailed`). Cross-agent live budget reservations remain planned.
+- **`v0.3` (Stateful Cascade & offline quota routing shipped; post-`0.3.0` upgrades on `main`)**: Shipped offline quota headroom routing, critical reserves, and **Stateful Cascade** core escalation (FrugalGPT adapted for stateful coding agents: redacted, baseline-grounded handoff from `fast`/`balanced` L1/L2 quality failures to a clean `flagship` isolated worker without invalidating main-thread Prompt KV-Caches or mixing metrics with `infraFailed`). On `main` (ahead of the next npm release): multi-window `RouteQuotaWindow[]` online pacing & critical-task reserve protection, pluggable `SignalProvider` / `StructuredLayer0RuleSet` decoupling with configurable Worker `planLimits`, hardened read-only `clarifying` gating/rollback/skip-execute, and the `examples/trace-benchmark/` harness. Cross-agent coordinated live budget reservations remain planned.
 - **`v0.4–v1.0` (Planned)**: Live multi-agent budget reservations, preference-trained routing learned from verified outcomes, and contextual bandit evaluation.
 
 ---
