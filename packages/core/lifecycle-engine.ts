@@ -23,6 +23,7 @@ import {
   type TurnExecutionPolicy,
   type VerificationReport,
   type VerificationTier,
+  type WorkerResolvedRoute,
 } from "../shared/contracts.ts";
 import type { ExecutionTraceSummary, RouteSelectionSource } from "../shared/execution-trace.ts";
 import {
@@ -129,8 +130,8 @@ export interface LifecycleEngineDeps {
     mainThreadId: string;
     brief: string;
     policy?: TurnExecutionPolicy;
-    onWorkerCreated?: (workerThreadId: string) => void;
-  }) => Promise<{ workerThreadId: string } | null>;
+    onWorkerCreated?: (workerThreadId: string, resolvedRoute?: WorkerResolvedRoute) => void;
+  }) => Promise<{ workerThreadId: string; resolvedRoute?: WorkerResolvedRoute } | null>;
   sendToWorker: (input: {
     botId: string;
     workerThreadId: string;
@@ -906,6 +907,7 @@ export class SessionLifecycleEngine {
     policy: TurnExecutionPolicy;
     decision: SessionLifecycleDecision;
     runtime?: HarnessThreadRuntimeContext;
+    resolvedRoute?: WorkerResolvedRoute;
     initialCwd?: string;
     initialBaseline?: WorkspaceBaseline;
     now: number;
@@ -921,6 +923,7 @@ export class SessionLifecycleEngine {
       policy,
       decision,
       runtime,
+      resolvedRoute,
     } = params;
     const resolvedCwd =
       this.deps.getWorkspaceDir?.(botId, workerThreadId) ??
@@ -935,11 +938,23 @@ export class SessionLifecycleEngine {
       }
     }
     this.bumpVerifyGen(threadId);
-    const routeModel = policy.modelOverride?.model ?? runtime?.model;
-    const routeEffort = policy.effortOverride ?? policy.variantOverride;
-    const routeTier = policy.modelOverride?.tier ?? policy.autoRoute?.targetTier;
-    const routeInstanceId = policy.modelOverride?.instanceId ?? policy.autoRoute?.targetInstanceId ?? runtime?.instanceId;
-    const effectiveDifficulty = policy.autoRoute?.difficulty ?? decision.taskDifficulty;
+    const effectivePolicy = resolvedRoute?.policy ?? policy;
+    const hasResolvedEffortOrVariant =
+      resolvedRoute !== undefined &&
+      (Object.hasOwn(resolvedRoute, "routeEffort") || Object.hasOwn(resolvedRoute, "routeVariant"));
+    const routeModel = resolvedRoute?.routeModel ?? effectivePolicy.modelOverride?.model ?? runtime?.model;
+    const routeVariant = hasResolvedEffortOrVariant ? resolvedRoute?.routeVariant : effectivePolicy.variantOverride;
+    const routeEffort = hasResolvedEffortOrVariant
+      ? (resolvedRoute?.routeEffort ?? resolvedRoute?.routeVariant)
+      : (effectivePolicy.effortOverride ?? effectivePolicy.variantOverride);
+    const routeTier =
+      resolvedRoute?.routeTier ?? effectivePolicy.modelOverride?.tier ?? effectivePolicy.autoRoute?.targetTier;
+    const routeInstanceId =
+      resolvedRoute?.routeInstanceId ??
+      effectivePolicy.modelOverride?.instanceId ??
+      effectivePolicy.autoRoute?.targetInstanceId ??
+      runtime?.instanceId;
+    const effectiveDifficulty = effectivePolicy.autoRoute?.difficulty ?? decision.taskDifficulty;
     const effectiveDifficultyP = resolveDifficultyConfidence(
       effectiveDifficulty,
       decision.taskDifficultyP,
@@ -959,6 +974,7 @@ export class SessionLifecycleEngine {
       ...(acceptanceCriteria.length > 0 ? { acceptanceCriteria: [...acceptanceCriteria] } : {}),
       ...(routeModel ? { routeModel } : {}),
       ...(routeEffort ? { routeEffort } : {}),
+      ...(routeVariant ? { routeVariant } : {}),
       ...(routeTier ? { routeTier } : {}),
       ...(routeInstanceId ? { routeInstanceId } : {}),
       ...(effectiveDifficulty ? { taskDifficulty: effectiveDifficulty } : {}),
@@ -971,7 +987,7 @@ export class SessionLifecycleEngine {
       clarifyingRounds: 0,
       isolatedTask: card,
       lastDecision: decision,
-      lastTurnPolicy: policy,
+      lastTurnPolicy: effectivePolicy,
     });
     this.deps.judge.emitDecisionInspector(threadId, decision);
     this.emitState(threadId);
@@ -1118,6 +1134,7 @@ export class SessionLifecycleEngine {
     const initialCwd = resolvedWs.cwd;
     const initialBaseline = initialCwd ? await captureWorkspaceBaselineAsync(initialCwd) : undefined;
     let registeredWorkerId: string | null = null;
+    let resolvedPolicy = policy;
     const cardBase = {
       botId,
       threadId,
@@ -1137,8 +1154,9 @@ export class SessionLifecycleEngine {
       mainThreadId: threadId,
       brief,
       policy,
-      onWorkerCreated: (workerThreadId) => {
-        this.registerIsolatedCard({ ...cardBase, workerThreadId });
+      onWorkerCreated: (workerThreadId, resolvedRoute) => {
+        if (resolvedRoute?.policy) resolvedPolicy = resolvedRoute.policy;
+        this.registerIsolatedCard({ ...cardBase, workerThreadId, resolvedRoute });
         registeredWorkerId = workerThreadId;
       },
     });
@@ -1152,7 +1170,12 @@ export class SessionLifecycleEngine {
       return null;
     }
     if (registeredWorkerId !== spawned.workerThreadId) {
-      this.registerIsolatedCard({ ...cardBase, workerThreadId: spawned.workerThreadId });
+      if (spawned.resolvedRoute?.policy) resolvedPolicy = spawned.resolvedRoute.policy;
+      this.registerIsolatedCard({
+        ...cardBase,
+        workerThreadId: spawned.workerThreadId,
+        resolvedRoute: spawned.resolvedRoute,
+      });
     }
     this.deps.store.recordMetric("isolatedTotalCount", 1);
     return {
@@ -1161,7 +1184,7 @@ export class SessionLifecycleEngine {
       workerThreadId: spawned.workerThreadId,
       ...(autoFreshDividerId ? { autoFreshDividerId } : {}),
       decision,
-      policy,
+      policy: resolvedPolicy,
     };
   }
 
