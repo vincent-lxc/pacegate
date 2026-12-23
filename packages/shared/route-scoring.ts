@@ -2,6 +2,29 @@ import { z } from "zod";
 import { redactSensitiveText, stripEmails, type ExecutionKind } from "./contracts.ts";
 export { stripEmails } from "./contracts.ts";
 import type { ModelTier, RoutingStrategy, TaskDifficulty } from "./policy-schema.ts";
+import {
+  assessQuotaPacing,
+  evaluateQuotaWindow,
+  IMMINENT_RESET_TIME_RATIO,
+  MIN_PACING_TIME_RATIO,
+  RESERVE_PENALTY_FACTOR,
+  type AssessQuotaPacingInput,
+  type EvaluateQuotaWindowOptions,
+  type QuotaPacingAssessment,
+  type QuotaWindowAssessment,
+} from "./quota-pacing.ts";
+
+export {
+  assessQuotaPacing,
+  evaluateQuotaWindow,
+  IMMINENT_RESET_TIME_RATIO,
+  MIN_PACING_TIME_RATIO,
+  RESERVE_PENALTY_FACTOR,
+  type AssessQuotaPacingInput,
+  type EvaluateQuotaWindowOptions,
+  type QuotaPacingAssessment,
+  type QuotaWindowAssessment,
+};
 
 export const ROUTE_BILLING_KINDS = ["subscription", "pay_per_use", "free", "unknown"] as const;
 export type RouteBillingKind = (typeof ROUTE_BILLING_KINDS)[number];
@@ -205,6 +228,77 @@ export interface RouteScoringResult {
   ranked: ScoredRouteCandidate[];
   excluded: RouteExclusion[];
   resolvedGroupInstances: Record<string, string>;
+}
+
+/**
+ * Pure logical-model attributes for Stage 1 model ranking.
+ * Intentionally excludes all channel, instance, exclusivity, concurrency, billing, and quota fields.
+ */
+export interface LogicalModelCandidate {
+  canonicalModelId: string;
+  tier?: ModelTier;
+  contextWindow?: number;
+  supportsVision?: boolean;
+  supportsTools?: boolean;
+  supportsWorkspaceFiles?: boolean;
+  effortLevels?: readonly string[];
+  variants?: readonly string[];
+  /** Non-negative baseline relative unit cost index (channel/billing-agnostic). */
+  baselineRelativeCost?: number;
+  available?: boolean;
+}
+
+export interface LogicalModelRankingCandidateInput {
+  model: LogicalModelCandidate;
+  prior?: RoutePriorStats;
+  /** Model-level quality/latency telemetry; channel-only fields (`infraFailureRate`, `cacheHitRatio`) are stripped. */
+  observed?: RouteWindowObservation;
+  fusedStats?: FusedRouteStats;
+}
+
+export interface LogicalModelRankingInput {
+  models: readonly LogicalModelRankingCandidateInput[];
+  strategy?: RoutingStrategy;
+  difficulty?: TaskDifficulty;
+  executionKind?: ExecutionKind;
+  contextTokens?: number;
+  maxContextUtilization?: number;
+  /** Optional positive integer limit on returned ranked logical models. */
+  topN?: number;
+  fuseOptions?: FuseRouteStatsOptions;
+}
+
+export interface LogicalModelScoreBreakdown {
+  modelLayerScore: number;
+  components: {
+    qualityFit: number;
+    tierFit: number;
+    speedFit: number;
+    costFit: number;
+  };
+}
+
+export interface RankedLogicalModel {
+  model: LogicalModelCandidate;
+  stats: FusedRouteStats;
+  score: LogicalModelScoreBreakdown;
+  rank: number;
+  reason: string;
+}
+
+export type LogicalModelExclusionReason = "unavailable" | "context_window_exceeded";
+
+export interface LogicalModelExclusion {
+  canonicalModelId: string;
+  reason: LogicalModelExclusionReason;
+}
+
+export interface LogicalModelRankingResult {
+  strategy: RoutingStrategy;
+  difficulty: TaskDifficulty;
+  selected: RankedLogicalModel | null;
+  ranked: RankedLogicalModel[];
+  excluded: LogicalModelExclusion[];
 }
 
 const DEFAULT_PRIOR_STATS: Required<RoutePriorStats> = {
@@ -595,99 +689,18 @@ export function filterByExclusivityGroup<
   return filterExclusivityWithAnchors(candidates, context, sourceGroup, anchors);
 }
 
-interface CandidateQuotaAssessment {
-  exhausted: boolean;
-  reserved: boolean;
-  fit: number;
-}
-
-const MIN_PACING_TIME_RATIO = 0.05;
-const IMMINENT_RESET_TIME_RATIO = 0.1;
-const RESERVE_PENALTY_FACTOR = 0.15;
-
-function evaluateSingleQuotaWindow(
-  window: RouteQuotaWindow,
-  nowMs: number,
-  isCritical: boolean,
-): CandidateQuotaAssessment {
-  const hasReset = typeof window.resetsAtMs === "number" && Number.isFinite(window.resetsAtMs) && window.resetsAtMs > 0;
-  if (hasReset && window.resetsAtMs! <= nowMs) {
-    return { exhausted: false, reserved: false, fit: 1 };
-  }
-  const remaining = clamp01(window.remainingFraction);
-  if (remaining <= 0) {
-    return { exhausted: true, reserved: false, fit: 0 };
-  }
-
-  let timeRemainingRatio: number | undefined;
-  const hasPeriod = typeof window.periodMs === "number" && Number.isFinite(window.periodMs) && window.periodMs > 0;
-  if (hasReset && hasPeriod) {
-    const remainingMs = Math.min(window.periodMs!, Math.max(0, window.resetsAtMs! - nowMs));
-    timeRemainingRatio = clamp01(remainingMs / window.periodMs!);
-  }
-
-  let fit = remaining;
-  if (timeRemainingRatio !== undefined) {
-    const pacingHeadroom = Math.min(1, remaining / Math.max(timeRemainingRatio, MIN_PACING_TIME_RATIO));
-    fit = clamp01(0.35 * remaining + 0.65 * pacingHeadroom);
-  }
-
-  const reserve =
-    typeof window.reserveFraction === "number" && Number.isFinite(window.reserveFraction)
-      ? clamp01(window.reserveFraction)
-      : 0;
-  const shouldProtectReserve =
-    !isCritical &&
-    reserve > 0 &&
-    remaining <= reserve &&
-    (timeRemainingRatio === undefined || timeRemainingRatio > IMMINENT_RESET_TIME_RATIO);
-
-  if (shouldProtectReserve) {
-    return { exhausted: false, reserved: true, fit: clamp01(fit * RESERVE_PENALTY_FACTOR) };
-  }
-  return { exhausted: false, reserved: false, fit };
-}
-
-function evaluateWindowList(
-  windows: readonly RouteQuotaWindow[],
-  nowMs: number,
-  isCritical: boolean,
-): CandidateQuotaAssessment | null {
-  let validCount = 0;
-  let minFit = 1;
-  let anyExhausted = false;
-  let anyReserved = false;
-  for (const window of windows.slice(0, MAX_ROUTE_QUOTA_WINDOWS)) {
-    if (typeof window.remainingFraction !== "number" || !Number.isFinite(window.remainingFraction)) continue;
-    validCount += 1;
-    const result = evaluateSingleQuotaWindow(window, nowMs, isCritical);
-    if (result.exhausted) anyExhausted = true;
-    if (result.reserved) anyReserved = true;
-    if (result.fit < minFit) minFit = result.fit;
-  }
-  if (validCount === 0) return null;
-  return { exhausted: anyExhausted, reserved: anyReserved, fit: anyExhausted ? 0 : minFit };
-}
-
-function resolveFallbackQuota(candidate: RouteCandidate): CandidateQuotaAssessment {
-  if (typeof candidate.quotaHeadroom === "number" && Number.isFinite(candidate.quotaHeadroom)) {
-    return { exhausted: candidate.quotaHeadroom <= 0, reserved: false, fit: clamp01(candidate.quotaHeadroom) };
-  }
-  if (candidate.billingKind === "pay_per_use") return { exhausted: false, reserved: false, fit: 0.85 };
-  if (candidate.billingKind === "unknown") return { exhausted: false, reserved: false, fit: 0.55 };
-  return { exhausted: false, reserved: false, fit: 0.75 };
-}
-
 function evaluateCandidateQuota(
   candidate: RouteCandidate,
   nowMs: number,
   isCritical: boolean,
-): CandidateQuotaAssessment {
-  if (candidate.quotaWindows && candidate.quotaWindows.length > 0) {
-    const assessed = evaluateWindowList(candidate.quotaWindows, nowMs, isCritical);
-    if (assessed) return assessed;
-  }
-  return resolveFallbackQuota(candidate);
+): QuotaPacingAssessment {
+  return assessQuotaPacing({
+    quotaWindows: candidate.quotaWindows,
+    quotaHeadroom: candidate.quotaHeadroom,
+    billingKind: candidate.billingKind,
+    nowMs,
+    critical: isCritical,
+  });
 }
 
 function makeHardExclusion(
@@ -704,7 +717,7 @@ function makeHardExclusion(
 
 function checkHardEligibility(
   candidate: RouteCandidate,
-  quotaAssessment: CandidateQuotaAssessment,
+  quotaAssessment: QuotaPacingAssessment,
   contextTokens: number | undefined,
   maxContextUtilization: number,
   excludeExhaustedQuota: boolean,
@@ -808,6 +821,41 @@ function computeBillingFit(billingKind: RouteBillingKind, quotaFit: number, stra
   }
 }
 
+function computeModelLayerScoreRaw(params: {
+  tier: ModelTier | undefined;
+  relativeCost: number | undefined;
+  stats: FusedRouteStats;
+  strategy: RoutingStrategy;
+  difficulty: TaskDifficulty;
+  executionKind?: ExecutionKind;
+}): {
+  modelLayerScore: number;
+  qualityFit: number;
+  tierFit: number;
+  speedFit: number;
+  costFit: number;
+} {
+  const { tier, relativeCost, stats, strategy, difficulty, executionKind } = params;
+  const qualityFit = clamp01(0.6 * stats.qualityScore + 0.25 * stats.successRate + 0.15 * (1 - stats.reworkRate));
+  const tierFit = computeTierFit(tier, strategy, difficulty, executionKind);
+  const speedFit = clamp01(0.6 * (1 / (1 + stats.ttftMs / 2_000)) + 0.4 * (1 / (1 + stats.durationMs / 15_000)));
+  const costFit =
+    typeof relativeCost === "number" && Number.isFinite(relativeCost) && relativeCost >= 0
+      ? clamp01(1 / (1 + relativeCost))
+      : clamp01(stats.costScore);
+
+  let modelLayerScore: number;
+  if (strategy === "quality") {
+    modelLayerScore = 0.65 * qualityFit + 0.25 * tierFit + 0.05 * speedFit + 0.05 * costFit;
+  } else if (strategy === "speed") {
+    modelLayerScore = 0.2 * qualityFit + 0.1 * tierFit + 0.6 * speedFit + 0.1 * costFit;
+  } else {
+    modelLayerScore = 0.4 * qualityFit + 0.25 * tierFit + 0.15 * speedFit + 0.2 * costFit;
+  }
+
+  return { modelLayerScore, qualityFit, tierFit, speedFit, costFit };
+}
+
 function computeScoreBreakdown(params: {
   candidate: RouteCandidate;
   quotaFit: number;
@@ -817,47 +865,43 @@ function computeScoreBreakdown(params: {
   executionKind?: ExecutionKind;
 }): RouteScoreBreakdown {
   const { candidate, quotaFit, stats, strategy, difficulty, executionKind } = params;
-
-  const qualityFit = clamp01(0.6 * stats.qualityScore + 0.25 * stats.successRate + 0.15 * (1 - stats.reworkRate));
-  const tierFit = computeTierFit(candidate.tier, strategy, difficulty, executionKind);
-  const speedFit = clamp01(0.6 * (1 / (1 + stats.ttftMs / 2_000)) + 0.4 * (1 / (1 + stats.durationMs / 15_000)));
-  const costFit =
-    typeof candidate.relativeCost === "number" && Number.isFinite(candidate.relativeCost) && candidate.relativeCost >= 0
-      ? clamp01(1 / (1 + candidate.relativeCost))
-      : clamp01(stats.costScore);
+  const modelRaw = computeModelLayerScoreRaw({
+    tier: candidate.tier,
+    relativeCost: candidate.relativeCost,
+    stats,
+    strategy,
+    difficulty,
+    executionKind,
+  });
 
   const concurrencyFit = computeConcurrencyFit(candidate);
   const reliabilityFit = clamp01(1 - stats.infraFailureRate);
   const cacheFit = clamp01(stats.cacheHitRatio);
   const billingFit = computeBillingFit(candidate.billingKind, quotaFit, strategy);
 
-  let modelLayerScore: number;
   let channelLayerScore: number;
   let totalScore: number;
 
   if (strategy === "quality") {
-    modelLayerScore = 0.65 * qualityFit + 0.25 * tierFit + 0.05 * speedFit + 0.05 * costFit;
     channelLayerScore = 0.2 * quotaFit + 0.15 * concurrencyFit + 0.4 * reliabilityFit + 0.15 * cacheFit + 0.1 * billingFit;
-    totalScore = 0.78 * modelLayerScore + 0.22 * channelLayerScore;
+    totalScore = 0.78 * modelRaw.modelLayerScore + 0.22 * channelLayerScore;
   } else if (strategy === "speed") {
-    modelLayerScore = 0.2 * qualityFit + 0.1 * tierFit + 0.6 * speedFit + 0.1 * costFit;
     channelLayerScore = 0.2 * quotaFit + 0.3 * concurrencyFit + 0.3 * reliabilityFit + 0.1 * cacheFit + 0.1 * billingFit;
-    totalScore = 0.7 * modelLayerScore + 0.3 * channelLayerScore;
+    totalScore = 0.7 * modelRaw.modelLayerScore + 0.3 * channelLayerScore;
   } else {
-    modelLayerScore = 0.4 * qualityFit + 0.25 * tierFit + 0.15 * speedFit + 0.2 * costFit;
     channelLayerScore = 0.35 * quotaFit + 0.15 * concurrencyFit + 0.25 * reliabilityFit + 0.1 * cacheFit + 0.15 * billingFit;
-    totalScore = 0.68 * modelLayerScore + 0.32 * channelLayerScore;
+    totalScore = 0.68 * modelRaw.modelLayerScore + 0.32 * channelLayerScore;
   }
 
   return {
-    modelLayerScore: round4(modelLayerScore),
+    modelLayerScore: round4(modelRaw.modelLayerScore),
     channelLayerScore: round4(channelLayerScore),
     totalScore: round4(totalScore),
     components: {
-      qualityFit: round4(qualityFit),
-      tierFit: round4(tierFit),
-      speedFit: round4(speedFit),
-      costFit: round4(costFit),
+      qualityFit: round4(modelRaw.qualityFit),
+      tierFit: round4(modelRaw.tierFit),
+      speedFit: round4(modelRaw.speedFit),
+      costFit: round4(modelRaw.costFit),
       quotaFit: round4(quotaFit),
       concurrencyFit: round4(concurrencyFit),
       reliabilityFit: round4(reliabilityFit),
@@ -883,7 +927,7 @@ function resolveNowMs(raw: number | undefined): number {
   return typeof raw === "number" && Number.isFinite(raw) ? raw : Date.now();
 }
 
-function applyReserveProtection<T extends { entry: RouteScoringCandidateInput; quotaAssessment: CandidateQuotaAssessment }>(
+function applyReserveProtection<T extends { entry: RouteScoringCandidateInput; quotaAssessment: QuotaPacingAssessment }>(
   eligible: readonly T[],
   excluded: RouteExclusion[],
 ): readonly T[] {
@@ -937,7 +981,7 @@ export function scoreRouteCandidates(input: RouteScoringInput): RouteScoringResu
     instanceId: string;
     exclusivityGroup?: string;
     entry: RouteScoringCandidateInput;
-    quotaAssessment: CandidateQuotaAssessment;
+    quotaAssessment: QuotaPacingAssessment;
   }> = [];
 
   for (const entry of input.candidates) {
@@ -1005,5 +1049,360 @@ export function scoreRouteCandidates(input: RouteScoringInput): RouteScoringResu
     ranked,
     excluded,
     resolvedGroupInstances: groupFiltered.resolvedGroupInstances,
+  };
+}
+
+function resolveObservedTtftMs(observed: RouteWindowObservation): number | undefined {
+  if (typeof observed.avgTtftMs === "number" && Number.isFinite(observed.avgTtftMs) && observed.avgTtftMs >= 0) {
+    return observed.avgTtftMs;
+  }
+  if (typeof observed.p95TtftMs === "number" && Number.isFinite(observed.p95TtftMs) && observed.p95TtftMs >= 0) {
+    return observed.p95TtftMs;
+  }
+  return undefined;
+}
+
+function stripChannelMetricsFromObservation(
+  observed: RouteWindowObservation | undefined,
+): RouteWindowObservation | undefined {
+  if (!observed || !Number.isFinite(observed.sampleCount) || observed.sampleCount <= 0) {
+    return undefined;
+  }
+  const infraCount =
+    typeof observed.infraFailureCount === "number" &&
+    Number.isFinite(observed.infraFailureCount) &&
+    observed.infraFailureCount > 0
+      ? Math.min(observed.sampleCount, observed.infraFailureCount)
+      : 0;
+  const nonInfraSamples = observed.sampleCount - infraCount;
+  if (nonInfraSamples <= 0) {
+    return undefined;
+  }
+
+  const successRate = resolveObservedRate(observed.successRate, observed.successCount, nonInfraSamples);
+  const reworkRate = resolveObservedRate(observed.reworkRate, observed.reworkCount, nonInfraSamples);
+  const avgQualityScore =
+    typeof observed.avgQualityScore === "number" && Number.isFinite(observed.avgQualityScore)
+      ? clamp01(observed.avgQualityScore)
+      : undefined;
+  const avgTtftMs = resolveObservedTtftMs(observed);
+  const avgDurationMs =
+    typeof observed.avgDurationMs === "number" && Number.isFinite(observed.avgDurationMs) && observed.avgDurationMs >= 0
+      ? observed.avgDurationMs
+      : undefined;
+
+  const hasAnyModelMetric =
+    successRate !== undefined ||
+    reworkRate !== undefined ||
+    avgQualityScore !== undefined ||
+    avgTtftMs !== undefined ||
+    avgDurationMs !== undefined;
+  if (!hasAnyModelMetric) {
+    return undefined;
+  }
+
+  const windowAgeMs =
+    typeof observed.windowAgeMs === "number" && Number.isFinite(observed.windowAgeMs) && observed.windowAgeMs >= 0
+      ? observed.windowAgeMs
+      : undefined;
+
+  return {
+    sampleCount: nonInfraSamples,
+    ...(successRate !== undefined ? { successRate } : {}),
+    ...(reworkRate !== undefined ? { reworkRate } : {}),
+    ...(avgQualityScore !== undefined ? { avgQualityScore } : {}),
+    ...(avgTtftMs !== undefined ? { avgTtftMs } : {}),
+    ...(avgDurationMs !== undefined ? { avgDurationMs } : {}),
+    ...(windowAgeMs !== undefined ? { windowAgeMs } : {}),
+  };
+}
+
+function stripChannelMetricsFromPrior(prior: RoutePriorStats | undefined): RoutePriorStats | undefined {
+  if (!prior) return undefined;
+  return {
+    ...(prior.qualityScore !== undefined ? { qualityScore: prior.qualityScore } : {}),
+    ...(prior.successRate !== undefined ? { successRate: prior.successRate } : {}),
+    ...(prior.reworkRate !== undefined ? { reworkRate: prior.reworkRate } : {}),
+    ...(prior.ttftMs !== undefined ? { ttftMs: prior.ttftMs } : {}),
+    ...(prior.durationMs !== undefined ? { durationMs: prior.durationMs } : {}),
+    ...(prior.costScore !== undefined ? { costScore: prior.costScore } : {}),
+  };
+}
+
+function stripChannelMetricsFromFusedStats(stats: FusedRouteStats): FusedRouteStats {
+  return {
+    ...stats,
+    infraFailureRate: 0,
+    cacheHitRatio: 0,
+  };
+}
+
+function weightedAverageMetric(
+  observations: readonly RouteWindowObservation[],
+  getter: (obs: RouteWindowObservation) => number | undefined,
+): number | undefined {
+  let weightedSum = 0;
+  let totalWeight = 0;
+  for (const obs of observations) {
+    const val = getter(obs);
+    if (val === undefined || !Number.isFinite(val)) continue;
+    weightedSum += val * obs.sampleCount;
+    totalWeight += obs.sampleCount;
+  }
+  return totalWeight > 0 ? weightedSum / totalWeight : undefined;
+}
+
+function mergeModelObservations(
+  observations: readonly RouteWindowObservation[],
+): RouteWindowObservation | undefined {
+  if (observations.length === 0) return undefined;
+  if (observations.length === 1) return observations[0];
+
+  let totalSamples = 0;
+  let minWindowAgeMs: number | undefined;
+  for (const obs of observations) {
+    totalSamples += obs.sampleCount;
+    if (obs.windowAgeMs !== undefined && (minWindowAgeMs === undefined || obs.windowAgeMs < minWindowAgeMs)) {
+      minWindowAgeMs = obs.windowAgeMs;
+    }
+  }
+
+  const successRate = weightedAverageMetric(observations, (o) => o.successRate);
+  const reworkRate = weightedAverageMetric(observations, (o) => o.reworkRate);
+  const avgQualityScore = weightedAverageMetric(observations, (o) => o.avgQualityScore);
+  const avgTtftMs = weightedAverageMetric(observations, (o) => o.avgTtftMs);
+  const avgDurationMs = weightedAverageMetric(observations, (o) => o.avgDurationMs);
+
+  return {
+    sampleCount: totalSamples,
+    ...(successRate !== undefined ? { successRate: round4(successRate) } : {}),
+    ...(reworkRate !== undefined ? { reworkRate: round4(reworkRate) } : {}),
+    ...(avgQualityScore !== undefined ? { avgQualityScore: round4(avgQualityScore) } : {}),
+    ...(avgTtftMs !== undefined ? { avgTtftMs: round2(avgTtftMs) } : {}),
+    ...(avgDurationMs !== undefined ? { avgDurationMs: round2(avgDurationMs) } : {}),
+    ...(minWindowAgeMs !== undefined ? { windowAgeMs: minWindowAgeMs } : {}),
+  };
+}
+
+function mergeOptionalBoolean(values: readonly (boolean | undefined)[]): boolean | undefined {
+  let sawFalse = false;
+  for (const val of values) {
+    if (val === true) return true;
+    if (val === false) sawFalse = true;
+  }
+  return sawFalse ? false : undefined;
+}
+
+function mergeOptionalStringList(lists: readonly (readonly string[] | undefined)[]): string[] | undefined {
+  const seen = new Set<string>();
+  let sawAnyList = false;
+  for (const list of lists) {
+    if (!list) continue;
+    sawAnyList = true;
+    for (const item of list) {
+      if (item) seen.add(item);
+    }
+  }
+  return sawAnyList ? [...seen] : undefined;
+}
+
+function pickMaxPositive(values: readonly (number | undefined)[]): number | undefined {
+  let best: number | undefined;
+  for (const val of values) {
+    if (typeof val === "number" && Number.isFinite(val) && val > 0 && (best === undefined || val > best)) {
+      best = val;
+    }
+  }
+  return best;
+}
+
+function pickMinNonNeg(values: readonly (number | undefined)[]): number | undefined {
+  let best: number | undefined;
+  for (const val of values) {
+    if (typeof val === "number" && Number.isFinite(val) && val >= 0 && (best === undefined || val < best)) {
+      best = val;
+    }
+  }
+  return best;
+}
+
+function mergeLogicalModelGroup(
+  canonicalModelId: string,
+  entries: readonly LogicalModelRankingCandidateInput[],
+): LogicalModelRankingCandidateInput {
+  const availableEntries = entries.filter((entry) => entry.model.available !== false);
+  const available = availableEntries.length > 0;
+  const activePool = available ? availableEntries : entries;
+
+  const tier = activePool.find((e) => e.model.tier !== undefined)?.model.tier ?? entries.find((e) => e.model.tier !== undefined)?.model.tier;
+  const contextWindow = pickMaxPositive(activePool.map((e) => e.model.contextWindow));
+  const supportsVision = mergeOptionalBoolean(activePool.map((e) => e.model.supportsVision));
+  const supportsTools = mergeOptionalBoolean(activePool.map((e) => e.model.supportsTools));
+  const supportsWorkspaceFiles = mergeOptionalBoolean(activePool.map((e) => e.model.supportsWorkspaceFiles));
+  const effortLevels = mergeOptionalStringList(activePool.map((e) => e.model.effortLevels));
+  const variants = mergeOptionalStringList(activePool.map((e) => e.model.variants));
+  const baselineRelativeCost = pickMinNonNeg(activePool.map((e) => e.model.baselineRelativeCost));
+
+  const model: LogicalModelCandidate = {
+    canonicalModelId,
+    ...(tier !== undefined ? { tier } : {}),
+    ...(contextWindow !== undefined ? { contextWindow } : {}),
+    ...(supportsVision !== undefined ? { supportsVision } : {}),
+    ...(supportsTools !== undefined ? { supportsTools } : {}),
+    ...(supportsWorkspaceFiles !== undefined ? { supportsWorkspaceFiles } : {}),
+    ...(effortLevels !== undefined ? { effortLevels } : {}),
+    ...(variants !== undefined ? { variants } : {}),
+    ...(baselineRelativeCost !== undefined ? { baselineRelativeCost } : {}),
+    available,
+  };
+
+  const prior = entries.find((e) => e.prior !== undefined)?.prior;
+  const strippedObs = entries
+    .map((e) => stripChannelMetricsFromObservation(e.observed))
+    .filter((obs): obs is RouteWindowObservation => obs !== undefined);
+  const mergedObserved = mergeModelObservations(strippedObs);
+  const fusedStats = strippedObs.length === 0 ? entries.find((e) => e.fusedStats !== undefined)?.fusedStats : undefined;
+
+  return {
+    model,
+    ...(prior ? { prior } : {}),
+    ...(mergedObserved ? { observed: mergedObserved } : {}),
+    ...(fusedStats ? { fusedStats } : {}),
+  };
+}
+
+function deduplicateLogicalModels(
+  entries: readonly LogicalModelRankingCandidateInput[],
+): LogicalModelRankingCandidateInput[] {
+  const groups = new Map<string, LogicalModelRankingCandidateInput[]>();
+  for (const entry of entries) {
+    const id = entry.model.canonicalModelId.trim();
+    if (!id) continue;
+    const list = groups.get(id);
+    if (list) {
+      list.push(entry);
+    } else {
+      groups.set(id, [entry]);
+    }
+  }
+  const merged: LogicalModelRankingCandidateInput[] = [];
+  for (const [id, list] of groups.entries()) {
+    merged.push(mergeLogicalModelGroup(id, list));
+  }
+  return merged;
+}
+
+function compareRankedLogicalModels(a: RankedLogicalModel, b: RankedLogicalModel): number {
+  const scoreDiff = b.score.modelLayerScore - a.score.modelLayerScore;
+  if (Math.abs(scoreDiff) > 1e-9) return scoreDiff;
+  const qualityDiff = b.score.components.qualityFit - a.score.components.qualityFit;
+  if (Math.abs(qualityDiff) > 1e-9) return qualityDiff;
+  if (a.model.canonicalModelId < b.model.canonicalModelId) return -1;
+  if (a.model.canonicalModelId > b.model.canonicalModelId) return 1;
+  return 0;
+}
+
+function isLogicalContextExceeded(
+  model: LogicalModelCandidate,
+  contextTokens: number | undefined,
+  maxContextUtilization: number,
+): boolean {
+  return (
+    typeof contextTokens === "number" &&
+    Number.isFinite(contextTokens) &&
+    contextTokens > 0 &&
+    typeof model.contextWindow === "number" &&
+    Number.isFinite(model.contextWindow) &&
+    model.contextWindow > 0 &&
+    contextTokens > model.contextWindow * maxContextUtilization
+  );
+}
+
+/**
+ * Stage 1 pure logical-model ranker for two-stage orthogonal routing.
+ * Deduplicates by `canonicalModelId`, strips channel-only telemetry (`infraFailureRate`, `cacheHitRatio`),
+ * applies availability and context-window filtering, and returns Top-N logical models without
+ * inspecting any channel, quota, billing, concurrency, or reset metadata.
+ */
+export function rankLogicalModels(input: LogicalModelRankingInput): LogicalModelRankingResult {
+  const strategy: RoutingStrategy = input.strategy ?? "balanced";
+  const difficulty: TaskDifficulty = input.difficulty ?? "standard";
+  const maxContextUtilization =
+    typeof input.maxContextUtilization === "number" &&
+    Number.isFinite(input.maxContextUtilization) &&
+    input.maxContextUtilization > 0
+      ? Math.min(1, input.maxContextUtilization)
+      : 0.85;
+
+  const deduped = deduplicateLogicalModels(input.models);
+  const excluded: LogicalModelExclusion[] = [];
+  const scored: RankedLogicalModel[] = [];
+
+  for (const entry of deduped) {
+    const { model } = entry;
+    if (model.available === false) {
+      excluded.push({ canonicalModelId: model.canonicalModelId, reason: "unavailable" });
+      continue;
+    }
+    if (isLogicalContextExceeded(model, input.contextTokens, maxContextUtilization)) {
+      excluded.push({ canonicalModelId: model.canonicalModelId, reason: "context_window_exceeded" });
+      continue;
+    }
+
+    const rawStats =
+      entry.fusedStats !== undefined
+        ? stripChannelMetricsFromFusedStats(entry.fusedStats)
+        : stripChannelMetricsFromFusedStats(
+            fuseRouteStats(
+              stripChannelMetricsFromPrior(entry.prior),
+              stripChannelMetricsFromObservation(entry.observed),
+              input.fuseOptions,
+            ),
+          );
+
+    const modelRaw = computeModelLayerScoreRaw({
+      tier: model.tier,
+      relativeCost: model.baselineRelativeCost,
+      stats: rawStats,
+      strategy,
+      difficulty,
+      executionKind: input.executionKind,
+    });
+    const score: LogicalModelScoreBreakdown = {
+      modelLayerScore: round4(modelRaw.modelLayerScore),
+      components: {
+        qualityFit: round4(modelRaw.qualityFit),
+        tierFit: round4(modelRaw.tierFit),
+        speedFit: round4(modelRaw.speedFit),
+        costFit: round4(modelRaw.costFit),
+      },
+    };
+
+    scored.push({
+      model,
+      stats: rawStats,
+      score,
+      rank: 0,
+      reason: `${strategy}:${difficulty}:model=${score.modelLayerScore.toFixed(3)}`.slice(0, 160),
+    });
+  }
+
+  const limit =
+    typeof input.topN === "number" && Number.isFinite(input.topN) && input.topN >= 1
+      ? Math.floor(input.topN)
+      : undefined;
+  const sorted = scored.toSorted(compareRankedLogicalModels);
+  const trimmed = limit !== undefined ? sorted.slice(0, limit) : sorted;
+  const ranked = trimmed.map((item, idx) => ({
+    ...item,
+    rank: idx + 1,
+  }));
+
+  return {
+    strategy,
+    difficulty,
+    selected: ranked[0] ?? null,
+    ranked,
+    excluded,
   };
 }
