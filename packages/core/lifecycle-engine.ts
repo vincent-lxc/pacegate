@@ -432,7 +432,7 @@ export class SessionLifecycleEngine {
   private readonly activeVerifyingThreads = new Set<string>();
   private readonly beforeTurnLocks = new Map<string, Promise<void>>();
   private readonly skipClarifyInFlight = new Set<string>();
-  private readonly skipClarifyOnceThreads = new Set<string>();
+  private readonly skipClarifyOnceTokens = new Map<string, symbol>();
 
   constructor(deps: LifecycleEngineDeps) {
     this.deps = deps;
@@ -2268,7 +2268,7 @@ export class SessionLifecycleEngine {
       return { kind: "proceed", planReadOnly: false };
     }
 
-    const skipClarifyOnce = this.skipClarifyOnceThreads.delete(input.threadId);
+    const skipClarifyOnce = this.skipClarifyOnceTokens.delete(input.threadId);
     const toggles = this.deps.store.getToggles();
     const { snap, justAbandoned } = this.reconcileBeforeTurnSnapshot(input.botId, input.threadId);
     const ctx: BeforeTurnContext = {
@@ -3471,36 +3471,53 @@ export class SessionLifecycleEngine {
   private resolveFullUserRequirementForSkipClarify(
     exchanges: readonly BriefExchange[],
     anchorReqs: readonly string[],
-  ): { text: string; rawMatched?: string } {
+  ): { text: string; rawMatched: string[] } {
     const userTexts = exchanges
       .filter((e) => e.role === "user")
       .map((e) => e.text.trim())
       .filter(Boolean);
-    if (userTexts.length > 0 && anchorReqs.length > 0) {
-      for (let r = anchorReqs.length - 1; r >= 0; r -= 1) {
-        const req = anchorReqs[r]?.trim();
-        if (!req) continue;
+    const uniqueReqs: string[] = [];
+    const seenReqs = new Set<string>();
+    for (const rawReq of anchorReqs) {
+      const req = rawReq.trim();
+      if (!req || seenReqs.has(req)) continue;
+      seenReqs.add(req);
+      uniqueReqs.push(req);
+    }
+
+    if (uniqueReqs.length > 0) {
+      const resolvedParts: string[] = [];
+      const seenResolved = new Set<string>();
+      const rawMatched: string[] = [];
+      for (const req of uniqueReqs) {
         const prefix = req.endsWith("…") ? req.slice(0, -1).trim() : req;
+        let matchedCandidate: string | undefined;
         for (let i = userTexts.length - 1; i >= 0; i -= 1) {
           const candidate = userTexts[i]!;
           const cleaned = cleanExchangeText(candidate, 280);
           if (cleaned === req || (prefix.length >= 8 && cleaned.startsWith(prefix))) {
-            return { text: cleanTaskRequestText(candidate, 8_000), rawMatched: candidate };
+            matchedCandidate = candidate;
+            break;
           }
         }
+        const segment = matchedCandidate ?? req;
+        if (matchedCandidate) rawMatched.push(matchedCandidate);
+        if (!seenResolved.has(segment)) {
+          seenResolved.add(segment);
+          resolvedParts.push(segment);
+        }
       }
+      return {
+        text: cleanTaskRequestText(resolvedParts.join("\n"), 8_000),
+        rawMatched,
+      };
     }
-    if (anchorReqs.length > 0) {
-      const nonEmpty = anchorReqs.map((r) => r.trim()).filter(Boolean);
-      if (nonEmpty.length > 0) {
-        return { text: cleanTaskRequestText(nonEmpty.join("\n"), 8_000) };
-      }
-    }
+
     if (userTexts.length > 0) {
       const latest = userTexts[userTexts.length - 1]!;
-      return { text: cleanTaskRequestText(latest, 8_000), rawMatched: latest };
+      return { text: cleanTaskRequestText(latest, 8_000), rawMatched: [latest] };
     }
-    return { text: "" };
+    return { text: "", rawMatched: [] };
   }
 
   private buildSkipClarifyExecutePrompt(
@@ -3511,10 +3528,7 @@ export class SessionLifecycleEngine {
     const anchorReqs = anchor?.userRequirements ?? [];
     const resolvedReq = this.resolveFullUserRequirementForSkipClarify(exchanges, anchorReqs);
     const trimmedPlan = anchor?.planText?.trim() ?? "";
-    const attachmentTags = extractAttachmentTags([
-      ...(resolvedReq.rawMatched ? [resolvedReq.rawMatched] : []),
-      ...anchorReqs,
-    ]);
+    const attachmentTags = extractAttachmentTags([...resolvedReq.rawMatched, ...anchorReqs]);
 
     if (trimmedPlan) {
       const lines = [
@@ -3545,7 +3559,7 @@ export class SessionLifecycleEngine {
   }
 
   skipClarify(threadId: string): ThreadLifecycleSnapshot {
-    this.skipClarifyOnceThreads.delete(threadId);
+    this.skipClarifyOnceTokens.delete(threadId);
     const snap = this.deps.store.getThread(threadId);
     if (snap.phase === "clarifying") {
       this.deps.store.recordMetric("clarifySkippedCount", 1);
@@ -3584,12 +3598,14 @@ export class SessionLifecycleEngine {
         return clearedSnap;
       }
 
-      this.skipClarifyOnceThreads.add(threadId);
+      const skipToken = Symbol("skip-clarify-once");
+      this.skipClarifyOnceTokens.set(threadId, skipToken);
       try {
         await this.deps.replayWithPriorContext({ botId, threadId, text: executePrompt });
-      } catch (err) {
-        this.skipClarifyOnceThreads.delete(threadId);
-        throw err;
+      } finally {
+        if (this.skipClarifyOnceTokens.get(threadId) === skipToken) {
+          this.skipClarifyOnceTokens.delete(threadId);
+        }
       }
       return this.deps.store.getThread(threadId);
     } finally {
@@ -3632,7 +3648,7 @@ export class SessionLifecycleEngine {
   }
 
   onManualFreshStart(threadId: string, botId?: string): ThreadLifecycleSnapshot {
-    this.skipClarifyOnceThreads.delete(threadId);
+    this.skipClarifyOnceTokens.delete(threadId);
     const snap = this.deps.store.getThread(threadId);
     const card = snap.isolatedTask;
     this.bumpVerifyGen(threadId);

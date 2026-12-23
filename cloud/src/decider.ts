@@ -209,9 +209,11 @@ function resolvePlanLimits(plan: PlanTier, overrides?: Partial<Record<PlanTier, 
   const custom = overrides?.[plan];
   const fallback = DEFAULT_PLAN_LIMITS[plan] ?? DEFAULT_PLAN_LIMITS.free;
   if (!custom) return fallback;
+  const perMinute = Number.isFinite(custom.perMinute) ? Math.trunc(custom.perMinute) : 0;
+  const perDay = Number.isFinite(custom.perDay) ? Math.trunc(custom.perDay) : 0;
   return {
-    perMinute: Number.isFinite(custom.perMinute) && custom.perMinute > 0 ? Math.trunc(custom.perMinute) : fallback.perMinute,
-    perDay: Number.isFinite(custom.perDay) && custom.perDay > 0 ? Math.trunc(custom.perDay) : fallback.perDay,
+    perMinute: perMinute >= 1 ? perMinute : fallback.perMinute,
+    perDay: perDay >= 1 ? perDay : fallback.perDay,
   };
 }
 

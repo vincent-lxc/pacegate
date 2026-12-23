@@ -657,6 +657,54 @@ describe("Wave A: Read-only clarifying Bug 1, Bug 2 & Bug 3 fixes", () => {
     const afterErrTurn = await h.engine.beforeUserTurn({ botId: "b1", threadId: "t-err", text: "Build CLI" });
     expect(afterErrTurn.planReadOnly).toBe(true);
     expect(h.store.getThread("t-err").phase).toBe("clarifying");
+
+    // 8. P1-1: Non-reentrant real host (replayWithPriorContext returns without calling beforeUserTurn)
+    // MUST reclaim skipClarifyOnceTokens in finally so the user's next explicit /plan still enters clarifying.
+    h.store.patchThread("t-non-reentrant", {
+      phase: "clarifying",
+      clarifyingRounds: 1,
+      planAnchor: { userRequirements: ["Build notification service"], planText: "", savedAtTurn: 0, updatedAt: 1 },
+    });
+    replayBehavior = "ok";
+    await h.engine.skipClarifyAndExecute("b1", "t-non-reentrant");
+    expect(h.store.getThread("t-non-reentrant").phase).toBe("direct");
+    const nextExplicitPlan = await h.engine.beforeUserTurn({
+      botId: "b1",
+      threadId: "t-non-reentrant",
+      text: "/plan Design a new billing ledger",
+    });
+    expect(nextExplicitPlan.planReadOnly).toBe(true);
+    expect(h.store.getThread("t-non-reentrant").phase).toBe("clarifying");
+
+    // 9. P3-3: Multi-round empty-plan clarifying merges chronological untruncated requirements & all attachments
+    const longFirstRound = `${"Build a multi-module payment gateway with idempotency keys and webhook signing. ".repeat(6)}FIRST_ROUND_TAIL <attached-file path="/tmp/spec-v1.md" />`;
+    const secondRoundConstraint = 'Use PostgreSQL and strict rate limiting <attached-file path="/tmp/schema.sql" />';
+    exchanges = [
+      { role: "user", text: longFirstRound },
+      { role: "assistant", text: "" },
+      { role: "user", text: secondRoundConstraint },
+    ];
+    h.store.patchThread("t-multi-round", {
+      phase: "clarifying",
+      clarifyingRounds: 2,
+      planAnchor: {
+        userRequirements: [
+          `${longFirstRound.slice(0, 120)}…`,
+          "Use PostgreSQL and strict rate limiting [attachment]",
+        ],
+        planText: "",
+        savedAtTurn: 1,
+        updatedAt: 2,
+      },
+    });
+    replayBehavior = "ok";
+    await h.engine.skipClarifyAndExecute("b1", "t-multi-round");
+    const multiPrompt = h.replays.at(-1)?.text ?? "";
+    expect(multiPrompt).toContain("FIRST_ROUND_TAIL");
+    expect(multiPrompt).toContain("Use PostgreSQL and strict rate limiting");
+    expect(multiPrompt.indexOf("FIRST_ROUND_TAIL")).toBeLessThan(multiPrompt.indexOf("Use PostgreSQL"));
+    expect(multiPrompt).toContain('<attached-file path="/tmp/spec-v1.md" />');
+    expect(multiPrompt).toContain('<attached-file path="/tmp/schema.sql" />');
   });
 
   it("Bug 3 route separation: handleBotToggle disabling bot uses pure skipClarify (no replay), while POST /skip-clarify executes", async () => {

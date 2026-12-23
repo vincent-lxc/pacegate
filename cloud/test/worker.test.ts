@@ -1534,5 +1534,17 @@ describe("pacehelm-cloud Worker", () => {
     expect(r1.status).toBe(200);
     expect(r2.status).toBe(200);
     expect(r3.status).toBe(429);
+
+    // P3-1: Fractional planLimits < 1 fall back to defaults instead of truncating to 0 and 429-ing first request
+    const fractionalWorker = createPaceHelmCloudWorker({
+      planLimits: { free: { perMinute: 0.5, perDay: 0.9 } },
+      now: () => FIXED_NOW_MS,
+    });
+    const fracRes = await postSignedDecide(fractionalWorker, env, {
+      userId: "usr_frac_lim",
+      plan: "free",
+      currentMessage: "hello",
+    });
+    expect(fracRes.status).toBe(200);
   });
 });
